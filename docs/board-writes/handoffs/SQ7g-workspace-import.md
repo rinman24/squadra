@@ -1,13 +1,14 @@
-# Handoff: SQ7g · the Attempt's workspace, the commit import and `ResolvedRemote` (board-writes, part 7g, split SQ7g1–SQ7g4)
+# Handoff: SQ7g · the Attempt's workspace, the commit import and `ResolvedRemote` (board-writes, part 7g, split SQ7g1–SQ7g5)
 
 Rich starts a fresh `claude` session in `~/Code/squadra` and gives it this file,
-once per unit. Each session builds the first of SQ7g1, SQ7g2, SQ7g3 whose
-ledger row isn't done. SQ7g4 floats and isn't started from this file without
-Rich asking.
+once per unit. Each session builds the first of SQ7g1, SQ7g2, SQ7g3, SQ7g5
+whose ledger row isn't done. SQ7g4 floats and isn't started from this file without Rich asking.
 Gate: the previous unit's PR (for SQ7g1, this handoff's PR) merged on squadra
 `main`, and no other board-writes unit in flight. Fetch first, then
 fast-forward the `feat/board-writes` worktree (`.claude/worktrees/board-writes`)
-to `origin/main`. If it can't fast-forward, stop and tell Rich.
+to `origin/main`. GitHub deletes the branch on merge, so if the worktree or
+branch is gone, recreate it from `origin/main` under the same names. If it
+can't fast-forward, stop and tell Rich.
 
 ## Context
 
@@ -17,14 +18,17 @@ app-backend's mount the agent can't commit at all, because git in `/work`
 can't find its git dir. Second, the push as specified reads the worktree's git
 dir, so the agent picks the push destination, runs `core.sshCommand` on the
 host and gets the ADO PAT sent to its host. Rich ruled N41 (Juval's proposal,
-options 3 + 2). The rules this file builds:
+options 3 + 2) and, on 2026-12-03, its transport: 2b, a bundle the agent
+writes, with 2a never built (N43). The rules this file builds:
 
 - Each Attempt gets a standalone repository, a **Workspace**: a host-side clone
   of `FLEET_HOME` at the base commit, with no remotes, and that base recorded
   on the host.
-- The agent's commits reach the host by one import into a quarantine ref in
-  `FLEET_HOME`. They are verified there by a pure Engine and pushed from
-  there. No host-side git op runs in the workspace once the agent has it.
+- The agent's commits reach the host by one import, from a bundle the agent
+  writes, into a quarantine ref in `FLEET_HOME`. They are verified there by a
+  pure Engine and pushed from there. No host-side git op runs in the
+  workspace once the agent has it, and the host never opens it as a
+  repository.
 - The push's URL and credential come from one value. The push stays unwired
   (G2 is out of scope); SQ7g writes its contract and pins it with tests.
 
@@ -33,22 +37,23 @@ budget, so it is split as SQ5 was. Juval's cut line holds: his activities A–E
 (contract docs and ADR addendum, the workspace, the import and verification,
 the pair and typed `work_dir`, the acceptance tests) are all in SQ7g1–SQ7g3
 and can't be cut. The ADO host binding (Rich's call, not ruled) and the
-dry-run approximation's polish moved to SQ7g4, which floats.
+dry-run approximation's polish moved to SQ7g4, which floats. The 2b ruling
+(N43) adds SQ7g5 (~0.5 d), the agent's side of the handover.
 
 Read only these, in every unit:
 
 1. squadra `CLAUDE.md` (hard invariant: no silent broadening on the claim
-   path); `docs/board-writes/LEDGER.md` rows SQ7g–SQ7g4, SQ7f and SQ7h, notes
-   N41 (with Rich's rulings) and N42, and the previous SQ7g unit's session log
-   row and note, if any.
-2. Juval's session, sections Decision, "The contract as it should read",
-   "Every host read of the workspace", "The test that decides 2a or 2b" and
-   Sequencing. At writing it is uncommitted in a board-knowledge worktree:
-   `~/Code/board-knowledge/.claude/worktrees/sq7d-session/sessions/2026-10-28-juval-sq7d-push-contract.md`
-   (if it has merged since, read it from board-knowledge `main`). Read it;
-   don't write, move or commit it.
+   path); `docs/board-writes/LEDGER.md` rows SQ7g–SQ7g5, SQ7f and SQ7h, notes
+   N41 (with Rich's rulings), N42 and N43, and the previous SQ7g unit's
+   session log row and note, if any.
+2. Juval's session, `~/Code/board-knowledge/sessions/2026-10-28-juval-sq7d-push-contract.md`
+   (on board-knowledge `main` since its PR #7): Choice (item 5 holds the 2b
+   ruling), and sections Decision, "Options, priced" (row 2b), "The contract
+   as it should read", "Every host read of the workspace" and Sequencing.
+   "The test that decides 2a or 2b" is history now. Read it; don't write it.
 3. Eric's naming session, `~/Code/board-knowledge/sessions/2026-10-28-eric-sq7g-workspace-names.md`
-   (uncommitted at writing). Its names are binding (below). Read; don't write it.
+   (on board-knowledge `main`). Its names are binding (below). Read; don't
+   write it.
 4. The code your unit touches (listed per unit). The one consumer compose file,
    `~/Code/gswa-backend/.squadra/compose.yaml` (app-backend), is read-only.
 
@@ -64,8 +69,8 @@ writing it in.
   Workspace is a berth in fleet docs. In **Attempt**, "worktree" becomes
   "workspace" (twice).
 - Code renames, Eric's table: `worktree.py` → `workspace.py`; `WorktreeAccess`
-  → `WorkspaceAccess`; `GitWorktreeAccess` → `FetchWorkspaceAccess` (2a;
-  `BundleWorkspaceAccess` names 2b if it's ever built); `WorktreeCreateResult`
+  → `WorkspaceAccess`; `GitWorktreeAccess` → `BundleWorkspaceAccess` (2b,
+  ruled in N43; `FetchWorkspaceAccess` named 2a, which isn't built); `WorktreeCreateResult`
   → `WorkspaceCreateResult`; `DryRunWorktree` → `DryRunWorkspace`;
   `_worktree_for` / `SandboxSpec.worktree` / `TickSeams.worktree` →
   `_workspace_for` / `.workspace` / `.workspace`; `CleanupAccess.remove_worktree`
@@ -79,8 +84,11 @@ writing it in.
   verification when `main` hasn't moved. Commits are *pushed from*
   quarantine, never "released" or "promoted".
 - **`WorkspaceAccess.import_commits(attempt)`** returns a Whole Value,
-  `QuarantinedTip(attempt, ref, sha)`. "Import" is the contract and "fetch" is
-  2a's transport. Write `import_commits` in full.
+  `QuarantinedTip(attempt, ref, sha)`. "Import" is the contract and the
+  bundle is 2b's transport. Write `import_commits` in full.
+- **Not yet named (2b, N43):** the bundle's filename beside `outcome.json` in
+  `.squadra/`, and `increment.json`'s field for the recorded base. SQ7g2
+  asks Eric for both before writing either (SQ7g5 builds the field).
 - **`ResolvedRemote(url, credential)`**, returned by `TargetRemote.resolve() ->
   ResolvedRemote | None` (never a `ResolvedRemote` with no credential). It
   asserts at construction that the credential's host is the URL's host. Never
@@ -147,23 +155,44 @@ writing it in.
    relative to the compose file, which lives in the workspace
    (`<workspace>/.squadra/compose.yaml`). So squadra setting `FLEET_WORKSPACE`
    (Eric's name) changes nothing until app-backend renames its variable.
-9. **The uid question is open** (N41, Rich's ruling 5). `squadra-<name>.service`
-   renders `User=azureuser` (`units.DEFAULT_USER`); app-backend's `AGENT_UID`
-   defaults to 1000; nothing records azureuser's uid. app-backend's own
-   SMOKE.md step 4 already requires the agent uid to equal `/work`'s owner,
-   "so commits into the bind mount need no chown". So a mismatch breaks the
-   agent's writes before it reaches the import, and the cheaper fix is
-   setting app-backend's `AGENT_UID` to azureuser's uid, not 2b.
-   `gswa-fleet-host` is deallocated. **Never start it from a session**:
-   `squadra.timer` fires `OnBootSec=2min`, so starting it starts live ticks.
+9. **The uid no longer decides the transport, but it still matters** (N41,
+   N43). `squadra-<name>.service` renders `User=azureuser`
+   (`units.DEFAULT_USER`); app-backend's `AGENT_UID` defaults to 1000;
+   nothing records azureuser's uid. Under 2b the import reads a file, so it
+   doesn't care. But app-backend's SMOKE.md step 4 requires the agent uid to
+   equal `/work`'s owner, "so commits into the bind mount need no chown", and
+   SQ7g1 makes the workspace as the service user, so a mismatch stops the
+   agent committing. That is checked when the in-container runner is wired,
+   not in SQ7g. `gswa-fleet-host` is deallocated. **Never start it from a
+   session**: `squadra.timer` fires `OnBootSec=2min`, so starting it starts
+   live ticks.
+10. **The bundle's writer is the runner skill, and it has no base to name**
+    (N43). `outcome.json` is written by the runner skill: squadra scaffolds it
+    from `src/squadra/_templates/runner-skill.md`, and app-backend keeps its
+    own copy, `.claude/skills/afk-slice-runner/SKILL.md`. No claude-skills
+    plugin holds a runner, so Juval's "claude-skills change" is squadra's
+    template plus app-backend's copy. `increment.json` (`IncrementContext`:
+    issue, title, tasks, predecessor states) carries no base, so the agent
+    can't name the bundle's base today. SQ7g5 adds it.
 
 ## Decisions carried, not blocking
 
-- **The uid question** (fact 9): not blocking, as N41 proposed. The import
-  fails closed when the effective uid is 0, or when the workspace directory's
-  or its `.git`'s owner isn't the effective uid. The message names both uids.
-  The cross-user acceptance step runs on the fleet-host as Rich's step (below,
-  after SQ7g2 merges), and it settles 2a or 2b.
+- **The transport: 2b, ruled** (Rich, 2026-12-03, N43). The agent writes a
+  bundle and the host imports from it; the path fetch (2a) isn't built. That
+  retires the owner-mismatch refusal, Juval's alternates test, the
+  cross-user script and Rich's fleet-host step. The import still refuses to
+  run as root.
+- **An exit with no bundle keeps no commits: ruled** (Rich, 2026-12-04,
+  adopting Juval's decision as written; N43, board-knowledge
+  `sessions/2026-12-04-juval-no-bundle-exit-commits.md`). The import deletes
+  the Attempt's quarantine ref first, returns `None`, records "no bundle
+  handed over" in `last_error`, the board comment says no commits were
+  kept, and the workspace is removed. That re-rules SQ7g0's Q1: every exit
+  imports its *handed-over bundle*, not its commits. The template writes the
+  bundle on every exit the runner chooses (SQ7g5). No exit-time backstop in
+  `runner-wrap.sh` and no `compose exec` before a stop. A wrapper checkpoint
+  during the run waits on a trigger (the first time a human looks for a
+  no-bundle exit's commits) and belongs to the in-container runner's wiring.
 - **Eric's blocking question and where workspaces live: ruled** in SQ7g0
   (N42, "Rich's rulings, 2026-10-29"). SQ7g0 ran before SQ7g1, so SQ7g1
   builds the location and SQ7g2 builds the exit sequence. In short:
@@ -281,40 +310,55 @@ can't be cut. If the renames run long, the config-key rename and its refusal
 can go to SQ7g2's start; the module and type renames can't, since
 SQ7g2 builds on them.
 
-### SQ7g2 · the import, its verification and the Attempt's exit (~2 d after SQ7g0's exit-sequence ruling, was ~1.25 d; Juval's C, A for §3, E's discriminating test)
+### SQ7g2 · the import, its verification and the Attempt's exit (~2.25 d after the 2b ruling, was ~2 d; Juval's C, A for §3)
 
-Gate addition: SQ7g0 done (N42's rulings recorded, 2026-10-29). Build its Q1
-ruling: one exit sequence for every exit short of finalize, the quarantine
-ref's retention, and the glossary and board wording that follow. SQ7g1 built
-the location.
+Gate addition: SQ7g0 done (N42's rulings recorded, 2026-10-29). Build SQ7g0's
+Q1 ruling as N43 re-ruled it: one exit sequence for every exit short of
+finalize that imports the Attempt's handed-over bundle, the quarantine ref's
+retention, and the glossary and board wording that follow. SQ7g1 built the
+location.
 
-Code: `workspace.py`, `engines.py`, `supervisor.py` (`_build_facts`,
+Code: `workspace.py`, `manifest.py` (the bundle's filename, beside
+`outcome.json`), `engines.py`, `supervisor.py` (`_build_facts`,
 `_read_commits_present`, `_retry`, `_escalate`, `_escalate_egress`, the timeout
 path, `_relinquish`, `_finalize`, `TickSeams`, `dry_run_seams`), `dry_run.py`,
 `cleanup.py`, `status.py` (the persisted manifest result), `board.py` (the
 Reaped, Relinquished and Escalated texts, both dialects); `GLOSSARY.md`,
-`GLOSSARY-SETTLED.md`; `docs/fleet-host/SMOKE.md`.
+`GLOSSARY-SETTLED.md`.
 
-- `FetchWorkspaceAccess.import_commits(attempt) -> QuarantinedTip | None`:
-  refuse as root or on an owner mismatch (the uid rule above). Delete the
-  Attempt's quarantine ref first (fact 3), then run `fetch <workspace path>
-  refs/heads/<branch>:<quarantine ref>` from `FLEET_HOME`
-  (`work_dir=FLEET_HOME`), and read the tip there. No git runs with the
-  workspace as `work_dir`.
+- First: `/ask-eric` by hand for the two unnamed names (the bundle's
+  filename, `increment.json`'s base field; see Names), and for the no-bundle
+  wording (N43): the Reaped, Relinquished and Escalated variants that say no
+  commits were kept, and the `last_error` text ("no bundle handed over" is
+  Juval's placeholder).
+- `BundleWorkspaceAccess.import_commits(attempt) -> QuarantinedTip | None`:
+  refuse as root. Read the Attempt's bundle from the workspace's `.squadra/`
+  without following symlinks, refusing anything but a regular file, and copy
+  it host-side (under `fleet_root/<item>/`) before git reads it, so the agent
+  can't swap it mid-import. Delete the Attempt's quarantine ref first (fact
+  3), then run `fetch <bundle copy> refs/heads/<branch>:<quarantine ref>` from
+  `FLEET_HOME` (`work_dir=FLEET_HOME`), read the tip there, and delete the
+  copy. Only that one ref is fetched, whatever else the bundle lists. No git
+  runs with the workspace as `work_dir` or as a repository argument. No
+  bundle: the ref is still deleted first (unconditionally, or a stale ref
+  from a reused Attempt number would verify), and the import returns `None`,
+  which the Engine reads as no commits (N43).
 - The verification Engine, pure, in `engines.py`: takes the recorded base and
   the facts read in `FLEET_HOME` about the `QuarantinedTip` (is-ancestor,
   `base..tip` count) and returns a verdict. `commits_present` is that verdict,
   counted in `FLEET_HOME`; the workspace path leaves its signature.
 - The import is a mutating seam (fact 4). `DryRunWorkspace.import_commits`
-  runs a read-only `ls-remote <workspace>` from `FLEET_HOME`, logs `[dry-run]
-  WOULD import`, and approximates commits as "the branch exists and its tip ≠
-  base". Fix the `TickSeams` docstring's read/write lists.
+  makes the same no-follow copy, runs a read-only `git bundle list-heads` on
+  it, logs `[dry-run] WOULD import`, and approximates commits as "the bundle
+  lists the branch and its tip ≠ base". Fix the `TickSeams` docstring's
+  read/write lists.
 - **The exit sequence (SQ7g0, Q1; Juval's option C).** One sequence for every
   exit short of finalize: retry, escalate, egress-escalate (today
   `_escalate_egress` only tears down and leaves the workspace in place),
   timeout and relinquish. Each trigger stays in its own code, and all five
   call the sequence after the container is stopped:
-  1. import the Attempt's commits into its quarantine ref;
+  1. import the Attempt's handed-over bundle into its quarantine ref (N43
+     re-ruled Q1: a bundle, not whatever commits the workspace holds);
   2. persist the manifest result (`read_manifest`'s data, not a copy of the
      file) under `fleet_root/<item>/`, keyed by Attempt;
   3. `remove_workspace`.
@@ -324,81 +368,60 @@ Reaped, Relinquished and Escalated texts, both dialects); `GLOSSARY.md`,
   retry and escalate, where the import runs a second time; accept that. It
   is gated on the workspace being present and runs in that order, so a
   rerun after an interrupted exit skips the import and the ref survives.
-  An import refusal (root, owner mismatch) goes in `last_error`, and the
-  workspace is removed anyway.
+  An import refusal (root, a symlinked or non-regular bundle) goes in
+  `last_error`, and the workspace is removed anyway. An exit with no bundle
+  (Rich, 2026-12-04, N43) keeps no commits: no ref, `last_error` says no
+  bundle was handed over, the board comment says no commits were kept, and
+  the workspace is removed.
 - **Retention.** Finalize deletes every `refs/squadra/quarantine/<item>/*`
   (`delete_quarantine` for the Increment). Otherwise refs stay until a human
   deletes them. Build nothing finer.
 - **Words.** The Reaped, Relinquished and Escalated comments (ADO and GitHub)
   take Eric's wording: workspace removed, commits kept in quarantine ref
-  `refs/squadra/quarantine/<item>/<n>`; Escalated's clean restart says to
+  `refs/squadra/quarantine/<item>/<n>`, or Eric's no-bundle variant when the
+  Attempt handed over no bundle (never the promise unconditionally); Escalated's clean restart says to
   inspect or delete `refs/squadra/quarantine/<item>/*` in `FLEET_HOME` first.
   The glossary takes Eric's Quarantine ref, Attempt and Relinquish entries
   verbatim, plus GLOSSARY-SETTLED rows (Quarantine ref; rejected quarantine
   branch, archive; sessions `2026-10-29-eric-sq7g0-quarantine-ref-entries`).
-- Juval's test 2 (alternates: a blob that exists only in a host repo named by
-  the workspace's `objects/info/alternates` never lands in quarantine; if it
-  does, refuse a workspace with alternates, or record 2b's trigger). His
-  test 1 (cross-user) as a script, `docs/fleet-host/workspace-import-check.sh`,
-  pure bash and git, with no squadra import, so it runs on the fleet-host
-  before any release. It makes a temp `FLEET_HOME` and a workspace owned by
-  `--agent-uid`, imports as `--import-user` with only
-  `safe.directory=<FLEET_HOME>`, plants marker keys (`core.fsmonitor`,
-  `core.sshCommand`, `uploadpack.packObjectsHook`, `core.pager`,
-  `diff.external`) in the workspace, and prints PASS or FAIL per check with
-  `git --version`. The suite runs it same-user, so it can't rot. A SMOKE.md
-  section gives Rich's step (below).
+- Juval's tests 1 and 2 (cross-user, alternates) and the fleet-host script
+  are retired by N43: the host never opens the workspace as a repository.
+  Their place is taken by the bundle tests below.
 - ADR-0002 addendum, §3: the completion triple's commits are `base..tip` of
   the Attempt's quarantine ref in `FLEET_HOME`.
 - Tests: N41's `test_b_the_commit_count_reads_the_agent_repo…` inverted (a
   fake `refs/remotes/origin/main` and one commit in the workspace read as
   nothing unless the branch imports and verifies). A stale ref from Attempt n
-  never passes Attempt n+1. The import refuses on root and on an owner
-  mismatch. The dry-run decorator writes no ref. Juval's exit test: plant a
+  never passes Attempt n+1. The import refuses on root. Bundle tests: a
+  bundle that is a symlink (pointing at a host file) or not a regular file is
+  refused and its target never read; a bundle listing extra refs (another
+  `refs/heads/*`, a `refs/squadra/*`) lands only the Attempt's branch; a
+  bundle whose prerequisite isn't in `FLEET_HOME`, or whose tip doesn't
+  descend from the recorded base, imports nothing that verifies; a missing
+  bundle reads as no commits; marker `core.fsmonitor`, `core.sshCommand`,
+  `uploadpack.packObjectsHook`, `core.pager` and `diff.external` in the
+  workspace's config never fire during the import. The dry-run decorator
+  writes no ref. Juval's exit test: plant a
   marker as the workspace's `core.fsmonitor` and `core.pager` and a symlink
   pointing out of it, then run each of the five exits plus one interrupted
   and rerun exit. Assert the marker never fired, the ref resolves to the
   Attempt's tip, the manifest result is persisted, the workspace is gone and
   the symlink's target is intact. Finalize deletes all the Increment's refs.
+  Juval's two no-bundle tests (N43): a workspace holding commits but no
+  bundle ends each exit with no ref, a `last_error` and the workspace
+  removed; and the same-key test, where an old
+  `refs/squadra/quarantine/<item>/1` is present when a clean restart reuses
+  Attempt 1 and leaves no bundle, so the ref must be deleted and the run must
+  read as no commits, even with a valid manifest.
 
 Cut line: the import, the Engine, `commits_present` in `FLEET_HOME`, the
-dry-run seam, the exit sequence with its five callers and its test, and tests
-1–2 can't be cut. The board-comment wording can trail into SQ7g3's start. If the script runs long, its SMOKE
-section can trail into SQ7g3's start; the script itself can't.
+dry-run seam, the exit sequence with its five callers and its test, and the
+bundle tests can't be cut. The board-comment wording can trail into SQ7g3's
+start.
 
-**Rich's fleet-host step (after SQ7g2 merges; ~1 h; never run by a session).**
-Starting the VM starts live ticks, so stop the timer within two minutes of
-boot. `<rg>` is the VM's resource group (not recorded in squadra).
-
-```bash
-az vm start -g <rg> -n gswa-fleet-host
-ssh azureuser@<fleet-host>
-# within 2 minutes of boot (OnBootSec=2min):
-systemctl list-timers --all 'squadra*'
-sudo systemctl stop 'squadra*.timer'
-while systemctl is-active --quiet 'squadra*.service'; do sleep 5; done
-
-# the uid question
-id -u azureuser
-systemctl show -p User --value "squadra-${FLEET_NAME}.service"   # squadra.service on a pre-name host
-docker image inspect gswa-fleet-sandbox:dev --format '{{.Config.User}}'   # if the image exists
-grep -s AGENT_UID /opt/squadra/fleet-host.env
-
-# the cross-user import check (copy the script from the merged SQ7g2)
-sudo bash workspace-import-check.sh --agent-uid 1000 --import-user azureuser
-sudo bash workspace-import-check.sh --agent-uid 1000 --import-user root   # record what git does; squadra's import refuses root anyway
-
-# leave it as found
-sudo systemctl start 'squadra*.timer'   # only if it was active before; else skip
-az vm deallocate -g <rg> -n gswa-fleet-host
-```
-
-Outcomes, recorded by the next session in N42: azureuser's uid equals the
-agent's, and the check passes → 2a holds (the import refuses root anyway).
-They differ → first set app-backend's `AGENT_UID` to azureuser's uid (fact 9),
-then re-run. The check fails as the service user → 2b's trigger: a new row
-(`BundleWorkspaceAccess`, +~0.5 d, and a claude-skills change for the
-fleet-mode skill to write the bundle).
+**No fleet-host step.** The cross-user check and Rich's fleet-host step
+existed to choose between 2a and 2b; the 2b ruling retired them (N43). The
+uid check (fact 9) moves to the in-container runner's wiring.
 
 ### SQ7g3 · `ResolvedRemote`, `FleetHome` and the push contract (~0.75 d; Juval's D, A for §1, the rest of E)
 
@@ -445,7 +468,38 @@ stop at a green commit and add an SQ7g3b row for what's left. Never cut the
 - The ADO helper answers only for its own `host=` (Juval's optional item). It
   changes bytes SQ7 pinned, so it waits on Rich's call.
 - The dry-run approximation's polish (e.g. reporting the would-be commit count
-  from `ls-remote` plus the recorded base instead of "tip ≠ base").
+  from `bundle list-heads` plus the recorded base instead of "tip ≠ base").
+
+### SQ7g5 · the agent's side of the bundle (~0.5 d; N43; after SQ7g2, which fixes the bundle contract)
+
+Code: `domain.py` (`IncrementContext`), `manifest.py` (`write_increment_context`),
+`supervisor.py` (where `increment.json` is written), `_templates/runner-skill.md`,
+README (the upgrade line); the manifest and scaffold tests. Not
+`runner-wrap.sh` (N43).
+
+- `increment.json` gains the recorded base (SQ7g1 records it host-side),
+  under the name Eric gave in SQ7g2. The host writes it before launch, as
+  today's fields.
+- The runner-skill template's final act becomes two writes: the bundle of the
+  Attempt's branch from that base (`git bundle create`, run by the agent in
+  its own workspace) into the filename SQ7g2 fixed, then `outcome.json`
+  last, so a valid manifest still implies a completed run. Its contract text
+  says the bundle is how commits reach the host, and that the host reads
+  nothing else of the repository.
+- The bundle is written on every exit the runner chooses, not only in the
+  final act (Rich, 2026-12-04, N43): the `needs-decision` and `failed`
+  parks, and step 6's transient-failure exit ("exit non-zero without a
+  manifest"), which writes the bundle and still no manifest. The template
+  says an exit with no bundle keeps no commits.
+- Not here (N43): no exit-time backstop in `runner-wrap.sh`, and no
+  `compose exec` before a host-side stop. A wrapper checkpoint during the
+  run waits on its trigger and belongs to the in-container runner's wiring.
+- README: one upgrade line telling consumers to update their copy of the
+  runner skill (squadra never overwrites a scaffolded copy).
+  app-backend's copy (`.claude/skills/afk-slice-runner/SKILL.md`) is Rich's
+  coordinated change; note it in the ledger, don't write it.
+
+Cut line: the base field and the template's bundle step can't be cut.
 
 ## Out of scope for every unit
 
@@ -457,7 +511,8 @@ stop at a green commit and add an SQ7g3b row for what's left. Never cut the
   rename first (noted on SQ7h's row); don't build it.
 - SQ7c, N38's `agent_environ` gap.
 - Any write to app-backend (`gswa-backend`), claude-skills or board-knowledge.
-  The app-backend rename and `AGENT_UID` change are Rich's.
+  The app-backend rename, the `AGENT_UID` change and app-backend's runner-skill
+  copy (the bundle step, SQ7g5) are Rich's.
 - Any tick, live or dry, against a real board; any network git op; starting
   `gswa-fleet-host`; any container run on Rich's Mac.
 
@@ -465,7 +520,7 @@ stop at a green commit and add an SQ7g3b row for what's left. Never cut the
 
 Run the four validation commands in `CLAUDE.md`. Update
 `docs/board-writes/LEDGER.md`: the unit's row status, a note for anything a
-later unit or Rich needs (recorded choices, cuts, the fleet-host outcome), and
-the session log. Commit, push, open the PR. Tell Rich the PR URL, what was
-built, what was cut, and (after SQ7g2) that the fleet-host step is ready for
-him.
+later unit or Rich needs (recorded choices, cuts, Eric's names), and the
+session log. Commit, push, open the PR. Tell Rich the PR URL, what was built
+and what was cut, and (after SQ7g5) that app-backend's runner-skill copy needs
+the bundle step.
