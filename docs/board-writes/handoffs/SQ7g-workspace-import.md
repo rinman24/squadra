@@ -2,9 +2,7 @@
 
 Rich starts a fresh `claude` session in `~/Code/squadra` and gives it this file,
 once per unit. Each session builds the first of SQ7g1, SQ7g2, SQ7g3, SQ7g5
-whose ledger row isn't done. SQ7g2 also waits on Rich's ruling of N43's
-question (what the exit sequence imports when the agent left no bundle).
-SQ7g4 floats and isn't started from this file without Rich asking.
+whose ledger row isn't done. SQ7g4 floats and isn't started from this file without Rich asking.
 Gate: the previous unit's PR (for SQ7g1, this handoff's PR) merged on squadra
 `main`, and no other board-writes unit in flight. Fetch first, then
 fast-forward the `feat/board-writes` worktree (`.claude/worktrees/board-writes`)
@@ -184,13 +182,17 @@ writing it in.
   retires the owner-mismatch refusal, Juval's alternates test, the
   cross-user script and Rich's fleet-host step. The import still refuses to
   run as root.
-- **Open for Rich before SQ7g2 (N43): commits on an exit with no bundle.**
-  The runner writes the bundle in its final act, so a crash, timeout,
-  egress-escalate or relinquish usually leaves none, and the exit sequence
-  then removes the workspace and its commits with it. Options in N43: (a)
-  accept it, (b) `runner-wrap.sh`'s backstop writes the bundle inside the
-  container (recommended), (c) (b) plus a `compose exec` before a host-side
-  stop. SQ7g2 builds whichever Rich rules; don't start it without the ruling.
+- **An exit with no bundle keeps no commits: ruled** (Rich, 2026-12-04,
+  adopting Juval's decision as written; N43, board-knowledge
+  `sessions/2026-12-04-juval-no-bundle-exit-commits.md`). The import deletes
+  the Attempt's quarantine ref first, returns `None`, records "no bundle
+  handed over" in `last_error`, the board comment says no commits were
+  kept, and the workspace is removed. That re-rules SQ7g0's Q1: every exit
+  imports its *handed-over bundle*, not its commits. The template writes the
+  bundle on every exit the runner chooses (SQ7g5). No exit-time backstop in
+  `runner-wrap.sh` and no `compose exec` before a stop. A wrapper checkpoint
+  during the run waits on a trigger (the first time a human looks for a
+  no-bundle exit's commits) and belongs to the in-container runner's wiring.
 - **Eric's blocking question and where workspaces live: ruled** in SQ7g0
   (N42, "Rich's rulings, 2026-10-29"). SQ7g0 ran before SQ7g1, so SQ7g1
   builds the location and SQ7g2 builds the exit sequence. In short:
@@ -310,9 +312,9 @@ SQ7g2 builds on them.
 
 ### SQ7g2 · the import, its verification and the Attempt's exit (~2.25 d after the 2b ruling, was ~2 d; Juval's C, A for §3)
 
-Gate addition: SQ7g0 done (N42's rulings recorded, 2026-10-29), and N43's
-question (an exit with no bundle) ruled by Rich. Build SQ7g0's Q1 ruling: one
-exit sequence for every exit short of finalize, the quarantine ref's
+Gate addition: SQ7g0 done (N42's rulings recorded, 2026-10-29). Build SQ7g0's
+Q1 ruling as N43 re-ruled it: one exit sequence for every exit short of
+finalize that imports the Attempt's handed-over bundle, the quarantine ref's
 retention, and the glossary and board wording that follow. SQ7g1 built the
 location.
 
@@ -325,7 +327,10 @@ Reaped, Relinquished and Escalated texts, both dialects); `GLOSSARY.md`,
 `GLOSSARY-SETTLED.md`.
 
 - First: `/ask-eric` by hand for the two unnamed names (the bundle's
-  filename, `increment.json`'s base field; see Names).
+  filename, `increment.json`'s base field; see Names), and for the no-bundle
+  wording (N43): the Reaped, Relinquished and Escalated variants that say no
+  commits were kept, and the `last_error` text ("no bundle handed over" is
+  Juval's placeholder).
 - `BundleWorkspaceAccess.import_commits(attempt) -> QuarantinedTip | None`:
   refuse as root. Read the Attempt's bundle from the workspace's `.squadra/`
   without following symlinks, refusing anything but a regular file, and copy
@@ -335,7 +340,9 @@ Reaped, Relinquished and Escalated texts, both dialects); `GLOSSARY.md`,
   `FLEET_HOME` (`work_dir=FLEET_HOME`), read the tip there, and delete the
   copy. Only that one ref is fetched, whatever else the bundle lists. No git
   runs with the workspace as `work_dir` or as a repository argument. No
-  bundle: `None`, which the Engine reads as no commits.
+  bundle: the ref is still deleted first (unconditionally, or a stale ref
+  from a reused Attempt number would verify), and the import returns `None`,
+  which the Engine reads as no commits (N43).
 - The verification Engine, pure, in `engines.py`: takes the recorded base and
   the facts read in `FLEET_HOME` about the `QuarantinedTip` (is-ancestor,
   `base..tip` count) and returns a verdict. `commits_present` is that verdict,
@@ -350,7 +357,8 @@ Reaped, Relinquished and Escalated texts, both dialects); `GLOSSARY.md`,
   `_escalate_egress` only tears down and leaves the workspace in place),
   timeout and relinquish. Each trigger stays in its own code, and all five
   call the sequence after the container is stopped:
-  1. import the Attempt's commits into its quarantine ref;
+  1. import the Attempt's handed-over bundle into its quarantine ref (N43
+     re-ruled Q1: a bundle, not whatever commits the workspace holds);
   2. persist the manifest result (`read_manifest`'s data, not a copy of the
      file) under `fleet_root/<item>/`, keyed by Attempt;
   3. `remove_workspace`.
@@ -361,14 +369,17 @@ Reaped, Relinquished and Escalated texts, both dialects); `GLOSSARY.md`,
   is gated on the workspace being present and runs in that order, so a
   rerun after an interrupted exit skips the import and the ref survives.
   An import refusal (root, a symlinked or non-regular bundle) goes in
-  `last_error`, and the workspace is removed anyway. What the sequence does
-  when the agent left no bundle is N43's question; build Rich's ruling.
+  `last_error`, and the workspace is removed anyway. An exit with no bundle
+  (Rich, 2026-12-04, N43) keeps no commits: no ref, `last_error` says no
+  bundle was handed over, the board comment says no commits were kept, and
+  the workspace is removed.
 - **Retention.** Finalize deletes every `refs/squadra/quarantine/<item>/*`
   (`delete_quarantine` for the Increment). Otherwise refs stay until a human
   deletes them. Build nothing finer.
 - **Words.** The Reaped, Relinquished and Escalated comments (ADO and GitHub)
   take Eric's wording: workspace removed, commits kept in quarantine ref
-  `refs/squadra/quarantine/<item>/<n>`; Escalated's clean restart says to
+  `refs/squadra/quarantine/<item>/<n>`, or Eric's no-bundle variant when the
+  Attempt handed over no bundle (never the promise unconditionally); Escalated's clean restart says to
   inspect or delete `refs/squadra/quarantine/<item>/*` in `FLEET_HOME` first.
   The glossary takes Eric's Quarantine ref, Attempt and Relinquish entries
   verbatim, plus GLOSSARY-SETTLED rows (Quarantine ref; rejected quarantine
@@ -396,6 +407,12 @@ Reaped, Relinquished and Escalated texts, both dialects); `GLOSSARY.md`,
   and rerun exit. Assert the marker never fired, the ref resolves to the
   Attempt's tip, the manifest result is persisted, the workspace is gone and
   the symlink's target is intact. Finalize deletes all the Increment's refs.
+  Juval's two no-bundle tests (N43): a workspace holding commits but no
+  bundle ends each exit with no ref, a `last_error` and the workspace
+  removed; and the same-key test, where an old
+  `refs/squadra/quarantine/<item>/1` is present when a clean restart reuses
+  Attempt 1 and leaves no bundle, so the ref must be deleted and the run must
+  read as no commits, even with a valid manifest.
 
 Cut line: the import, the Engine, `commits_present` in `FLEET_HOME`, the
 dry-run seam, the exit sequence with its five callers and its test, and the
@@ -457,8 +474,8 @@ stop at a green commit and add an SQ7g3b row for what's left. Never cut the
 
 Code: `domain.py` (`IncrementContext`), `manifest.py` (`write_increment_context`),
 `supervisor.py` (where `increment.json` is written), `_templates/runner-skill.md`,
-`_scripts/runner-wrap.sh` if N43's ruling is (b) or (c), README (the upgrade
-line); the manifest, scaffold and hermetic runner-wrap tests.
+README (the upgrade line); the manifest and scaffold tests. Not
+`runner-wrap.sh` (N43).
 
 - `increment.json` gains the recorded base (SQ7g1 records it host-side),
   under the name Eric gave in SQ7g2. The host writes it before launch, as
@@ -469,9 +486,14 @@ line); the manifest, scaffold and hermetic runner-wrap tests.
   last, so a valid manifest still implies a completed run. Its contract text
   says the bundle is how commits reach the host, and that the host reads
   nothing else of the repository.
-- N43's ruling decides the rest: under (b) or (c), `runner-wrap.sh`'s exit
-  backstop writes the bundle when the runner left none, run as the agent
-  inside the container, with a hermetic test against the stubbed `claude`.
+- The bundle is written on every exit the runner chooses, not only in the
+  final act (Rich, 2026-12-04, N43): the `needs-decision` and `failed`
+  parks, and step 6's transient-failure exit ("exit non-zero without a
+  manifest"), which writes the bundle and still no manifest. The template
+  says an exit with no bundle keeps no commits.
+- Not here (N43): no exit-time backstop in `runner-wrap.sh`, and no
+  `compose exec` before a host-side stop. A wrapper checkpoint during the
+  run waits on its trigger and belongs to the in-container runner's wiring.
 - README: one upgrade line telling consumers to update their copy of the
   runner skill (squadra never overwrites a scaffolded copy).
   app-backend's copy (`.claude/skills/afk-slice-runner/SKILL.md`) is Rich's
