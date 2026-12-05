@@ -19,8 +19,12 @@ An increment with neither attribute is still an increment; the kind of change it
 _Avoid_: Slice, vertical slice, infrastructure increment
 
 **Attempt**:
-One claim of an Increment and all the work done under it: its branch, worktree, sandbox and, if any, PR. Its identity is the Increment plus its attempt number, counted from 1 and bounded by the attempt budget. A failed Attempt requeues the Increment, and the next claim starts the next Attempt from a fresh worktree. An Attempt also ends when its Increment is withdrawn in flight. The fleet relinquishes the claim, and nothing is requeued.
+One claim of an Increment and all the work done under it: its branch, workspace, sandbox and, if any, PR. Its identity is the Increment plus its attempt number, counted from 1 and bounded by the attempt budget. A failed Attempt requeues the Increment, and the next claim starts the next Attempt from a fresh workspace. An Attempt also ends when its Increment is withdrawn in flight. The fleet relinquishes the claim, and nothing is requeued.
 _Avoid_: Run (a run is the Runner's session), retry as a noun (Retry stays a verb, as in RetryIncrement)
+
+**Workspace**:
+The git repository an Attempt's agent works in, mounted in its sandbox as `/work`. It lives outside `FLEET_HOME`, never inside it. The fleet makes it at the claim from `FLEET_HOME` at the base commit, with no remotes, and records that base on the host. From then on it belongs to the agent: the host runs no git in it. Its commits reach the fleet only by import into `FLEET_HOME`, where they are verified and pushed. Each Attempt has its own workspace, and the next Attempt starts from a fresh one.
+_Avoid_: Worktree (a linked worktree shares the fleet home's refs and config, which is exactly what a workspace must not do), clone and checkout (both mean the fleet home's own copy, in `repo.py`), increment workspace (a workspace belongs to one Attempt). Not billet's Workspace: fleet docs call that a berth.
 
 **Withdrawn**:
 The terminal state of an Increment that will never be delivered: not claimable, not counted as done, reachable only before delivery. See ADR-0004.
