@@ -1,6 +1,6 @@
 """Unit tests for the tick's claim-only remote auth preflight (#201, SQ7, ADR-0002 §4/§11).
 
-Claiming an increment does host-side git remote ops (worktree create off ``origin/main``,
+Claiming an increment does host-side git remote ops (the fetch the workspace is made from,
 then push) with the target remote's credential — the path that 401'd on 2026-06-22
 when the ``fleet-ado-pat`` Key Vault secret expired. The remote preflight mirrors the
 claude auth preflight: a tick with a claimable increment within budget probes the
@@ -28,7 +28,7 @@ from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
 
 # fleet_root, make_status, fake_board, make_issue, fake_sandbox, fake_cleanup,
-# fake_worktree, make_seams, make_config are provided by tests/conftest.py
+# fake_workspace, make_seams, make_config are provided by tests/conftest.py
 
 
 _ADO_URL = "https://dev.azure.com/your-org/example-project/_git/app-backend"
@@ -139,7 +139,7 @@ def test_dead_credential_still_finalizes_a_merged_increment(
     assert run_tick(make_seams(remote_auth=probe), make_config()) == 0
 
     assert probe.calls == 1
-    assert fake_cleanup.deleted_branches == ["feat/increment-40-merged"]
+    assert fake_cleanup.deleted_quarantines == [(40, 1)]
     assert any(isinstance(event, Finalized) for event in fake_board.comments[40])
     assert fake_board.item_state(50) == Lifecycle.QUEUED  # claim skipped
 

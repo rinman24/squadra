@@ -22,7 +22,7 @@ from squadra.supervisor import TickSeams, run_tick
 from tests.helpers.board_fakes import GITHUB_STATES, GitHubShapedFakeBoard
 from tests.helpers.cleanup_fakes import FakeCleanup
 from tests.helpers.sandbox_fakes import FakeSandbox
-from tests.helpers.worktree_fakes import FakeWorktree
+from tests.helpers.workspace_fakes import FakeWorkspace
 
 # fleet_root + make_config + make_status come from the repo-root tests/conftest.py.
 
@@ -35,7 +35,7 @@ def _seams(board: GitHubShapedFakeBoard, sandbox: FakeSandbox | None = None) -> 
         board=board,
         sandbox=sandbox if sandbox is not None else FakeSandbox(),
         cleanup=FakeCleanup(),
-        worktree=FakeWorktree(),
+        workspace=FakeWorkspace(),
         remote_auth=lambda: RemoteAuthProbe(ok=True),
         auth_ok=lambda: True,
     )

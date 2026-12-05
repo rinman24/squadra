@@ -17,11 +17,13 @@ from squadra.config import (
     ClaimScope,
     ConfigError,
     SquadraConfig,
+    default_workspace_dir,
     item_in_claim_scope,
     load_config,
     parent_in_claim_scope,
 )
 from squadra.domain import Lifecycle
+from squadra.git_host import FleetHome
 
 
 def _load(tmp_path: Path, board_lines: str) -> SquadraConfig:
@@ -156,3 +158,113 @@ def test_item_in_claim_scope_under_whole_board_never_reads_the_parent() -> None:
         raise AssertionError("whole-board scope does not depend on the parent")
 
     assert item_in_claim_scope(read_parent, ClaimScope.WHOLE_BOARD, ()) is True
+
+
+# --- [pipeline] workspace_dir (SQ7g0's Q2 ruling, built in SQ7g1) -------------
+
+
+def _load_pipeline(
+    tmp_path: Path, pipeline_lines: str, *, fleet_root: Path | None = None
+) -> SquadraConfig:
+    home: Path = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    path: Path = home / CONFIG_FILENAME
+    path.write_text(
+        '[fleet]\nname = "test-fleet"\n[board]\nprovider = "ado"\n'
+        f'claim_scope = "whole-board"\n[pipeline]\n{pipeline_lines}',
+        encoding="utf-8",
+    )
+    return load_config(
+        config_path=path,
+        fleet_home=home,
+        fleet_root=fleet_root if fleet_root is not None else home / ".claude" / "fleet",
+    )
+
+
+def test_with_no_workspace_dir_a_fleet_home_resolves_to_its_sibling(tmp_path: Path) -> None:
+    config: SquadraConfig = _load_pipeline(tmp_path, "")
+    assert config.workspace_dir == (tmp_path / "home.workspaces").resolve()
+    assert config.workspace_dir.is_absolute()
+
+
+def test_with_no_toml_a_temp_fleet_home_resolves_to_its_sibling(tmp_path: Path) -> None:
+    home: Path = tmp_path / "app-backend"
+    home.mkdir()
+    assert default_workspace_dir(FleetHome(home)) == (tmp_path / "app-backend.workspaces").resolve()
+
+
+def test_an_absolute_workspace_dir_outside_both_is_taken(tmp_path: Path) -> None:
+    chosen: Path = tmp_path / "elsewhere" / "workspaces"
+    config: SquadraConfig = _load_pipeline(tmp_path, f'workspace_dir = "{chosen}"\n')
+    assert config.workspace_dir == chosen.resolve()
+
+
+@pytest.mark.parametrize("table", ["pipeline", "board", "fleet"])
+def test_a_toml_that_sets_worktree_dir_anywhere_is_refused(tmp_path: Path, table: str) -> None:
+    home: Path = tmp_path / "home"
+    home.mkdir()
+    sections: dict[str, str] = {
+        "fleet": 'name = "test-fleet"\n',
+        "board": 'provider = "ado"\nclaim_scope = "whole-board"\n',
+        "pipeline": "",
+    }
+    sections[table] += 'worktree_dir = ".claude/worktrees"\n'
+    path: Path = home / CONFIG_FILENAME
+    path.write_text("".join(f"[{name}]\n{body}" for name, body in sections.items()))
+    with pytest.raises(ConfigError) as raised:
+        load_config(config_path=path, fleet_home=home)
+    message: str = str(raised.value)
+    assert f"{table}.worktree_dir is no longer read" in message
+    assert "Delete the line" in message
+    assert "don't rename it to workspace_dir" in message
+    assert str((tmp_path / "home.workspaces").resolve()) in message
+
+
+def test_a_relative_workspace_dir_is_refused_not_reinterpreted(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError) as raised:
+        _load_pipeline(tmp_path, 'workspace_dir = "workspaces"\n')
+    message: str = str(raised.value)
+    assert "must be an absolute path" in message
+    assert "not read relative to FLEET_HOME" in message
+    assert "delete the line" in message
+
+
+@pytest.mark.parametrize("where", ["inside", "equal", "containing"])
+def test_a_workspace_dir_overlapping_fleet_home_is_refused(tmp_path: Path, where: str) -> None:
+    home: Path = (tmp_path / "home").resolve()
+    chosen: Path = {
+        "inside": home / ".claude" / "worktrees",
+        "equal": home,
+        "containing": tmp_path.resolve(),
+    }[where]
+    with pytest.raises(ConfigError) as raised:
+        _load_pipeline(tmp_path, f'workspace_dir = "{chosen}"\n')
+    message: str = str(raised.value)
+    assert f"overlaps FLEET_HOME {home}" in message
+    assert "outside FLEET_HOME and fleet_root" in message
+
+
+def test_a_workspace_dir_overlapping_fleet_root_is_refused(tmp_path: Path) -> None:
+    fleet_root: Path = (tmp_path / "state").resolve()
+    with pytest.raises(ConfigError, match=f"overlaps fleet_root {fleet_root}"):
+        _load_pipeline(tmp_path, f'workspace_dir = "{fleet_root / "ws"}"\n', fleet_root=fleet_root)
+
+
+def test_a_workspace_dir_reaching_fleet_home_through_a_symlink_is_refused(
+    tmp_path: Path,
+) -> None:
+    home: Path = tmp_path / "home"
+    home.mkdir()
+    link: Path = tmp_path / "looks-outside"
+    link.symlink_to(home)
+    with pytest.raises(ConfigError, match="overlaps FLEET_HOME"):
+        _load_pipeline(tmp_path, f'workspace_dir = "{link / "ws"}"\n')
+
+
+def test_the_default_is_refused_when_fleet_root_sits_inside_it(tmp_path: Path) -> None:
+    fleet_root: Path = tmp_path / "home.workspaces" / "state"
+    with pytest.raises(ConfigError) as raised:
+        _load_pipeline(tmp_path, "", fleet_root=fleet_root)
+    message: str = str(raised.value)
+    assert "the default workspace_dir" in message
+    assert "overlaps fleet_root" in message

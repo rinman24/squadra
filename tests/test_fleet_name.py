@@ -8,7 +8,7 @@ stamped for another name, or is unstamped from before names existed, refuses to
 tick while increment dirs hold its work.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 import subprocess
 
@@ -90,7 +90,9 @@ class _RecordingDocker:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
 
-    def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    def __call__(
+        self, argv: Sequence[str], _extra_env: Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
         return subprocess.CompletedProcess(list(argv), 0, "", "")
 

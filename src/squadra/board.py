@@ -193,12 +193,12 @@ def render_ado_html(event: CommentEvent, tags: Tags) -> str:
         case Reaped(evidence=evidence, attempt=attempt):
             return (
                 f"<p>fleet: reaped — {evidence} (attempt {attempt}); "
-                f"worktree archived, requeued for retry.</p>"
+                f"workspace removed, requeued for retry.</p>"
             )
         case Relinquished(attempt=attempt, branch=branch):
             return (
                 f"<p>fleet: relinquished — withdrawn in flight (attempt {attempt}); sandbox "
-                f"stopped, worktree archived. <code>{branch}</code> and any open PR are left "
+                f"stopped, workspace removed. <code>{branch}</code> and any open PR are left "
                 f"as they are.</p>"
             )
         case Escalated(attempt=attempt, cap=cap):
@@ -228,7 +228,7 @@ def render_github_markdown(event: CommentEvent, tags: Tags) -> str:
         case Relinquished(attempt=attempt, branch=branch):
             return (
                 f"**fleet: relinquished** — withdrawn in flight (attempt {attempt}); sandbox "
-                f"stopped, worktree archived. `{branch}` and any open PR are left as they are."
+                f"stopped, workspace removed. `{branch}` and any open PR are left as they are."
             )
         case Escalated(attempt=attempt, cap=cap):
             return (

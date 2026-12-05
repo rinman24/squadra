@@ -3,7 +3,7 @@
 The adapter is exercised against a fake command runner (the injected DI seam,
 mirroring ``AzCliAdo``'s ``run``), so no live git or docker daemon is required.
 The contract behavior — that finalize is LLM-free and a pure sequence of
-deterministic git/compose commands — is covered by the contract suite in
+deterministic git/compose/disk steps — is covered by the contract suite in
 ``tests/contract/test_cleanup_contract.py``.
 
 Every host-side **git** argv is built through :mod:`squadra.git_host` (#193), so
@@ -13,8 +13,9 @@ The ``docker compose`` teardown is not a git op and is asserted unchanged.
 """
 
 from collections.abc import Sequence
+from pathlib import Path
 
-from squadra.cleanup import CleanupResult, DeterministicCleanup
+from squadra.cleanup import CleanupResult, DeterministicCleanup, remove_tree_no_follow
 
 _REPO = "/repo"
 
@@ -55,39 +56,82 @@ class _RecordingRunner:
         return 0
 
 
-def test_delete_branch_runs_git_branch_delete() -> None:
+def _no_disk(_path: Path) -> bool:
+    """A disk remover that touches nothing and succeeds."""
+    return True
+
+
+def test_delete_quarantine_runs_update_ref_delete_on_the_attempt_ref() -> None:
     runner = _RecordingRunner()
-    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner)
-    assert cleanup.delete_branch("feat/increment-9-x") is True
+    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner, remove_tree=_no_disk)
+    assert cleanup.delete_quarantine(9, 2) is True
     assert _is_guarded_git(runner.calls[-1])
-    assert _git_subcommand(runner.calls[-1]) == ["branch", "-D", "feat/increment-9-x"]
+    assert _git_subcommand(runner.calls[-1]) == [
+        "update-ref",
+        "-d",
+        "refs/squadra/quarantine/9/2",
+    ]
 
 
-def test_delete_branch_reports_failure_on_nonzero_exit() -> None:
-    runner = _RecordingRunner(fail_on=(("branch", "-D", "feat/gone"),))
-    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner)
-    assert cleanup.delete_branch("feat/gone") is False
+def test_delete_quarantine_reports_failure_on_nonzero_exit() -> None:
+    runner = _RecordingRunner(fail_on=(("refs/squadra/quarantine/9/2",),))
+    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner, remove_tree=_no_disk)
+    assert cleanup.delete_quarantine(9, 2) is False
 
 
-def test_remove_worktree_runs_git_worktree_remove_force() -> None:
+def test_cleanup_never_deletes_a_branch_in_fleet_home() -> None:
+    # The Attempt's branch only ever lived in its workspace: `git branch -D` in
+    # FLEET_HOME would fail every tick, or delete a human's branch of that name.
     runner = _RecordingRunner()
-    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner)
-    assert cleanup.remove_worktree("/wt/increment-9") is True
-    assert _is_guarded_git(runner.calls[-1])
-    assert _git_subcommand(runner.calls[-1]) == ["worktree", "remove", "--force", "/wt/increment-9"]
+    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner, remove_tree=_no_disk)
+    cleanup.finalize(9, 1, Path("/ws/increment-9"), "increment-9")
+    assert not any("branch" in call for call in runner.calls)
+    assert not any("worktree" in call for call in runner.calls)
 
 
-def test_prune_worktrees_runs_git_worktree_prune() -> None:
-    runner = _RecordingRunner()
-    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner)
-    assert cleanup.prune_worktrees() is True
-    assert _is_guarded_git(runner.calls[-1])
-    assert _git_subcommand(runner.calls[-1]) == ["worktree", "prune"]
+def test_remove_workspace_removes_the_directory(tmp_path: Path) -> None:
+    workspace: Path = tmp_path / "ws"
+    (workspace / ".git" / "objects").mkdir(parents=True)
+    (workspace / "file.txt").write_text("agent")
+    cleanup = DeterministicCleanup(fleet_home=_REPO, run=_RecordingRunner())
+    assert cleanup.remove_workspace(workspace) is True
+    assert not workspace.exists()
+
+
+def test_remove_workspace_never_follows_a_planted_symlink(tmp_path: Path) -> None:
+    # The agent plants links pointing out of its workspace (to a host directory
+    # and a host file); removal unlinks them and leaves their targets intact.
+    host_dir: Path = tmp_path / "host"
+    host_dir.mkdir()
+    (host_dir / "keep.txt").write_text("host")
+    workspace: Path = tmp_path / "ws"
+    (workspace / "sub").mkdir(parents=True)
+    (workspace / "out-dir").symlink_to(host_dir)
+    (workspace / "sub" / "out-file").symlink_to(host_dir / "keep.txt")
+    cleanup = DeterministicCleanup(fleet_home=_REPO, run=_RecordingRunner())
+    assert cleanup.remove_workspace(workspace) is True
+    assert not workspace.exists()
+    assert (host_dir / "keep.txt").read_text() == "host"
+
+
+def test_remove_tree_unlinks_a_symlinked_workspace_root(tmp_path: Path) -> None:
+    host_dir: Path = tmp_path / "host"
+    host_dir.mkdir()
+    (host_dir / "keep.txt").write_text("host")
+    workspace: Path = tmp_path / "ws"
+    workspace.symlink_to(host_dir)
+    assert remove_tree_no_follow(workspace) is True
+    assert not workspace.is_symlink()
+    assert (host_dir / "keep.txt").read_text() == "host"
+
+
+def test_remove_workspace_of_an_absent_path_succeeds(tmp_path: Path) -> None:
+    assert remove_tree_no_follow(tmp_path / "never-made") is True
 
 
 def test_compose_down_runs_docker_compose_down_with_volumes() -> None:
     runner = _RecordingRunner()
-    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner)
+    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner, remove_tree=_no_disk)
     assert cleanup.compose_down("increment-9") is True
     # docker is not a git op — asserted verbatim (no hooks guard).
     assert runner.calls[-1] == ["docker", "compose", "-p", "increment-9", "down", "-v"]
@@ -95,50 +139,46 @@ def test_compose_down_runs_docker_compose_down_with_volumes() -> None:
 
 def test_compose_down_reports_failure_on_nonzero_exit() -> None:
     runner = _RecordingRunner(fail_on=(("compose", "-p", "increment-9", "down", "-v"),))
-    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner)
+    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner, remove_tree=_no_disk)
     assert cleanup.compose_down("increment-9") is False
 
 
-def test_finalize_runs_branch_then_worktree_then_compose_in_order() -> None:
+def test_finalize_runs_quarantine_then_workspace_then_compose_in_order() -> None:
     runner = _RecordingRunner()
-    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner)
-    result: CleanupResult = cleanup.finalize(
-        branch="feat/increment-9-x", worktree="/wt/increment-9", project="increment-9"
-    )
+    removed: list[Path] = []
+
+    def remove(path: Path) -> bool:
+        removed.append(path)
+        return True
+
+    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner, remove_tree=remove)
+    result: CleanupResult = cleanup.finalize(9, 2, Path("/ws/increment-9"), "increment-9")
     assert result == CleanupResult(
-        branch_deleted=True, worktree_removed=True, pruned=True, compose_down=True
+        quarantine_deleted=True, workspace_removed=True, compose_down=True
     )
-    # git branch -D ; git worktree remove ; git worktree prune ; docker compose down -v
-    git_subs: list[list[str]] = [_git_subcommand(c) for c in runner.calls[:3]]
-    assert all(_is_guarded_git(c) for c in runner.calls[:3])
-    assert git_subs == [
-        ["branch", "-D", "feat/increment-9-x"],
-        ["worktree", "remove", "--force", "/wt/increment-9"],
-        ["worktree", "prune"],
-    ]
-    assert runner.calls[3] == ["docker", "compose", "-p", "increment-9", "down", "-v"]
+    assert _is_guarded_git(runner.calls[0])
+    assert _git_subcommand(runner.calls[0]) == ["update-ref", "-d", "refs/squadra/quarantine/9/2"]
+    assert removed == [Path("/ws/increment-9")]
+    assert runner.calls[1] == ["docker", "compose", "-p", "increment-9", "down", "-v"]
 
 
 def test_finalize_reports_per_step_failure_without_aborting_the_sequence() -> None:
-    # The worktree remove fails, but prune + compose-down still run (best effort,
-    # deterministic): a leftover worktree must not block tearing the project down.
-    runner = _RecordingRunner(fail_on=(("worktree", "remove", "--force", "/wt/increment-9"),))
-    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner)
-    result: CleanupResult = cleanup.finalize(
-        branch="feat/increment-9-x", worktree="/wt/increment-9", project="increment-9"
-    )
+    # The workspace removal fails, but compose-down still runs (best effort,
+    # deterministic): a leftover workspace must not block tearing the project down.
+    runner = _RecordingRunner()
+    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner, remove_tree=lambda _p: False)
+    result: CleanupResult = cleanup.finalize(9, 1, Path("/ws/increment-9"), "increment-9")
     assert result == CleanupResult(
-        branch_deleted=True, worktree_removed=False, pruned=True, compose_down=True
+        quarantine_deleted=True, workspace_removed=False, compose_down=True
     )
-    # all four commands were attempted despite the worktree-remove failure
-    assert len(runner.calls) == 4
+    assert len(runner.calls) == 2
 
 
 def test_finalize_makes_no_llm_call() -> None:
     # The deterministic cleanup must never spawn claude: every command it issues
     # is git or docker, never a model call.
     runner = _RecordingRunner()
-    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner)
-    cleanup.finalize(branch="feat/x", worktree="/wt/x", project="x")
+    cleanup = DeterministicCleanup(fleet_home=_REPO, run=runner, remove_tree=_no_disk)
+    cleanup.finalize(1, 1, Path("/ws/x"), "x")
     assert all(call[0] in ("git", "docker") for call in runner.calls)
     assert not any("claude" in token for call in runner.calls for token in call)

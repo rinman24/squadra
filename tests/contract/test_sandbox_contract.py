@@ -16,7 +16,7 @@ Two implementations are exercised:
   No live Docker is required by any test here.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import json
 import subprocess
 
@@ -115,7 +115,9 @@ class _CannedDocker:
     def __init__(self, results: dict[str, tuple[int, str]]) -> None:
         self._results = results
 
-    def __call__(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    def __call__(
+        self, args: Sequence[str], _extra_env: Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str]:
         joined: str = " ".join(args)
         for verb, (code, out) in self._results.items():
             if verb in joined:

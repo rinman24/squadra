@@ -70,12 +70,16 @@ def test_init_writes_squadra_toml_and_skill_templates(tmp_path: Path) -> None:
     assert board["claim_scope"] == ""  # undeclared until the operator chooses
     assert set(pipeline) >= {
         "branch_template",
-        "worktree_dir",
         "runner_skill",
         "tdd_skill",
         "qa_skill",
         "cleanup_skill",
     }
+    # Workspaces default to <FLEET_HOME>.workspaces: neither key is written, so a
+    # scaffolded toml loads (a written worktree_dir would be refused).
+    assert "worktree_dir" not in pipeline
+    assert "workspace_dir" not in pipeline
+    assert "<FLEET_HOME>.workspaces" in (tmp_path / "squadra.toml").read_text(encoding="utf-8")
 
 
 def test_init_provider_flag_lands_in_toml(tmp_path: Path) -> None:

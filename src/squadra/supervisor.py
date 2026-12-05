@@ -17,7 +17,7 @@ decision 3) per increment:
    LifecycleAction` intents to run. This single engine subsumes the legacy
    finalize / reap / claim passes.
 3. **execute** — the orchestrator maps each intent onto the ``BoardAccess`` /
-   ``SandboxAccess`` / ``CleanupAccess`` / ``WorktreeAccess`` seams. The claim
+   ``SandboxAccess`` / ``CleanupAccess`` / ``WorkspaceAccess`` seams. The claim
    **budget** is the one cross-increment constraint that stays orchestrator-side: the
    engine emits a per-increment :class:`~squadra.domain.SignalClaimable`; the
    orchestrator claims up to ``cap`` (``FLEET_MAX_RUNNERS=0`` suppresses claims
@@ -31,7 +31,7 @@ names are configuration.
 Only the **claim/launch** path now needs a working ``claude`` (the contained
 runner is the fleet's single LLM call — finalize cleanup is deterministic, ADR-
 0002 decision 4) *and* working git auth to the target remote (claiming an increment
-does host-side git remote ops — worktree create off ``origin/main``, then push —
+does host-side git remote ops — the fetch the workspace is made from, then push —
 with the credential :mod:`squadra.remote_auth` resolves from the remote's host,
 not from the board provider). A tick with claim work pending preflights both
 before it claims: the remote via a ``git ls-remote`` with that same credential,
@@ -49,7 +49,7 @@ the board.
 A tick can be a **dry run** (``--dry-run`` / ``FLEET_DRY_RUN=1``): the full
 fact-gather + decide logic runs and reports what a real tick WOULD do, but every
 side effect — board writes, sandbox launch/teardown/exec, deterministic cleanup,
-worktree create/archive/prune, increment-context injection, the remote + claude
+workspace create and removal, increment-context injection, the remote + claude
 auth probes, and local status/marker writes — is suppressed at the ``TickSeams`` boundary
 (``dry_run_seams``), so the tick physically cannot mutate. ``FLEET_MAX_RUNNERS=0``
 is *not* a safe smoke: it only zeroes the claim budget. Use a dry run.
@@ -116,18 +116,29 @@ from squadra.domain import (
     WorkItem,
     WorkItemLinks,
 )
-from squadra.dry_run import DryRunCleanup, DryRunWorktree
-from squadra.engines import LifecycleEngine, fleet_stamp_refusal, increment_branch
+from squadra.dry_run import DryRunCleanup, DryRunWorkspace
+from squadra.engines import (
+    LifecycleEngine,
+    fleet_stamp_refusal,
+    increment_branch,
+    recorded_workspace_refusal,
+)
 from squadra.git_host import host_git_argv
 from squadra.manifest import ManifestRead, read_manifest, write_increment_context
 from squadra.remote_auth import CredentialKind, RemoteAuthProbe, RemoteCredential
 from squadra.repo import TargetRemote
 from squadra.sandbox import ComposeSandbox, DryRunSandbox, SandboxAccess
 from squadra.secrets import secret_names_from_env
-from squadra.status import FleetStatus, StatusUpdate, load_or_none, update
-from squadra.worktree import GitWorktreeAccess, WorktreeAccess
+from squadra.status import FleetStatus, FleetStatusError, StatusUpdate, load_or_none, update
+from squadra.workspace import BaseCommit, BundleWorkspaceAccess, WorkspaceAccess
 
 CLAIMED_AT_FILENAME: Final[str] = "claimed-at"
+# ``fleet_root/<item>/base-commit``: the base commit, one full SHA line. The
+# commit ``origin/<base_branch>`` resolved to in ``FLEET_HOME`` at the claim's
+# fetch. The Attempt's workspace is made at it, and the Attempt's commits are
+# ``base_commit..tip``. One per Attempt; each claim records its own. Not the base
+# ref, which is a name that moves.
+BASE_COMMIT_FILENAME: Final[str] = "base-commit"
 # ``fleet_root/fleet-name``: the ``[fleet] name`` this root belongs to (N34).
 FLEET_STAMP_FILENAME: Final[str] = "fleet-name"
 COMPOSE_FILENAME: Final[str] = "compose.yaml"
@@ -191,7 +202,7 @@ def _remote_auth_probe(fleet_home: Path | None = None) -> RemoteAuthProbe:
 
     :meth:`squadra.repo.TargetRemote.probe`: resolves the target remote from
     ``FLEET_HOME``'s ``origin`` (else ``FLEET_APP_REPO_URL``) and runs ``git
-    ls-remote`` with the credential the claim's worktree fetch uses, so it cannot
+    ls-remote`` with the credential the claim's fetch uses, so it cannot
     pass while the claim's fetch authenticates another way. A missing remote, a
     host with no credential, a rejected/expired/wrong-scope credential, a timeout,
     or no ``git`` all read as unavailable; the tick degrades to the non-claim
@@ -248,17 +259,20 @@ def _remote_auth_rejected_message(probe: RemoteAuthProbe) -> str:
 # --- fact-gathering read seams (host-side I/O; pass through in dry-run) --------
 
 
-def _read_commits_present(worktree: Path, base_ref: str) -> bool:
-    """Whether ``base_ref..HEAD`` has at least one commit in the increment worktree.
+def _read_commits_present(workspace: Path, base: BaseCommit) -> bool:
+    """Whether ``<base commit>..HEAD`` has at least one commit in the Attempt's workspace.
 
-    The substance half of the completion triple; ``base_ref`` is the ref the increment
-    branched off (``origin/main``). A worktree that does not exist yet (never
-    launched) or a git failure reads as "no commits" — never a crash.
+    The substance half of the completion triple. Counted from the recorded base
+    commit, since the workspace has no ``origin``. For SQ7g1 only this still runs
+    in the workspace, so the answer is the agent's (ledger N41); SQ7g2 counts it
+    in ``FLEET_HOME`` from the Attempt's quarantine ref instead. A workspace that
+    does not exist yet (never launched) or a git failure reads as "no commits" —
+    never a crash.
     """
-    if not worktree.is_dir():
+    if not workspace.is_dir():
         return False
     completed: subprocess.CompletedProcess[str] = subprocess.run(
-        host_git_argv("rev-list", "--count", f"{base_ref}..HEAD", work_dir=worktree),
+        host_git_argv("rev-list", "--count", f"{base.sha}..HEAD", work_dir=workspace),
         capture_output=True,
         text=True,
         check=False,
@@ -308,6 +322,24 @@ def _has_increment_dirs(fleet_root: Path) -> bool:
     return any(child.is_dir() and child.name.isdigit() for child in fleet_root.iterdir())
 
 
+def _write_base_commit(item_id: int, fleet_root: Path, sha: str) -> None:
+    """Record the Attempt's base commit, before its workspace is made."""
+    directory: Path = fleet_root / str(item_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / BASE_COMMIT_FILENAME).write_text(sha + "\n", encoding="utf-8")
+
+
+def _read_base_commit(item_id: int, fleet_root: Path) -> BaseCommit | None:
+    """Return the recorded base commit, or ``None`` when absent or malformed."""
+    path: Path = fleet_root / str(item_id) / BASE_COMMIT_FILENAME
+    if not path.is_file():
+        return None
+    try:
+        return BaseCommit(path.read_text(encoding="utf-8").strip())
+    except ValueError:
+        return None
+
+
 def _write_claimed_at(item_id: int, fleet_root: Path, timestamp: str) -> None:
     """Record the claim time so a never-started claim can be aged out and reaped."""
     directory: Path = fleet_root / str(item_id)
@@ -321,17 +353,17 @@ class TickSeams:
 
     The **mutating** seams are what ``dry_run_seams`` must wrap so a dry-run tick
     physically cannot write: board writes via ``board``; sandbox launch/teardown/
-    exec via ``sandbox``; deterministic cleanup via ``cleanup``; worktree create/
-    archive/prune via ``worktree``; the remote probe via ``remote_auth`` and the claude
+    exec via ``sandbox``; deterministic cleanup and workspace removal via
+    ``cleanup``; the claim's fetch and workspace create via ``workspace``; the remote probe via ``remote_auth`` and the claude
     auth probe via ``auth_ok`` (each spawns a process and so is itself a side
     effect a dry run must not perform); increment-context injection via
     ``write_context``; the local fleet-state writes via ``update_status`` /
-    ``write_claimed_at`` / ``write_fleet_stamp``. Keeping this exhaustive is what makes ``dry_run_seams`` a
+    ``write_base_commit`` / ``write_claimed_at`` / ``write_fleet_stamp``. Keeping this exhaustive is what makes ``dry_run_seams`` a
     write-blocking boundary rather than a flag — never add a side effect without
     routing it through a seam.
 
     The **read** seams (``inspect`` / ``read_logs`` / ``read_manifest`` /
-    ``commits_present``) gather facts and pass through unchanged under dry-run;
+    ``commits_present``, and ``workspace.read_base``) gather facts and pass through unchanged under dry-run;
     they perform no mutation, so they are real even in a dry run (the plan is
     meaningless without them, exactly as ``pid_alive`` was).
     """
@@ -339,13 +371,14 @@ class TickSeams:
     board: BoardAccess
     sandbox: SandboxAccess
     cleanup: CleanupAccess
-    worktree: WorktreeAccess
+    workspace: WorkspaceAccess
     remote_auth: Callable[[], RemoteAuthProbe] = field(default=_remote_auth_probe)
     auth_ok: Callable[[], bool] = field(default=_claude_auth_ok)
     write_context: Callable[..., object] = field(default=write_increment_context)
     read_manifest: Callable[[Path], ManifestRead] = field(default=read_manifest)
-    commits_present: Callable[[Path, str], bool] = field(default=_read_commits_present)
+    commits_present: Callable[[Path, BaseCommit], bool] = field(default=_read_commits_present)
     update_status: Callable[[int, StatusUpdate, Path], object] = field(default=update)
+    write_base_commit: Callable[[int, Path, str], None] = field(default=_write_base_commit)
     write_claimed_at: Callable[[int, Path, str], None] = field(default=_write_claimed_at)
     write_fleet_stamp: Callable[[Path, str], None] = field(default=_write_fleet_stamp)
 
@@ -409,6 +442,12 @@ def run_tick(seams: TickSeams, config: SquadraConfig) -> int:
             seams.write_fleet_stamp(config.fleet_root, config.fleet_name)
         engine = LifecycleEngine()
         views: list[IncrementView] = _gather(seams, config, engine)
+        misplaced: str | None = recorded_workspace_refusal(
+            _recorded_workspaces(views), config.workspace_dir
+        )
+        if misplaced is not None:
+            _log(f"tick refused — {misplaced}")
+            return 1
         if _claim_work_pending(views, config):
             # Both probes guard the claim/launch path only (finalize + reap never
             # claim and never touch this auth). The remote probe runs first and
@@ -427,6 +466,15 @@ def run_tick(seams: TickSeams, config: SquadraConfig) -> int:
                 return 0
         _execute(seams, config, views)
     return 0
+
+
+def _recorded_workspaces(views: Sequence[IncrementView]) -> dict[int, Path]:
+    """Each fleet-claimed Increment's recorded workspace path, symlink-resolved."""
+    return {
+        view.item.item_id: Path(view.status.workspace).resolve()
+        for view in views
+        if view.status is not None and view.facts.is_fleet_claimed
+    }
 
 
 def _execute_non_claim(
@@ -489,7 +537,7 @@ def _build_facts(
     is_claimed: bool = tags.claimed in item.tags
     branch: str = _branch_for(item, status, config)
     spec: SandboxSpec = _spec_for(item.item_id, branch, config)
-    worktree: Path = _worktree_for(branch, config)
+    workspace: Path = _workspace_for(branch, config)
     gates: _QueuedGates = _queued_gates(seams, item, lifecycle)
 
     # Container liveness/exit — meaningful for a fleet-claimed increment in
@@ -507,10 +555,9 @@ def _build_facts(
         _read_egress_denied_host(seams.sandbox, spec) if inflight and present else None
     )
     exited: bool = inflight and present and not running
-    manifest: ManifestRead = seams.read_manifest(worktree) if exited else _absent_manifest()
-    commits: bool = (
-        seams.commits_present(worktree, f"origin/{config.base_branch}") if exited else False
-    )
+    manifest: ManifestRead = seams.read_manifest(workspace) if exited else _absent_manifest()
+    base: BaseCommit | None = _read_base_commit(item.item_id, config.fleet_root) if exited else None
+    commits: bool = seams.commits_present(workspace, base) if base is not None else False
 
     return LifecycleFacts(
         lifecycle=lifecycle,
@@ -638,19 +685,23 @@ def _branch_for(item: WorkItem, status: FleetStatus | None, config: SquadraConfi
 
 def _spec_for(item_id: int, branch: str, config: SquadraConfig) -> SandboxSpec:
     """Build the per-increment ephemeral sandbox spec for ``item_id`` on ``branch``."""
-    worktree: Path = _worktree_for(branch, config)
+    workspace: Path = _workspace_for(branch, config)
     return SandboxSpec(
         item_id=item_id,
         project=f"squadra-{config.fleet_name}-increment-{item_id}",
-        compose_file=worktree / ".squadra" / COMPOSE_FILENAME,
-        worktree=worktree,
+        compose_file=workspace / ".squadra" / COMPOSE_FILENAME,
+        workspace=workspace,
         agent_service=AGENT_SERVICE,
     )
 
 
-def _worktree_for(branch: str, config: SquadraConfig) -> Path:
-    """Return the host path bind-mounted as the agent's ``/work`` for ``branch``."""
-    return config.fleet_home / config.worktree_dir / branch.replace("/", "+")
+def _workspace_for(branch: str, config: SquadraConfig) -> Path:
+    """Return the Attempt's workspace, bind-mounted as the agent's ``/work``, for ``branch``.
+
+    Under ``workspace_dir``, outside ``FLEET_HOME``; the branch names the Attempt
+    (``-a<n>``), with ``/`` turned into ``+``.
+    """
+    return config.workspace_dir / branch.replace("/", "+")
 
 
 # --- execution: map each engine intent onto the Access seams ------------------
@@ -712,16 +763,19 @@ def _finalize(seams: TickSeams, config: SquadraConfig, view: IncrementView, pr_u
     """Deterministically retire a merged increment: cleanup, drop fleet tags, status→done.
 
     Cleanup is LLM-free (ADR-0002 decision 4): the supervisor knows the merged
-    branch, so it deletes the branch, prunes/removes the worktree, and tears the
-    compose project down via ``CleanupAccess``. The board lifecycle proceeds even
+    Attempt, so it deletes the Attempt's quarantine ref, removes its workspace, and
+    tears the compose project down via ``CleanupAccess``. It never deletes a branch
+    in ``FLEET_HOME``: the Attempt's branch only ever lived in its workspace. The board lifecycle proceeds even
     on a partial cleanup result (a leftover artifact is retried next tick, not a
     blocker), exactly as the legacy finalize retried — except a *failed* cleanup
     keeps the fleet tags so the next tick retries it.
     """
     branch: str = view.branch(config)
     spec: SandboxSpec = _spec(view, config)
-    result = seams.cleanup.finalize(branch, str(spec.worktree), spec.project)
-    if not (result.branch_deleted and result.worktree_removed and result.compose_down):
+    result = seams.cleanup.finalize(
+        view.item.item_id, view.facts.attempt, spec.workspace, spec.project
+    )
+    if not (result.quarantine_deleted and result.workspace_removed and result.compose_down):
         _log(f"finalize: cleanup partial for #{view.item.item_id} ({branch}); will retry")
         return
     for tag in view.item.tags:
@@ -769,21 +823,21 @@ def _park_needs_decision(seams: TickSeams, config: SquadraConfig, view: Incremen
 
 
 def _retry(seams: TickSeams, config: SquadraConfig, view: IncrementView, attempt: int) -> None:
-    """Requeue a failed increment for another attempt (archive worktree, tear down, requeue).
+    """Requeue a failed increment for another attempt (tear down, remove workspace, requeue).
 
-    Mirrors the legacy reap's board-side outcome: the dead attempt's worktree is
-    archived for inspection and pruned, the sandbox is torn down, the status
-    records the failure, the fleet ``claimed`` tag is dropped, and the item is
-    moved back to QUEUED with a ``Reaped`` comment — so the next claim derives
-    ``attempt + 1`` from the status and runs from a fresh worktree. A board that
+    Mirrors the legacy reap's board-side outcome: the sandbox is torn down, the
+    dead Attempt's workspace is removed (never archived), the status records the
+    failure, the fleet ``claimed`` tag is dropped, and the item is moved back to
+    QUEUED with a ``Reaped`` comment — so the next claim derives ``attempt + 1``
+    from the status and runs from a fresh workspace. (SQ7g2 imports the
+    Attempt's handed-over commits before the removal.) A board that
     refuses the requeue (a GitHub issue closed since the gather) gets no
     comment: the refusal is reported for this item and the tick goes on.
     """
     spec: SandboxSpec = _spec(view, config)
+    seams.sandbox.teardown(spec)
+    seams.cleanup.remove_workspace(spec.workspace)
     if view.status is not None:
-        archive_root: str = str(config.fleet_root / str(view.item.item_id) / "archive")
-        seams.worktree.archive(str(spec.worktree), archive_root, attempt)
-        seams.worktree.prune()
         seams.update_status(
             view.item.item_id,
             StatusUpdate(
@@ -793,7 +847,6 @@ def _retry(seams: TickSeams, config: SquadraConfig, view: IncrementView, attempt
             ),
             config.fleet_root,
         )
-    seams.sandbox.teardown(spec)
     seams.board.remove_tag(view.item.item_id, config.tags.claimed)
     if not _set_state_or_report(seams, view.item.item_id, Lifecycle.QUEUED, "requeue"):
         return
@@ -809,14 +862,12 @@ def _escalate(
 
     Parity with the legacy reap exhaustion path: the increment keeps its native state
     (it is not requeued), gains the ``failed`` tag, loses the ``claimed`` tag, and
-    gets an ``Escalated`` comment. The dead attempt's resources are reclaimed.
+    gets an ``Escalated`` comment. The dead Attempt's sandbox is torn down and its
+    workspace removed.
     """
     spec: SandboxSpec = _spec(view, config)
-    if view.status is not None:
-        archive_root: str = str(config.fleet_root / str(view.item.item_id) / "archive")
-        seams.worktree.archive(str(spec.worktree), archive_root, attempt - 1)
-        seams.worktree.prune()
     seams.sandbox.teardown(spec)
+    seams.cleanup.remove_workspace(spec.workspace)
     seams.board.add_tag(view.item.item_id, config.tags.failed)
     seams.board.add_comment(view.item.item_id, Escalated(attempt=attempt, cap=cap))
     seams.board.remove_tag(view.item.item_id, config.tags.claimed)
@@ -846,8 +897,8 @@ def _relinquish(seams: TickSeams, config: SquadraConfig, view: IncrementView) ->
     """Relinquish the claim on an increment someone else withdrew in flight.
 
     Writes no lifecycle state: squadra never moves an item out of WITHDRAWN, nor
-    into it from ACTIVE (ADR-0004). It tears the sandbox down, archives the
-    worktree and prunes, parks the status as ``withdrawn``, drops the other fleet
+    into it from ACTIVE (ADR-0004). It tears the sandbox down, removes the
+    workspace, parks the status as ``withdrawn``, drops the other fleet
     tags, posts one ``Relinquished`` comment, and drops ``claimed`` last. Each
     step is idempotent and ``claimed`` is the commit: a tick that ends partway
     leaves the item claimed, and the next tick relinquishes it again (at worst a
@@ -859,10 +910,7 @@ def _relinquish(seams: TickSeams, config: SquadraConfig, view: IncrementView) ->
     item_id: int = view.item.item_id
     spec: SandboxSpec = _spec(view, config)
     seams.sandbox.teardown(spec)
-    if spec.worktree.is_dir():
-        archive_root: str = str(config.fleet_root / str(item_id) / "archive")
-        seams.worktree.archive(str(spec.worktree), archive_root, view.facts.attempt)
-        seams.worktree.prune()
+    seams.cleanup.remove_workspace(spec.workspace)
     if view.status is not None:
         seams.update_status(
             item_id, StatusUpdate(phase="parked", parked_state="withdrawn"), config.fleet_root
@@ -876,7 +924,7 @@ def _relinquish(seams: TickSeams, config: SquadraConfig, view: IncrementView) ->
     seams.board.remove_tag(item_id, config.tags.claimed)
     _log(
         f"relinquish: #{item_id} withdrawn in flight (attempt {attempt}) — sandbox torn down, "
-        f"worktree archived; branch {branch} and any open PR left as they are"
+        f"workspace removed; branch {branch} and any open PR left as they are"
     )
 
 
@@ -911,7 +959,7 @@ def _next_attempt(status: FleetStatus | None) -> int:
     The engine emits ``SignalClaimable`` without an attempt (claimability is
     attempt-blind); the orchestrator owns the retry numbering, so an increment with a
     reaped prior attempt (its status records that attempt) claims ``attempt + 1``
-    from a fresh worktree — the legacy claim pass's accounting.
+    from a fresh workspace — the legacy claim pass's accounting.
     """
     return 1 if status is None else status.attempt + 1
 
@@ -936,13 +984,15 @@ def _claim_and_launch(
     """Run the claim protocol for one increment; roll back if create/launch fails.
 
     Protocol parity with the legacy claim pass plus the new commit-only setup: the
-    supervisor creates the increment worktree off fresh ``origin/main`` host-side and
-    injects the read-only increment context *before* the launch (ADR-0002 §§1–2), then
-    moves the board (state→active, claimed tag, ``Claimed`` comment, claimed-at
-    marker) and launches the sandbox. A failed worktree-create or launch rolls the
-    claim back to QUEUED. A board that refuses the claim's or the rollback's state
-    write (the issue closed since the gather) is reported for this item, and the
-    tick goes on; a refused claim leaves its fresh worktree in place.
+    supervisor fetches the target remote, records the Attempt's base commit, makes
+    the Attempt's workspace at it (in that order, so a workspace exists only if its
+    base commit was recorded first) and injects the read-only increment context
+    *before* the launch (ADR-0002 §§1–2), then moves the board (state→active,
+    claimed tag, ``Claimed`` comment, claimed-at marker) and launches the sandbox.
+    A failed fetch or create claims nothing; a failed launch rolls the claim back
+    to QUEUED. A board that refuses the claim's or the rollback's state write (the
+    issue closed since the gather) is reported for this item, and the tick goes
+    on; a refused claim leaves its fresh workspace in place.
     """
     item: WorkItem = view.item
     branch: str = increment_branch(item.item_id, item.title, attempt, config.branch_template)
@@ -950,12 +1000,18 @@ def _claim_and_launch(
     now: str = _utcnow_iso()
     runner_id: str = f"runner-{item.item_id}-a{attempt}"
 
-    if not seams.worktree.create(
-        branch, str(spec.worktree), f"origin/{config.base_branch}"
-    ).created:
-        _log(f"claim: worktree create failed for #{item.item_id} ({branch}); not claimed")
+    base: BaseCommit | None = seams.workspace.fetch_base(config.base_branch)
+    if base is None:
+        _log(
+            f"claim: fetch of origin/{config.base_branch} failed for #{item.item_id} "
+            f"({branch}); not claimed"
+        )
         return False
-    seams.write_context(spec.worktree, _increment_context(seams, item))
+    seams.write_base_commit(item.item_id, config.fleet_root, base.sha)
+    if not seams.workspace.create(branch, spec.workspace, base).created:
+        _log(f"claim: workspace create failed for #{item.item_id} ({branch}); not claimed")
+        return False
+    seams.write_context(spec.workspace, _increment_context(seams, item))
 
     if not _set_state_or_report(seams, item.item_id, Lifecycle.ACTIVE, "claim"):
         return False
@@ -1127,11 +1183,11 @@ def _dry_run_auth_ok() -> bool:
     return True
 
 
-def _dry_run_write_context(worktree: Path, _context: object) -> Path:
+def _dry_run_write_context(workspace: Path, _context: object) -> Path:
     """Absorb the increment-context injection, logging it; return the would-be path."""
     from squadra.manifest import increment_context_path  # noqa: PLC0415
 
-    path: Path = increment_context_path(worktree)
+    path: Path = increment_context_path(workspace)
     _log(f"[dry-run] WOULD inject increment context at {path}")
     return path
 
@@ -1139,6 +1195,11 @@ def _dry_run_write_context(worktree: Path, _context: object) -> Path:
 def _dry_run_update_status(item_id: int, _changes: StatusUpdate, _fleet_root: Path) -> None:
     """Absorb the status-file write, logging it."""
     _log(f"[dry-run] WOULD update the status file of #{item_id}")
+
+
+def _dry_run_write_base_commit(item_id: int, _fleet_root: Path, _sha: str) -> None:
+    """Absorb the base-commit record, logging it."""
+    _log(f"[dry-run] WOULD write the base commit of #{item_id}")
 
 
 def _dry_run_write_claimed_at(item_id: int, _fleet_root: Path, _timestamp: str) -> None:
@@ -1156,10 +1217,11 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
 
     Reads pass through — the tick still gathers facts and decides, reporting the
     would-be actions — but every write (board, sandbox launch/teardown/exec,
-    deterministic cleanup, worktree create/archive/prune, the remote + claude auth
-    probes, increment-context injection, local status/marker/stamp files) becomes a logged
-    ``[dry-run] WOULD …`` no-op. The fact-gathering read seams (``sandbox.inspect``
-    / ``logs``, ``read_manifest``, ``commits_present``) stay real: they are pure
+    deterministic cleanup, the claim's fetch and workspace create and removal, the
+    remote + claude auth probes, increment-context injection, local
+    status/marker/stamp/base-commit files) becomes a logged ``[dry-run] WOULD …``
+    no-op. The fact-gathering read seams (``sandbox.inspect`` / ``logs``,
+    ``read_manifest``, ``commits_present``, ``workspace.read_base``) stay real: they are pure
     reads and the plan is meaningless without them. The tick lock and supervisor
     log are still written — coordination artifacts, not fleet state.
     """
@@ -1168,11 +1230,12 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
         board=ReadOnlyBoard(seams.board),
         sandbox=DryRunSandbox(seams.sandbox),
         cleanup=DryRunCleanup(seams.cleanup),
-        worktree=DryRunWorktree(seams.worktree),
+        workspace=DryRunWorkspace(seams.workspace),
         remote_auth=_dry_run_remote_auth,
         auth_ok=_dry_run_auth_ok,
         write_context=_dry_run_write_context,
         update_status=_dry_run_update_status,
+        write_base_commit=_dry_run_write_base_commit,
         write_claimed_at=_dry_run_write_claimed_at,
         write_fleet_stamp=_dry_run_write_fleet_stamp,
     )
@@ -1186,14 +1249,14 @@ def build_seams(config: SquadraConfig, *, dry_run: bool = False) -> TickSeams:
         sandbox=ComposeSandbox(),
         cleanup=DeterministicCleanup(config.fleet_home),
         # One TargetRemote backs both, so the probe runs the claim fetch's auth path.
-        worktree=GitWorktreeAccess(config.fleet_home, credential=remote.credential),
+        workspace=BundleWorkspaceAccess(config.fleet_home, credential=remote.credential),
         remote_auth=remote.probe,
     )
     if not dry_run:
         return seams
     _log(
         "DRY-RUN tick: reads and planning only — every board write, sandbox launch/"
-        "teardown, deterministic cleanup, worktree change, remote + claude probe, increment-context "
+        "teardown, deterministic cleanup, workspace change, remote + claude probe, increment-context "
         "injection, and local fleet-state write is suppressed and logged as '[dry-run] WOULD …'"
     )
     return dry_run_seams(seams)
@@ -1213,7 +1276,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="run the full tick fact-gather + plan logic but suppress every side "
         "effect (board writes, sandbox launch/teardown, deterministic cleanup, "
-        "worktree changes, claude spawns, local fleet-state writes); "
+        "workspace changes, claude spawns, local fleet-state writes); "
         "FLEET_DRY_RUN=1 is equivalent",
     )
     args: argparse.Namespace = parser.parse_args(argv)
@@ -1231,6 +1294,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_tick(seams, config)
     except BoardValidationError as exc:
         print(f"supervisor: board configuration invalid: {exc}", file=sys.stderr)
+        return 1
+    except FleetStatusError as exc:
+        print(f"supervisor: status file refused: {exc}", file=sys.stderr)
         return 1
     except TagWriteError as exc:
         print(f"supervisor: tag write failed verification: {exc}", file=sys.stderr)

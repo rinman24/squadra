@@ -1,0 +1,88 @@
+"""An in-memory ``WorkspaceAccess`` fake for the workspace contract suite.
+
+:class:`FakeWorkspace` conforms structurally to
+:class:`squadra.workspace.WorkspaceAccess` and records what it was asked to do,
+so the contract and supervisor suites can assert the claim's fetch and create
+without a live git checkout. A failed fetch and a failed create are seedable.
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+import subprocess
+
+from squadra.workspace import BaseCommit, WorkspaceCreateResult
+
+FAKE_BASE: BaseCommit = BaseCommit("b" * 40)
+
+
+@dataclass
+class FakeWorkspace:
+    """``WorkspaceAccess`` fake: records operations, seedable failures."""
+
+    base: BaseCommit | None = FAKE_BASE
+    fail_branches: set[str] = field(default_factory=set[str])
+
+    fetched: list[str] = field(default_factory=list[str])
+    created: list[tuple[str, Path, BaseCommit]] = field(
+        default_factory=list[tuple[str, Path, BaseCommit]]
+    )
+
+    def read_base(self, base_branch: str) -> BaseCommit | None:
+        """Return the seeded base commit (no fetch)."""
+        return self.base
+
+    def fetch_base(self, base_branch: str) -> BaseCommit | None:
+        """Record the fetch; return the seeded base commit (``None``: a failed fetch)."""
+        self.fetched.append(base_branch)
+        return self.base
+
+    def create(self, branch: str, workspace: Path, base: BaseCommit) -> WorkspaceCreateResult:
+        """Record the create; honor a seeded branch failure."""
+        self.created.append((branch, workspace, base))
+        return WorkspaceCreateResult(created=branch not in self.fail_branches, branch=branch)
+
+
+def _verb(argv: Sequence[str]) -> tuple[str, ...]:
+    """The tokens after the hardening and ``-C <dir>``: the verb and its args."""
+    tokens: list[str] = list(argv)
+    if "-C" in tokens:
+        return tuple(tokens[tokens.index("-C") + 2 :])
+    while tokens and tokens[0] in ("git", "-c"):
+        tokens = tokens[2:] if tokens[0] == "-c" else tokens[1:]
+    return tuple(tokens)
+
+
+@dataclass
+class ScriptedGit:
+    """A git runner for :class:`squadra.workspace.BundleWorkspaceAccess` with no live git.
+
+    Answers ``rev-parse`` with ``base`` (the base commit, and ``HEAD`` once
+    checked out), ``remote`` with ``remotes`` until a ``remote remove``, and
+    exits non-zero for any verb listed in ``fail``. Records every argv.
+    """
+
+    base: str = FAKE_BASE.sha
+    remotes: list[str] = field(default_factory=lambda: ["origin"])
+    fail: set[str] = field(default_factory=set[str])
+    calls: list[list[str]] = field(default_factory=list[list[str]])
+
+    def __call__(self, args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+        """Record ``args``; answer as the scripted repository would."""
+        argv: list[str] = list(args)
+        self.calls.append(argv)
+        verb: tuple[str, ...] = _verb(argv)
+        stdout: str = ""
+        if verb[0] in self.fail:
+            return subprocess.CompletedProcess(argv, 1, "", "scripted failure")
+        if verb[0] == "rev-parse":
+            stdout = self.base + "\n"
+        elif verb[:2] == ("remote", "remove"):
+            self.remotes.remove(verb[2])
+        elif verb == ("remote",):
+            stdout = "".join(f"{name}\n" for name in self.remotes)
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    def verbs(self) -> list[tuple[str, ...]]:
+        """Every recorded call's verb and args, in order."""
+        return [_verb(call) for call in self.calls]

@@ -7,7 +7,7 @@ adapter's compose/docker invocations against a canned command runner — no live
 Docker required (mirrors ``tests/test_supervisor_adapters.py``).
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
 import subprocess
@@ -30,8 +30,8 @@ def _spec() -> SandboxSpec:
     return SandboxSpec(
         item_id=141,
         project="squadra-increment-141",
-        compose_file=Path("/work/.squadra/compose.yaml"),
-        worktree=Path("/work"),
+        compose_file=Path("/ws/feat+x-a1/.squadra/compose.yaml"),
+        workspace=Path("/ws/feat+x-a1"),
     )
 
 
@@ -46,10 +46,14 @@ class _CannedDocker:
     def __init__(self, *, results: dict[str, tuple[int, str]] | None = None) -> None:
         self._results = results or {}
         self.calls: list[list[str]] = []
+        self.envs: list[dict[str, str]] = []
 
-    def __call__(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    def __call__(
+        self, args: Sequence[str], extra_env: Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str]:
         arglist: list[str] = list(args)
         self.calls.append(arglist)
+        self.envs.append(dict(extra_env))
         # the docker verb is the first token after the global compose flags; key
         # on whichever recognized verb appears in the argv.
         joined: str = " ".join(arglist)
@@ -72,7 +76,7 @@ def test_launch_builds_and_ups_the_compose_project() -> None:
     # AzCliAdo's run prepends "az"); project-scoped, agent-as-command up -d --build
     assert argv[0] == "compose"
     assert "-p squadra-increment-141" in joined
-    assert "-f /work/.squadra/compose.yaml" in joined
+    assert "-f /ws/feat+x-a1/.squadra/compose.yaml" in joined
     assert "up" in argv
     assert "-d" in argv
     assert "--build" in argv
@@ -164,6 +168,25 @@ def test_exec_runs_the_command_in_the_agent_service() -> None:
     assert "agent" in argv
     # the command travels through verbatim, after the service
     assert argv[-2:] == ["cat", "/work/.squadra/outcome.json"]
+
+
+def test_fleet_workspace_reaches_every_compose_call() -> None:
+    # Compose interpolates the consumer's file on every call, so the workspace
+    # the agent's /work binds must be set on ps, logs, down and exec as on up.
+    docker = _CannedDocker(results={"ps": (0, "cid\n"), "inspect": (0, "[]")})
+    sandbox = ComposeSandbox(run=docker)
+    spec: SandboxSpec = _spec()
+    sandbox.launch(spec)
+    sandbox.inspect(spec)
+    sandbox.logs(spec)
+    sandbox.exec(spec, ("true",))
+    sandbox.teardown(spec)
+    compose_envs: list[dict[str, str]] = [
+        env for call, env in zip(docker.calls, docker.envs, strict=True) if call[0] == "compose"
+    ]
+    verbs: set[str] = {call[5] for call in docker.calls if call[0] == "compose"}
+    assert verbs == {"up", "ps", "logs", "exec", "down"}
+    assert compose_envs and all(env == {"FLEET_WORKSPACE": "/ws/feat+x-a1"} for env in compose_envs)
 
 
 def test_exec_propagates_a_nonzero_exit_code() -> None:

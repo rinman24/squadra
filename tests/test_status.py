@@ -42,7 +42,7 @@ def test_status_file_keys_match_addendum_schema(
         "issue_id",
         "runner_id",
         "branch",
-        "worktree",
+        "workspace",
         "pr_url",
         "phase",
         "parked_state",
@@ -197,7 +197,7 @@ def test_cli_init_then_show_round_trips(
                 "runner-9-a1",
                 "--branch",
                 "feat/increment-9-x",
-                "--worktree",
+                "--workspace",
                 "/tmp/wt9",
                 "--fleet-root",
                 str(fleet_root),
@@ -222,7 +222,7 @@ def test_cli_update_park_and_heartbeat(fleet_root: Path) -> None:
             "runner-9-a1",
             "--branch",
             "feat/increment-9-x",
-            "--worktree",
+            "--workspace",
             "/tmp/wt9",
             "--fleet-root",
             str(fleet_root),
@@ -264,7 +264,7 @@ def test_cli_update_unparks_with_none(fleet_root: Path) -> None:
             "runner-9-a1",
             "--branch",
             "feat/increment-9-x",
-            "--worktree",
+            "--workspace",
             "/tmp/wt9",
             "--fleet-root",
             str(fleet_root),
@@ -331,3 +331,27 @@ def test_cli_show_missing_status_returns_error(
     rc: int = main(["show", "--issue-id", "404", "--fleet-root", str(fleet_root)])
     assert rc == 2
     assert "no status file" in capsys.readouterr().err
+
+
+def test_a_pre_sq7g_status_file_is_refused_not_mapped(
+    fleet_root: Path, default_status: FleetStatus
+) -> None:
+    # Its `worktree` names a linked worktree inside FLEET_HOME, which a workspace
+    # is not; renaming it on read would hand the exit sequence that path.
+    write(default_status, fleet_root)
+    path: Path = status_path(41, fleet_root)
+    data: dict[str, object] = json.loads(path.read_text())
+    data["worktree"] = "/opt/squadra/app-backend/.claude/worktrees/feat+increment-41-example"
+    del data["workspace"]
+    path.write_text(json.dumps(data))
+    with pytest.raises(FleetStatusError) as raised:
+        load(41, fleet_root)
+    message: str = str(raised.value)
+    assert "`worktree` was renamed `workspace` in SQ7g" in message
+    assert "/opt/squadra/app-backend/.claude/worktrees/feat+increment-41-example" in message
+    assert "Clean the Increment up by hand" in message
+
+
+def test_a_relative_workspace_is_refused(default_status: FleetStatus, fleet_root: Path) -> None:
+    with pytest.raises(FleetStatusError, match="absolute host path"):
+        write(dataclasses.replace(default_status, workspace="ws/feat+x"), fleet_root)
