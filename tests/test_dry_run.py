@@ -1,94 +1,86 @@
 """Unit tests for the F3 dry-run wrappers (write-blocking, log-only).
 
-The ``DryRunCleanup`` / ``DryRunWorktree`` wrappers mirror the supervisor's
+The ``DryRunCleanup`` / ``DryRunWorkspace`` wrappers mirror the supervisor's
 ``ReadOnlyBoard`` boundary: every mutating operation is absorbed — it logs a
-``[dry-run] WOULD …`` line and performs no side effect — so a finalize/reap tick
-in dry-run mode physically cannot delete a branch, remove a worktree, tear a
-project down, or move a directory. These tests prove the wrappers never reach
-their wrapped inner Access (which is a recording fake that would record any leak)
-and that each emits a ``[dry-run] WOULD`` line.
+``[dry-run] WOULD …`` line and performs no side effect — so a dry-run tick
+physically cannot delete a quarantine ref, remove or make a workspace, fetch, or
+tear a project down. These tests prove the wrappers never reach their wrapped
+inner Access's mutations (a recording fake that would record any leak), that
+each emits a ``[dry-run] WOULD`` line, and that the one read passes through.
 """
+
+from pathlib import Path
 
 import pytest
 
 from squadra.cleanup import CleanupResult
-from squadra.dry_run import DryRunCleanup, DryRunWorktree
-from squadra.worktree import WorktreeCreateResult
+from squadra.dry_run import DryRunCleanup, DryRunWorkspace
+from squadra.workspace import WorkspaceCreateResult
 from tests.helpers.cleanup_fakes import FakeCleanup
-from tests.helpers.worktree_fakes import FakeWorktree
-
-# FakeCleanup / FakeWorktree are provided by tests/helpers/
-
+from tests.helpers.workspace_fakes import FAKE_BASE, FakeWorkspace
 
 # --- DryRunCleanup ------------------------------------------------------------
+
+
+def _assert_untouched(inner: FakeCleanup) -> None:
+    assert inner.deleted_quarantines == []
+    assert inner.removed_workspaces == []
+    assert inner.composed_down == []
 
 
 def test_dry_run_cleanup_finalize_mutates_nothing(capsys: pytest.CaptureFixture[str]) -> None:
     inner = FakeCleanup()
     dry = DryRunCleanup(inner)
-    result: CleanupResult = dry.finalize(branch="feat/x", worktree="/wt/x", project="x")
+    result: CleanupResult = dry.finalize(1, 2, Path("/ws/x"), "x")
     # reports a fully-successful would-be cleanup without touching the inner
     assert result == CleanupResult(
-        branch_deleted=True, worktree_removed=True, pruned=True, compose_down=True
+        quarantine_deleted=True, workspace_removed=True, compose_down=True
     )
-    assert inner.deleted_branches == []
-    assert inner.removed_worktrees == []
-    assert inner.composed_down == []
-    assert inner.prune_count == 0
-    assert "[dry-run] WOULD" in capsys.readouterr().out
+    _assert_untouched(inner)
+    out: str = capsys.readouterr().out
+    assert "[dry-run] WOULD delete quarantine ref refs/squadra/quarantine/1/2" in out
 
 
 @pytest.mark.parametrize(
     ("op", "args"),
     [
-        ("delete_branch", ("feat/x",)),
-        ("remove_worktree", ("/wt/x",)),
-        ("prune_worktrees", ()),
+        ("delete_quarantine", (1, 1)),
+        ("remove_workspace", (Path("/ws/x"),)),
         ("compose_down", ("x",)),
     ],
 )
 def test_dry_run_cleanup_each_op_logs_and_returns_true(
-    op: str, args: tuple[str, ...], capsys: pytest.CaptureFixture[str]
+    op: str, args: tuple[object, ...], capsys: pytest.CaptureFixture[str]
 ) -> None:
     inner = FakeCleanup()
     dry = DryRunCleanup(inner)
     assert getattr(dry, op)(*args) is True
-    # the inner fake recorded nothing — every op was absorbed at the boundary
-    assert inner.deleted_branches == []
-    assert inner.removed_worktrees == []
-    assert inner.composed_down == []
-    assert inner.prune_count == 0
+    _assert_untouched(inner)
     assert "[dry-run] WOULD" in capsys.readouterr().out
 
 
-# --- DryRunWorktree -----------------------------------------------------------
+# --- DryRunWorkspace ------------------------------------------------------------
 
 
-def test_dry_run_worktree_create_mutates_nothing(capsys: pytest.CaptureFixture[str]) -> None:
-    inner = FakeWorktree()
-    dry = DryRunWorktree(inner)
-    result: WorktreeCreateResult = dry.create(branch="feat/x", worktree="/wt/x")
-    assert result == WorktreeCreateResult(created=True, branch="feat/x")
+def test_dry_run_workspace_create_mutates_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    inner = FakeWorkspace()
+    dry = DryRunWorkspace(inner)
+    result: WorkspaceCreateResult = dry.create("feat/x", Path("/ws/x"), FAKE_BASE)
+    assert result == WorkspaceCreateResult(created=True, branch="feat/x")
     assert inner.created == []
-    assert "[dry-run] WOULD" in capsys.readouterr().out
+    assert "[dry-run] WOULD create workspace /ws/x" in capsys.readouterr().out
 
 
-def test_dry_run_worktree_archive_returns_destination_without_moving(
+def test_dry_run_workspace_fetch_is_absorbed_and_reads_the_base_as_it_stands(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    inner = FakeWorktree()
-    dry = DryRunWorktree(inner)
-    archived = dry.archive(worktree="/wt/9", archive_root="/fleet/9/archive", attempt=2)
-    assert str(archived) == "/fleet/9/archive/attempt-2"
-    assert inner.archived == []
-    assert "[dry-run] WOULD" in capsys.readouterr().out
+    inner = FakeWorkspace()
+    dry = DryRunWorkspace(inner)
+    assert dry.fetch_base("main") == FAKE_BASE
+    assert inner.fetched == []
+    assert "[dry-run] WOULD fetch origin" in capsys.readouterr().out
 
 
-def test_dry_run_worktree_prune_logs_and_returns_true(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    inner = FakeWorktree()
-    dry = DryRunWorktree(inner)
-    assert dry.prune() is True
-    assert inner.prune_count == 0
-    assert "[dry-run] WOULD" in capsys.readouterr().out
+def test_dry_run_workspace_read_base_passes_through() -> None:
+    assert DryRunWorkspace(FakeWorkspace(base=None)).read_base("main") is None
+    assert DryRunWorkspace(FakeWorkspace()).read_base("main") == FAKE_BASE

@@ -45,7 +45,7 @@ Under ~100K tokens per session, hard ceiling 120K, one unit per session.
 | SQ7f | SQ7d's S3, shrunk (Rich, N41): one "is this a supported remote" check (host and transport, the set SQ7 built and Rich ruled, no broadening) shared by `TargetRemote.probe`, `TargetRemote.resolve` (SQ7g) and `install-units` (closing N36's disagreement), `credential_for` left answering only "which credential"; messages name the host; README upgrade line for the `install-units` narrowing. No declared-remote check (dropped, N41). ~1 d | — (N37) | SQ7g (Juval's order; Rich has no preference), with float | todo. No handoff yet |
 | SQ7g | Juval's workspace row (N41, accepted by Rich): each increment gets a standalone repo, not a linked worktree (a host-side clone of `FLEET_HOME` at the base SHA, remotes stripped, base SHA recorded host-side), which fixes N41's fact 2; squadra sets `FLEET_WORKTREE` explicitly. The agent's commits reach the host by one import into `refs/squadra/quarantine/<item>` in `FLEET_HOME` (2b, Rich 2026-12-03, N43: from a bundle the agent writes, behind one workspace ResourceAccess; was 2a, fetch from the workspace path, with 2b on a test's trigger), verified there (descends from the recorded base, `base..tip` non-empty) by a pure Engine; `commits_present` counted in `FLEET_HOME`; a dry-run decorator ("WOULD import"; `bundle list-heads` under 2b). `TargetRemote.resolve()` returns `(url, credential)` as one value; the push contract (docs only, the push stays unwired) reads `remote_git_argv(r.credential, "push", r.url, <quarantine ref>:refs/heads/<branch>, work_dir=FLEET_HOME)`; a distinct type for host-owned `work_dir`. Cleanup removes the directory (no symlink follow) and the quarantine ref. ADR-0002 addendum (§1, §2, §3). Acceptance: N41's tests inverted, plus Juval's discriminating test (cross-user import, alternates, nested repo, no shared inodes); the cross-user step on the fleet-host was to settle 2a vs 2b, and N43's ruling retires it and the alternates test. Optional, Rich's call: the ADO helper answers only for its own `host=`. ~3.5 d (3–4.5) | — (N37, N41) | Before G2 and before the in-container runner is wired (no command override yet, N41), whichever comes first | split into SQ7g1–SQ7g5 (`handoffs/SQ7g-workspace-import.md`); N42, N43 |
 | SQ7g0 | Rich rules N42's two questions, one at a time: Eric's archive-or-remove question (workspace archived or removed on retry and relinquish; quarantine ref kept or deleted, and its retention) and where workspaces live (Juval consulted first, Eric's location deferral), plus confirming Eric's names. Fills in Choice in every advisor session the rulings answer (Eric's SQ7g names session, any opened here). Ledger, SQ7g handoff updated; no code. ~1 session | — (N42) | PR #76 merged; before SQ7g2 (best before SQ7g1, which then builds the ruled location) | done, ruled 2026-10-29 before SQ7g1; N42 (Rich's rulings). No code |
-| SQ7g1 | The Workspace (Juval's B, A for ADR-0002 §2): each Attempt's `/work` a standalone repo, `clone --no-hardlinks` of `FLEET_HOME` at the recorded base (base recorded host-side through a dry-run-wrapped seam), remotes stripped; squadra sets `FLEET_WORKSPACE` on every compose call; cleanup `remove_workspace` (no symlink follow) and `delete_quarantine` (finalize no longer depends on a branch `FLEET_HOME` won't have); Eric's renames (`workspace.py`, `WorkspaceAccess`, `BundleWorkspaceAccess` (2b, N43; was `FetchWorkspaceAccess`), `workspace_dir` with the old key refused); glossary Workspace and Attempt; N41's (a) tests inverted, Juval's tests 3 and 4. SQ7g0 (N42) adds: workspaces outside `FLEET_HOME`, default sibling `<FLEET_HOME>.workspaces` from one function, an absolute `workspace_dir` override disjoint from `FLEET_HOME` and `fleet_root`, `worktree_dir` refused with "delete the line", the tick refusing a claimed workspace recorded outside `workspace_dir`; `status.json` `worktree` → `workspace` (pre-SQ7g file refused), `--workspace`, `runner-wrap.sh` reads `FLEET_WORKSPACE`, scaffold stops writing the key; `archive`/`prune` retired for `remove_workspace`; test 3 replaced by the listing test and the refusals. ~1.75 d (was ~1.25; SQ7g0's estimate) | — (N41, N42) | SQ7g's handoff PR merged | todo |
+| SQ7g1 | The Workspace (Juval's B, A for ADR-0002 §2): each Attempt's `/work` a standalone repo, `clone --no-hardlinks` of `FLEET_HOME` at the recorded base (base recorded host-side through a dry-run-wrapped seam), remotes stripped; squadra sets `FLEET_WORKSPACE` on every compose call; cleanup `remove_workspace` (no symlink follow) and `delete_quarantine` (finalize no longer depends on a branch `FLEET_HOME` won't have); Eric's renames (`workspace.py`, `WorkspaceAccess`, `BundleWorkspaceAccess` (2b, N43; was `FetchWorkspaceAccess`), `workspace_dir` with the old key refused); glossary Workspace and Attempt; N41's (a) tests inverted, Juval's tests 3 and 4. SQ7g0 (N42) adds: workspaces outside `FLEET_HOME`, default sibling `<FLEET_HOME>.workspaces` from one function, an absolute `workspace_dir` override disjoint from `FLEET_HOME` and `fleet_root`, `worktree_dir` refused with "delete the line", the tick refusing a claimed workspace recorded outside `workspace_dir`; `status.json` `worktree` → `workspace` (pre-SQ7g file refused), `--workspace`, `runner-wrap.sh` reads `FLEET_WORKSPACE`, scaffold stops writing the key; `archive`/`prune` retired for `remove_workspace`; test 3 replaced by the listing test and the refusals. ~1.75 d (was ~1.25; SQ7g0's estimate) | — (N41, N42) | SQ7g's handoff PR merged | done (PR #80); N44 |
 | SQ7g2 | The import and its verification (Juval's C, A for §3), over 2b's transport (Rich, 2026-12-03, N43): `BundleWorkspaceAccess.import_commits(attempt) -> QuarantinedTip` into `refs/squadra/quarantine/<item>/<attempt>` (ref deleted first; refuses root). The host reads the agent's bundle from the workspace's `.squadra/` without following symlinks (a regular file only, copied host-side before git reads it) and fetches only `refs/heads/<branch>` from it in `FLEET_HOME`; it never opens the workspace as a repository. No bundle, no commits (Rich, 2026-12-04, N43): the ref is still deleted first, `last_error` says no bundle was handed over, the board comment says no commits were kept, and the workspace is removed; Juval's no-bundle exit test and same-key test (a stale ref from a reused Attempt number never verifies). The bundle's filename, `increment.json`'s base field and the no-bundle comment and `last_error` wording come from Eric before they're written. The pure verification Engine, `commits_present` counted in `FLEET_HOME`, the import as a dry-run-wrapped seam (`bundle list-heads`, "WOULD import"). Retired by N43: the owner-mismatch refusal, Juval's test 2 (alternates), the cross-user script and its SMOKE.md section, and Rich's fleet-host step. SQ7g0 (N42) replaces "the ref deleted with its Attempt": one exit sequence for retry, escalate, egress-escalate, timeout and relinquish (import, persist the manifest result under `fleet_root/<item>/`, remove the workspace; gated on the workspace being present), refs kept until finalize deletes the Increment's, the exit test (marker, symlink, interrupted rerun); Eric's Quarantine ref, Attempt and Relinquish entries and board-comment wording. ~2.25 d (was ~2: +~0.5 d for the bundle import, less the cross-user script and test 2) | — (N41, N42, N43) | SQ7g1; SQ7g0 | todo |
 | SQ7g3 | `ResolvedRemote` and the push contract (Juval's D, A for §1, the rest of E): `TargetRemote.resolve()` returning a `ResolvedRemote` or `None`, asserting one host, `credential()` retired (both callers moved); the unwired push argv builder from `ResolvedRemote`, `QuarantinedTip` and `FleetHome`; `FleetHome` as `host_git_argv`'s `work_dir` type; the push contract rewritten in `git_host.py`, `remote_auth.py`, README; N41's (b) tests inverted. ~0.75 d | — (N41, N42) | SQ7g2 | todo |
 | SQ7g4 | From SQ7g's cut line (Juval): the ADO helper answers only for its own `host=` (changes pinned bytes); the dry-run approximation's polish. ~0.5 d | — (N41) | SQ7g3, with float; the host binding waits on Rich's call | todo; not started without Rich |
@@ -1704,6 +1704,79 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
     acceptance lines updated; SQ7g1 changes only the class name. SQ7g1–SQ7g3
     and SQ7g5 total ~5.25 d, SQ7g4 floating.
 
+- N44 (SQ7g1, the Workspace and where it lives): **each Attempt's `/work` is
+  now a standalone repository in `<FLEET_HOME>.workspaces`, made at a recorded
+  base commit; the worktree vocabulary is retired.** `workspace.py`,
+  `BundleWorkspaceAccess`, `remove_workspace`, `delete_quarantine`,
+  `workspace_dir` and its refusals, `status.json` `workspace`, `--workspace`,
+  `FLEET_WORKSPACE` on every compose call and in `runner-wrap.sh`, glossary
+  Workspace, ADR-0002 addendum §2.
+  - **First hour, fact 7 confirmed** (grep): `ComposeSandbox.launch` is `up -d
+    --build` with no command, nothing in `src/` calls `sandbox.exec`, and
+    app-backend's agent is `sleep infinity`. Nothing live has a workspace or a
+    quarantine ref; only `FLEET_HOME`'s old linked worktrees remain.
+  - **Facts verified** (git 2.56.0, macOS, hermetic): fact 1 by a control
+    test (a plain local clone shares object inodes with `FLEET_HOME`; the
+    `--no-hardlinks` workspace shares none, Juval's test 4); fact 2 by
+    finalize against a standalone workspace (a human's branch of the same name
+    survives; `update-ref -d` on an absent ref exits 0); fact 5 (the checkout
+    and remote removal run only inside `create`).
+  - **Eric named the base record** (`/ask-eric` by hand; board-knowledge
+    `sessions/2026-12-04-eric-sq7g1-base-commit-record.md`, uncommitted, Choice
+    blank): the **base commit**, file `fleet_root/<item>/base-commit`
+    (`BASE_COMMIT_FILENAME`), seam `write_base_commit` (dry-run
+    `_dry_run_write_base_commit`), and a `BaseCommit(sha)` Whole Value at the
+    readers that refuses a ref name. He also named **`increment.json`'s field
+    `base_commit`**, so SQ7g2 asks Eric only for the bundle's filename and the
+    no-bundle wording. His test (origin/main advances after the claim; the
+    count runs from the base commit) is in `test_workspace_git_dir.py`.
+  - **Recorded choices.**
+    - The base commit sits beside `claimed-at`, not in `status.json`: the
+      supervisor never creates `status.json` (only `runner-wrap.sh`'s `increment
+      init` does). Order: `fetch_base` → `write_base_commit` → `create`, so a
+      workspace exists only if its base commit was recorded first.
+      `WorkspaceAccess` is `read_base` (a read, passed through under dry-run),
+      `fetch_base` and `create`.
+    - Dry-run `fetch_base` logs the would-be fetch and reads `origin/<base>` as
+      `FLEET_HOME` holds it; if never fetched, it plans with git's null object id
+      so the claim is still reported (every write it would feed is absorbed).
+    - `prune_worktrees` is deleted, not kept for a release: a README upgrade
+      line tells the operator to `git worktree prune` `FLEET_HOME` once.
+    - `_retry`, `_escalate` and `_relinquish` tear the sandbox down, then
+      `remove_workspace` unconditionally (it's idempotent), where `archive` was
+      gated on a status. SQ7g2 puts the import and manifest steps in front.
+      Until then an exit removes without importing (harmless by fact 7).
+      `_escalate_egress` still leaves the workspace in place (SQ7g2).
+    - No recorded base commit reads as no commits (fail closed). `create`
+      refuses an existing path and removes what a failed create made.
+    - The location refusal runs after the gather (it needs the claimed tag and
+      the status) and before any action. `supervisor.main` now reports a
+      refused `status.json` as `status file refused: …` (exit 1), not a
+      traceback. The disjointness rule also holds the default (a `FLEET_ROOT`
+      inside `<FLEET_HOME>.workspaces` is refused).
+    - `FleetHome` is a `NewType` in `git_host.py`, used so far only by
+      `default_workspace_dir`; SQ7g3 types `work_dir` with it.
+    - Board comments: "worktree archived" → "workspace removed" (the first half
+      of Eric's wording). SQ7g2 adds the quarantine-ref clause and the
+      no-bundle variants.
+  - **Left for later units.** The push paragraphs in `git_host.py`,
+    `remote_auth.py` and README § Host-side git hardening (SQ7g3, fact 6; N41's
+    (b) push tests still pin them, now against a workspace). The glossary's
+    Relinquish entry ("archives the worktree") and ADR-0002 addendum §3 (SQ7g2).
+    The runner-skill template's "worktree" wording and README's runner-skill
+    lines (SQ7g5's template). The addendum carries §3 and §1 as one-line
+    placeholders.
+  - **For Rich, a coordinated app-backend change (not written here):** in
+    `.squadra/compose.yaml`, rename `FLEET_WORKTREE` to `FLEET_WORKSPACE` in its
+    required form `${FLEET_WORKSPACE:?…}`, and drop "per-slice" from the comment.
+    Nothing breaks meanwhile (fact 8): `..` still resolves to the workspace.
+  - **Found, not fixed (in-container wiring):** `status.json` is written only by
+    `runner-wrap.sh`, and nothing runs it in the contained flow, so a contained
+    claim has no status file today. The recorded `workspace`, the location
+    refusal and the Attempt numbering only bite once the in-container runner
+    writes it; until then each claim is Attempt 1 (SQ7g2's same-key test covers
+    the quarantine ref this reuses).
+
 ## Session log
 
 | Session | Date | Unit | Outcome | Handoff written |
@@ -1751,3 +1824,4 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
 | Row (SQ7i) | 2026-10-29 | — | At Rich's request after PR #77 merged (`b702e4a`; no board-writes PR open): row SQ7i, where `fleet_root` lives, from Juval's and Eric's SQ7g0 Q2 notes. Checked: `fleet_root`'s default derived in five places. No code | none. SQ7g1 next (`handoffs/SQ7g-workspace-import.md`; gate: this PR merged) |
 | 2b ruling (docs) | 2026-12-04 | — | At Rich's request after board-knowledge PR #7 merged (`6e43a91`), with squadra `main` at PR #78 (`73f88fd`); `feat/board-writes` recreated from `main` (its remote was deleted on merge). Rich ruled N41's uid question on 2026-12-03: 2b now (N43). Found: the bundle's writer is squadra's runner-skill template and app-backend's copy, not claude-skills; `increment.json` carries no base; under 2b an exit with no bundle loses its commits (question for Rich, N43). Rows SQ7g, SQ7g1, SQ7g2 updated, SQ7g5 added, N43, SQ7g handoff updated. No code | `handoffs/SQ7g-workspace-import.md` (SQ7g1 next; gate: this PR merged; SQ7g2 also waits on N43's question) |
 | N43 ruling | 2026-12-04 | — | At Rich's request, PR #79 still open, so on the same branch. `/ask-juval` (subagent, by the skill's steps) on what happens to commits when an exit leaves no bundle, given N43's options without the recommendation; session `2026-12-04-juval-no-bundle-exit-commits.md` in board-knowledge. Rich answered Juval's blocking question (no: squadra not yet used) and adopted his decision as written: (a) in SQ7g2 with his two tests, the template writes the bundle on every runner-chosen exit (SQ7g5), (b) and (c) not built, (d) on its trigger at the in-container wiring, Q1 re-ruled. N42, N43, rows SQ7g2 and SQ7g5 and the SQ7g handoff updated; SQ7g2's gate on the question removed. No code | `handoffs/SQ7g-workspace-import.md` (SQ7g1 next; gate: this PR merged) |
+| SQ7g1 | 2026-12-04 | SQ7g1 | Gate checked (PR #79 merged, `396d2ef`; no board-writes PR open); `feat/board-writes` recreated from `main`. Fact 7 confirmed first. Eric named the base record (`base-commit`, `BaseCommit`, `write_base_commit`, and `increment.json`'s `base_commit`). Built: standalone `--no-hardlinks` workspace at the recorded base commit in `<FLEET_HOME>.workspaces`, `workspace_dir` with its refusals, the claimed-outside-`workspace_dir` tick refusal, `remove_workspace` and `delete_quarantine` (archive and prune retired), `status.json` `workspace`, `--workspace`, `FLEET_WORKSPACE`, Eric's renames, glossary Workspace and Attempt, ADR-0002 addendum §2; N41's (a) tests inverted, Juval's test 4 with a control, the listing test. Nothing cut. N44 | none. SQ7g2 next (`handoffs/SQ7g-workspace-import.md`; gate: this PR merged) |

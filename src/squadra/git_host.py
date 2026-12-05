@@ -48,7 +48,13 @@ push that bypasses this builder is a reviewable regression, not a silent escape.
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Final
+from typing import Final, NewType
+
+# The repository squadra operates on, as a distinct type: the one host-owned repo
+# a host-side git op may take as its ``work_dir``. An Attempt's workspace is the
+# agent's, never a ``FleetHome``, so a workspace path passed where one belongs
+# fails pyright by name (SQ7g; ``host_git_argv`` takes it from SQ7g3).
+FleetHome = NewType("FleetHome", Path)
 
 # core.hooksPath=/dev/null defeats a checkout-planted hook AND an agent-set
 # core.hooksPath: the configured hooks dir becomes a path that holds no hooks,

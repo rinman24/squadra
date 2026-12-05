@@ -7,9 +7,10 @@ under one shared logical seed, via the parametrized ``board`` fixture, and the
 ``fake_board`` fixture over the same four (ledger SQ5b). The deterministic ``CleanupAccess`` suite runs against BOTH
 the real :class:`squadra.cleanup.DeterministicCleanup` (driven by a recording
 runner — no live git/docker) and an in-memory fake, via the parametrized
-``cleanup`` fixture. The ``WorktreeAccess`` suite runs against the real
-:class:`squadra.worktree.GitWorktreeAccess` (driven by fake git runner + mover)
-and an in-memory fake, via the parametrized ``worktree`` fixture. The
+``cleanup`` fixture. The ``WorkspaceAccess`` suite runs against the real
+:class:`squadra.workspace.BundleWorkspaceAccess` (driven by a scripted git runner,
+under ``tmp_path``) and an in-memory fake, via the parametrized ``workspace``
+fixture. The
 ``SandboxAccess`` suite runs against a freshly-seeded in-memory
 :class:`~tests.helpers.sandbox_fakes.FakeSandbox`, via the ``sandbox`` fixture.
 Fixtures live here (not in the repo-root ``tests/conftest.py``) so the contract
@@ -27,7 +28,7 @@ from squadra.cleanup import CleanupAccess, DeterministicCleanup
 from squadra.config import ClaimScope
 from squadra.domain import Lifecycle, SandboxSpec, Tags
 from squadra.remote_auth import credential_for
-from squadra.worktree import GitWorktreeAccess, WorktreeAccess
+from squadra.workspace import BundleWorkspaceAccess, WorkspaceAccess
 from tests.helpers.board_fakes import (
     ADO_STATES_WITH_WITHDRAWN,
     AdoShapedFakeBoard,
@@ -44,7 +45,7 @@ from tests.helpers.github_stub import (
     StubPull,
 )
 from tests.helpers.sandbox_fakes import FakeSandbox
-from tests.helpers.worktree_fakes import FakeWorktree
+from tests.helpers.workspace_fakes import FakeWorkspace, ScriptedGit
 
 # Shared logical seed — the same items, in the same neutral buckets, across both
 # shapes. The DONE item on the GitHub fake is seeded under its SECONDARY native
@@ -233,26 +234,23 @@ def cleanup(request: pytest.FixtureRequest) -> CleanupAccess:
     """A conforming ``CleanupAccess`` of each shape (real adapter + in-memory fake)."""
     shape: str = request.param
     if shape == "real":
-        return DeterministicCleanup(fleet_home="/repo", run=_all_succeed)
+        return DeterministicCleanup(
+            fleet_home="/repo", run=_all_succeed, remove_tree=lambda _path: True
+        )
     return FakeCleanup()
 
 
-def _noop_move(_src: str, _dest: str) -> None:
-    """A move that does nothing — drives the real adapter's archive without disk I/O."""
-
-
 @pytest.fixture(params=["real", "fake"])
-def worktree(request: pytest.FixtureRequest) -> WorktreeAccess:
-    """A conforming ``WorktreeAccess`` of each shape (real adapter + in-memory fake)."""
+def workspace(request: pytest.FixtureRequest, tmp_path: Path) -> WorkspaceAccess:
+    """A conforming ``WorkspaceAccess`` of each shape (real adapter + in-memory fake)."""
     shape: str = request.param
     if shape == "real":
-        return GitWorktreeAccess(
-            fleet_home="/repo",
-            run=_all_succeed,
+        return BundleWorkspaceAccess(
+            fleet_home=tmp_path / "home",
+            run=ScriptedGit(),
             credential=lambda: credential_for("git@github.com:owner/app.git"),
-            move=_noop_move,
         )
-    return FakeWorktree()
+    return FakeWorkspace()
 
 
 # --- SandboxAccess conformance fixtures ---------------------------------------
@@ -269,7 +267,7 @@ def sandbox_spec() -> SandboxSpec:
         item_id=SANDBOX_ITEM_ID,
         project=SANDBOX_PROJECT,
         compose_file=Path("/work/.squadra/compose.yaml"),
-        worktree=Path("/work"),
+        workspace=Path("/work"),
     )
 
 

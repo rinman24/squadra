@@ -16,6 +16,7 @@ engine into the live tick (``squadra.supervisor.run_tick``).
 """
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 import re
 
 from squadra.config import DEFAULT_BRANCH_TEMPLATE, ClaimScope, parent_in_claim_scope
@@ -42,6 +43,29 @@ from squadra.domain import (
     StopContainer,
     SweepLeak,
 )
+
+
+def recorded_workspace_refusal(recorded: Mapping[int, Path], workspace_dir: Path) -> str | None:
+    """Why the tick must refuse a claimed Increment's recorded workspace, or ``None``.
+
+    ``recorded`` maps each fleet-claimed Increment to the workspace path its
+    ``status.json`` records (symlink-resolved by the caller). A path outside the
+    configured ``workspace_dir`` means the location changed while the Increment
+    was claimed: the exit sequence would look in the new place, find nothing and
+    leave the old workspace on disk with nothing reporting it, and squadra must
+    never remove whatever path a status file happens to hold. So the tick
+    refuses until the old location is restored or a human cleans up.
+    """
+    for item_id in sorted(recorded):
+        path: Path = recorded[item_id]
+        if path == workspace_dir or not path.is_relative_to(workspace_dir):
+            return (
+                f"#{item_id}'s recorded workspace {path} lies outside workspace_dir "
+                f"{workspace_dir}: the workspace location changed while it was claimed. "
+                "Restore the workspace_dir it was made under until the Increment "
+                "finishes, or clean the Increment up by hand"
+            )
+    return None
 
 
 def fleet_stamp_refusal(
@@ -407,7 +431,7 @@ class LifecycleEngine:
 
         A fleet-claimed done item whose PR has not completed awaits it. If its
         sandbox is still running (a human moved it to done by hand), the sandbox
-        is stopped; the tag, worktree and status stay, since finalize needs them.
+        is stopped; the tag, workspace and status stay, since finalize needs them.
         """
         if not facts.is_fleet_claimed:
             return _terminal(State.DONE)

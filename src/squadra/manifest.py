@@ -1,6 +1,6 @@
 """Host-side manifest/context I/O for the commit-only handoff (ADR-0002 §§1–2).
 
-Two bind-mounted JSON files under the worktree's ``.squadra/`` carry the
+Two bind-mounted JSON files under the workspace's ``.squadra/`` carry the
 host↔agent exchange the credential-free agent cannot perform over the board:
 
 - **increment context** (``increment.json``) — written host-side *before* launch
@@ -60,23 +60,23 @@ class ManifestRead:
     manifest: OutcomeManifest | None
 
 
-def manifest_path(worktree: Path) -> Path:
-    """Return the increment worktree's ``.squadra/outcome.json`` path."""
-    return worktree / _SQUADRA_DIR / MANIFEST_FILENAME
+def manifest_path(workspace: Path) -> Path:
+    """Return the Attempt's workspace's ``.squadra/outcome.json`` path."""
+    return workspace / _SQUADRA_DIR / MANIFEST_FILENAME
 
 
-def increment_context_path(worktree: Path) -> Path:
-    """Return the increment worktree's ``.squadra/increment.json`` path."""
-    return worktree / _SQUADRA_DIR / INCREMENT_CONTEXT_FILENAME
+def increment_context_path(workspace: Path) -> Path:
+    """Return the Attempt's workspace's ``.squadra/increment.json`` path."""
+    return workspace / _SQUADRA_DIR / INCREMENT_CONTEXT_FILENAME
 
 
-def write_increment_context(worktree: Path, context: IncrementContext) -> Path:
-    """Write the read-only host→agent ``increment.json`` into the worktree's ``.squadra/``.
+def write_increment_context(workspace: Path, context: IncrementContext) -> Path:
+    """Write the read-only host→agent ``increment.json`` into the workspace's ``.squadra/``.
 
     Creates the ``.squadra/`` directory if needed and returns the written path.
     Predecessor-state map keys are serialized as strings (JSON object keys).
     """
-    path: Path = increment_context_path(worktree)
+    path: Path = increment_context_path(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, object] = {
         "issue_id": context.issue_id,
@@ -93,7 +93,7 @@ def write_increment_context(worktree: Path, context: IncrementContext) -> Path:
     return path
 
 
-def read_manifest(worktree: Path) -> ManifestRead:
+def read_manifest(workspace: Path) -> ManifestRead:
     """Read + validate the agent's ``outcome.json``; never raises.
 
     Distinguishes the triple's intent states: absent (``present=False``),
@@ -101,7 +101,7 @@ def read_manifest(worktree: Path) -> ManifestRead:
     unknown ``parked_state``), and valid (a known ``parked_state``, with
     ``needs_decision`` set when it is ``needs-decision``).
     """
-    path: Path = manifest_path(worktree)
+    path: Path = manifest_path(workspace)
     if not path.is_file():
         return ManifestRead(present=False, valid=False, needs_decision=False, manifest=None)
     raw: str = path.read_text(encoding="utf-8")

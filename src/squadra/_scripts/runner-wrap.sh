@@ -16,7 +16,12 @@
 # Usage:
 #   runner-wrap.sh <issue-id> <branch> [attempt]
 #
-# Env knobs (all optional):
+# Env (required):
+#   FLEET_WORKSPACE                   absolute host path of the Attempt's workspace, the
+#                                     same value compose bind-mounts as /work (the
+#                                     supervisor sets it; this script never derives it)
+#
+# Env knobs (optional):
 #   FLEET_HOME                        repo squadra operates on (default: cwd)
 #   FLEET_ROOT                        status-file root (default $FLEET_HOME/.claude/fleet)
 #   FLEET_HEARTBEAT_INTERVAL_SECONDS  heartbeat cadence (default: HEARTBEAT_INTERVAL_SECONDS
@@ -49,6 +54,14 @@ case $ISSUE_ID in '' | *[!0-9]*) usage ;; esac
 case $ATTEMPT in '' | *[!0-9]*) usage ;; esac
 
 FLEET_HOME=${FLEET_HOME:-$(pwd)}
+WORKSPACE=${FLEET_WORKSPACE:-}
+case $WORKSPACE in
+  /*) ;;
+  *)
+    echo "runner-wrap.sh: FLEET_WORKSPACE must be the absolute path of the Attempt's workspace" >&2
+    exit 64
+    ;;
+esac
 FLEET_ROOT=${FLEET_ROOT:-$FLEET_HOME/.claude/fleet}
 PYTHON=${FLEET_PYTHON:-python3}
 CLAUDE_CMD=${FLEET_CLAUDE_CMD:-claude}
@@ -87,14 +100,13 @@ mkdir -p "$INCREMENT_DIR"
 exec > >(tee -a "$INCREMENT_DIR/runner.log") 2>&1
 
 RUNNER_ID="runner-${ISSUE_ID}-a${ATTEMPT}-$(date -u +%Y%m%dT%H%M%SZ)"
-WORKTREE=$FLEET_HOME/.claude/worktrees/$(printf '%s' "$BRANCH" | tr '/' '+')
 
 fleet_status() {
   "$PYTHON" -m squadra.status "$@" --fleet-root "$FLEET_ROOT"
 }
 
 fleet_status init --issue-id "$ISSUE_ID" --runner-id "$RUNNER_ID" \
-  --branch "$BRANCH" --worktree "$WORKTREE" --attempt "$ATTEMPT" || exit 70
+  --branch "$BRANCH" --workspace "$WORKSPACE" --attempt "$ATTEMPT" || exit 70
 
 # Sidecars: the reap pass confirms a stale runner is genuinely dead via
 # runner.pid before requeueing; pane-id lets it kill a wedged pane.

@@ -17,11 +17,12 @@ this increment) and ``DryRunSandbox`` the write-blocking dry-run decorator (mirr
 :class:`squadra.supervisor.ReadOnlyBoard`).
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 import json
+import os
 import subprocess
-from typing import Protocol, cast
+from typing import Final, Protocol, cast
 
 from squadra.domain import (
     ExecResult,
@@ -106,21 +107,36 @@ def status_from_inspect(state: object) -> SandboxStatus:
 
 # --- compose-backed adapter ---------------------------------------------------
 
-# The command-runner seam type: a docker argv in, the completed process out. The
-# adapter needs both the exit code (launch/teardown success, exec status) and the
-# captured stdout (inspect JSON, logs, exec output), so the seam returns the
-# whole ``CompletedProcess`` (cf. the auth-probe runner in ``supervisor.py``).
-DockerRun = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+# The command-runner seam type: a docker argv and the variables to set on top of
+# the host's environment in, the completed process out. The adapter needs both
+# the exit code (launch/teardown success, exec status) and the captured stdout
+# (inspect JSON, logs, exec output), so the seam returns the whole
+# ``CompletedProcess`` (cf. the auth-probe runner in ``supervisor.py``).
+DockerRun = Callable[[Sequence[str], Mapping[str, str]], "subprocess.CompletedProcess[str]"]
+
+# The variable a consumer's compose file bind-mounts as ``/work``: the absolute
+# host path of the Attempt's workspace. Set on every compose call, since compose
+# interpolates the file on ``ps``, ``logs``, ``down`` and ``exec`` as on ``up``.
+WORKSPACE_ENV: Final[str] = "FLEET_WORKSPACE"
 
 
-def _run_docker(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+def _run_docker(
+    args: Sequence[str], extra_env: Mapping[str, str]
+) -> "subprocess.CompletedProcess[str]":
     """Run a ``docker`` command, capturing output; never raises on a non-zero exit.
 
-    Non-zero is information the adapter needs (a failed build, a leaked teardown,
-    an exec exit status), not an exception — the engine classifies the failure
-    edge from the returned code, so ``check=False`` is deliberate.
+    ``extra_env`` is set on top of the host's environment. Non-zero is
+    information the adapter needs (a failed build, a leaked teardown, an exec
+    exit status), not an exception — the engine classifies the failure edge from
+    the returned code, so ``check=False`` is deliberate.
     """
-    return subprocess.run(["docker", *args], capture_output=True, text=True, check=False)
+    return subprocess.run(
+        ["docker", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, **extra_env},
+    )
 
 
 class ComposeSandbox:
@@ -145,9 +161,13 @@ class ComposeSandbox:
         """Build the project-scoped ``compose`` prefix shared by every compose call."""
         return ["compose", "-p", spec.project, "-f", str(spec.compose_file)]
 
+    def _run_compose(self, spec: SandboxSpec, *args: str) -> "subprocess.CompletedProcess[str]":
+        """Run one compose call with ``FLEET_WORKSPACE`` set to the Attempt's workspace."""
+        return self._run([*self._compose(spec), *args], {WORKSPACE_ENV: str(spec.workspace)})
+
     def launch(self, spec: SandboxSpec) -> bool:
         """Build + ``compose up -d`` the project; ``False`` if the build/up failed."""
-        completed = self._run([*self._compose(spec), "up", "-d", "--build"])
+        completed = self._run_compose(spec, "up", "-d", "--build")
         return completed.returncode == 0
 
     def inspect(self, spec: SandboxSpec) -> SandboxStatus:
@@ -158,26 +178,26 @@ class ComposeSandbox:
         down), then ``docker inspect <id>`` yields ``[0].State`` for
         :func:`status_from_inspect`.
         """
-        ps = self._run([*self._compose(spec), "ps", "-q", spec.agent_service])
+        ps = self._run_compose(spec, "ps", "-q", spec.agent_service)
         container_id: str = ps.stdout.strip()
         if not container_id:
             return SandboxAbsent()
-        inspected = self._run(["inspect", container_id])
+        inspected = self._run(["inspect", container_id], {})
         return status_from_inspect(_first_state(inspected.stdout))
 
     def logs(self, spec: SandboxSpec) -> str:
         """Return ``compose logs <agent>`` stdout (the contained run's output)."""
-        completed = self._run([*self._compose(spec), "logs", spec.agent_service])
+        completed = self._run_compose(spec, "logs", spec.agent_service)
         return completed.stdout
 
     def teardown(self, spec: SandboxSpec) -> bool:
         """``compose down -v`` the whole project; ``False`` on a leaked teardown."""
-        completed = self._run([*self._compose(spec), "down", "-v"])
+        completed = self._run_compose(spec, "down", "-v")
         return completed.returncode == 0
 
     def exec(self, spec: SandboxSpec, command: tuple[str, ...]) -> ExecResult:
         """Run ``command`` in the running agent container (``compose exec -T``)."""
-        completed = self._run([*self._compose(spec), "exec", "-T", spec.agent_service, *command])
+        completed = self._run_compose(spec, "exec", "-T", spec.agent_service, *command)
         return ExecResult(exit_code=completed.returncode, stdout=completed.stdout)
 
 

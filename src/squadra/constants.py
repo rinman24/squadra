@@ -48,10 +48,12 @@ def _fleet_home() -> Path:
     return Path.cwd()
 
 
-# Per-increment runtime artifacts (status.json, sidecars, archived attempts) live
+# Per-increment runtime artifacts (status.json, sidecars, the base commit) live
 # under FLEET_ROOT/<issue-id>/. The default sits under the target repo's
 # .claude/fleet (FLEET_HOME, else the cwd); on a bind-mounted checkout that
-# survives container restart, and it is git-excluded there.
+# survives container restart. It is NOT git-excluded unless the target repo
+# ignores it (app-backend doesn't); where it should live is ledger row SQ7i.
+# Attempt workspaces never live here (config.default_workspace_dir).
 FLEET_ROOT: Path = Path(os.environ.get("FLEET_ROOT") or (_fleet_home() / ".claude" / "fleet"))
 
 # Concurrency cap: 4 cores / no swap — two runners already saturate a small
@@ -63,7 +65,7 @@ FLEET_MAX_RUNNERS: int = _int_from_env("FLEET_MAX_RUNNERS", 2)
 
 # Dry run: the tick runs every pass's read+plan logic and reports the
 # would-be finalize/reap/claim actions, but every side effect — ADO writes,
-# runner launches, claude spawns (cleanup + auth probe), git, worktree moves,
+# runner launches, claude spawns (cleanup + auth probe), git, workspace changes,
 # local status/marker writes — is suppressed at the TickSeams boundary.
 # Equivalent to the `--dry-run` flag on `squadra tick` / squadra-supervisor.
 FLEET_DRY_RUN: bool = _bool_from_env("FLEET_DRY_RUN", False)
@@ -75,7 +77,7 @@ HEARTBEAT_INTERVAL_SECONDS: int = _int_from_env("FLEET_HEARTBEAT_INTERVAL_SECOND
 STALENESS_THRESHOLD_SECONDS: int = _int_from_env("FLEET_STALENESS_THRESHOLD_SECONDS", 600)
 
 # Transient failures auto-retry up to 3 total attempts, each from a fresh
-# worktree; exhaustion escalates to fleet:failed (addendum §4).
+# workspace; exhaustion escalates to fleet:failed (addendum §4).
 MAX_ATTEMPTS: int = _int_from_env("FLEET_MAX_ATTEMPTS", 3)
 
 # Compute tier for every model-backed claude call the fleet makes — the increment

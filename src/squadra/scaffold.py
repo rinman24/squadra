@@ -38,8 +38,8 @@ from squadra.config import (
     DEFAULT_QA_SKILL,
     DEFAULT_RUNNER_SKILL,
     DEFAULT_TDD_SKILL,
-    DEFAULT_WORKTREE_DIR,
     GITHUB_PROVIDER,
+    WORKSPACE_DIR_SUFFIX,
 )
 
 RUNNER_SKILL_TEMPLATE: str = "runner-skill.md"
@@ -121,8 +121,11 @@ parent_scope_ids = []
 # Feature-branch name template per increment. `{{id}}` and `{{slug}}` are filled in.
 branch_template = "{DEFAULT_BRANCH_TEMPLATE}"
 
-# Where per-increment git worktrees are created (relative to FLEET_HOME).
-worktree_dir = "{DEFAULT_WORKTREE_DIR}"
+# Where each Attempt's workspace (the repository its agent works in) is made.
+# Default: FLEET_HOME's sibling `<FLEET_HOME>{WORKSPACE_DIR_SUFFIX}`, created on
+# first use. To override, set an absolute path; it must not contain or sit
+# inside FLEET_HOME or the fleet root:
+# workspace_dir = "/abs/path/outside/FLEET_HOME"
 
 # The consumer-owned skill names the fleet invokes. `squadra init` also drops
 # template skill files (runner-skill.md / cleanup-skill.md) you wire in under

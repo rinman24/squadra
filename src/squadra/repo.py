@@ -11,7 +11,7 @@ Auth is whatever :mod:`squadra.remote_auth` resolves for the remote's host
 (an Azure DevOps PAT from ``$AZURE_DEVOPS_EXT_PAT``, the gh CLI's github.com
 credential, or the host's ssh key); no secret is ever written to ``.git/config``
 or argv. :class:`TargetRemote` resolves ``FLEET_HOME``'s remote and its
-credential once, for both the supervisor's preflight and the claim's worktree
+credential once, for both the supervisor's preflight and the claim's
 fetch, so the two cannot authenticate differently. Every
 host-side git argv here is built through :mod:`squadra.git_host`, so it pins
 ``core.hooksPath=/dev/null`` (and, on a checkout op, a narrowly-scoped
@@ -274,7 +274,7 @@ class TargetRemote:
     """The remote ``FLEET_HOME`` talks to, and the credential host-side git uses for it.
 
     One instance backs both the supervisor's preflight (:meth:`probe`) and the
-    claim's worktree fetch (:meth:`credential`), each resolving the remote with
+    claim's fetch (:meth:`credential`), each resolving the remote with
     :func:`target_remote_url` and its credential with
     :func:`squadra.remote_auth.credential_for`. So the probe runs the claim's
     exact auth path and cannot pass while the claim's fetch would authenticate
