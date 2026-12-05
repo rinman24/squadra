@@ -103,7 +103,12 @@ def test_tick_dry_run_claims_exactly_the_in_scope_unblocked_items(
         parent_id=_OTHER_PARENT,
     )
     write(
-        make_status(issue_id=40, runner_id="r-40", branch="feat/increment-40-merged"),
+        make_status(
+            issue_id=40,
+            runner_id="r-40",
+            branch="feat/increment-40-merged",
+            workspace=str(tmp_path / "home.workspaces" / "feat+increment-40-merged"),
+        ),
         fleet_root,
     )
     fake_board.completed_prs["feat/increment-40-merged"] = "https://pr/40"
@@ -114,7 +119,8 @@ def test_tick_dry_run_claims_exactly_the_in_scope_unblocked_items(
         tags=["fleet:claimed"],
         parent_id=_OTHER_PARENT,
     )
-    write(make_status(phase="tdd", last_heartbeat=_ANCIENT), fleet_root)
+    workspace_41: str = str(tmp_path / "home.workspaces" / "feat+increment-41-example")
+    write(make_status(phase="tdd", last_heartbeat=_ANCIENT, workspace=workspace_41), fleet_root)
     fake_sandbox.seed("squadra-test-fleet-increment-41", SandboxExited(exit_code=1))
 
     def _build_board(config: SquadraConfig) -> FakeBoard:
@@ -149,10 +155,10 @@ def test_tick_dry_run_claims_exactly_the_in_scope_unblocked_items(
     assert states[9] == "predecessor-withdrawn"
     # The reparented in-flight items are still driven: #40 finalizes, #41 is reaped.
     assert states[40] == "finalizing"
-    assert "WOULD delete branch 'feat/increment-40-merged'" in out
+    assert "WOULD delete quarantine ref refs/squadra/quarantine/40/1" in out
     assert "WOULD remove tag 'fleet:claimed' from #40" in out
     assert states[41] == "agent-failed"
-    assert "WOULD archive worktree" in out
+    assert "WOULD remove workspace" in out
     assert "WOULD move #41 to queued" in out
     # And it is still a dry run: nothing on the board changed.
     assert [call for call in fake_board.calls if call[0] in _MUTATING_CALLS] == []

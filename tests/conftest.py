@@ -15,9 +15,9 @@ from squadra.config import (
     DEFAULT_QA_SKILL,
     DEFAULT_RUNNER_SKILL,
     DEFAULT_TDD_SKILL,
-    DEFAULT_WORKTREE_DIR,
     ClaimScope,
     SquadraConfig,
+    default_workspace_dir,
 )
 from squadra.constants import (
     DEFAULT_TAG_PREFIX,
@@ -27,13 +27,14 @@ from squadra.constants import (
     STALENESS_THRESHOLD_SECONDS,
 )
 from squadra.domain import Lifecycle, LifecycleFacts
+from squadra.git_host import FleetHome
 from squadra.remote_auth import RemoteAuthProbe
 from squadra.status import FleetStatus
 from squadra.supervisor import TickSeams
 from tests.helpers.cleanup_fakes import FakeCleanup
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
-from tests.helpers.worktree_fakes import FakeWorktree
+from tests.helpers.workspace_fakes import FakeWorkspace
 
 
 @pytest.fixture
@@ -43,13 +44,16 @@ def fleet_root(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def default_status() -> FleetStatus:
-    """Stable, valid status instance for increment item #41."""
+def default_status(tmp_path: Path) -> FleetStatus:
+    """Stable, valid status instance for increment item #41.
+
+    Its workspace lies under ``make_config``'s default ``workspace_dir``.
+    """
     return FleetStatus(
         issue_id=41,
         runner_id="runner-41-a1",
         branch="feat/increment-41-example",
-        worktree="/work/.claude/worktrees/feat+increment-41-example",
+        workspace=str(default_workspace_dir(FleetHome(tmp_path)) / "feat+increment-41-example"),
         pr_url=None,
         phase="claiming",
         parked_state=None,
@@ -105,9 +109,9 @@ def fake_cleanup() -> FakeCleanup:
 
 
 @pytest.fixture
-def fake_worktree() -> FakeWorktree:
-    """In-memory worktree seam recording create/archive/prune."""
-    return FakeWorktree()
+def fake_workspace() -> FakeWorkspace:
+    """In-memory workspace seam recording the claim's fetch and create."""
+    return FakeWorkspace()
 
 
 def _always_ok() -> bool:
@@ -125,7 +129,7 @@ def make_seams(
     fake_board: FakeBoard,
     fake_sandbox: FakeSandbox,
     fake_cleanup: FakeCleanup,
-    fake_worktree: FakeWorktree,
+    fake_workspace: FakeWorkspace,
 ) -> Callable[..., TickSeams]:
     """Factory fixture — tick seams over the shared fakes (override per test)."""
 
@@ -134,7 +138,7 @@ def make_seams(
             board=fake_board,
             sandbox=fake_sandbox,
             cleanup=fake_cleanup,
-            worktree=fake_worktree,
+            workspace=fake_workspace,
             remote_auth=_remote_ok,
             auth_ok=_always_ok,
         )
@@ -162,7 +166,7 @@ def make_config(fleet_root: Path, tmp_path: Path) -> Callable[..., SquadraConfig
             parent_scope_ids=(),
             states=ADO_BASIC_STATES,
             branch_template=DEFAULT_BRANCH_TEMPLATE,
-            worktree_dir=DEFAULT_WORKTREE_DIR,
+            workspace_dir=default_workspace_dir(FleetHome(tmp_path)),
             runner_skill=DEFAULT_RUNNER_SKILL,
             tdd_skill=DEFAULT_TDD_SKILL,
             qa_skill=DEFAULT_QA_SKILL,

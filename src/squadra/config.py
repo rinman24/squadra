@@ -50,13 +50,18 @@ from squadra.constants import (
     STALENESS_THRESHOLD_SECONDS,
 )
 from squadra.domain import Lifecycle, Tags
+from squadra.git_host import FleetHome
 
 CONFIG_FILENAME: Final[str] = "squadra.toml"
 DEFAULT_PROVIDER: Final[str] = "ado"
 GITHUB_PROVIDER: Final[str] = "github"
 DEFAULT_BASE_BRANCH: Final[str] = "main"
 DEFAULT_BRANCH_TEMPLATE: Final[str] = "feat/increment-{id}-{slug}"
-DEFAULT_WORKTREE_DIR: Final[str] = ".claude/worktrees"
+# Workspaces live outside FLEET_HOME, by default in its sibling
+# ``<FLEET_HOME>.workspaces`` (fleet-host: /opt/squadra/app-backend.workspaces).
+WORKSPACE_DIR_SUFFIX: Final[str] = ".workspaces"
+# The retired key: refused wherever it appears, never silently ignored.
+_RETIRED_WORKTREE_DIR_KEY: Final[str] = "worktree_dir"
 DEFAULT_RUNNER_SKILL: Final[str] = "/afk-increment-runner"
 DEFAULT_TDD_SKILL: Final[str] = "/tdd"
 DEFAULT_QA_SKILL: Final[str] = "/qa"
@@ -171,7 +176,7 @@ class SquadraConfig:
     states: Mapping[Lifecycle, tuple[str, ...]]
     # [pipeline]
     branch_template: str
-    worktree_dir: str
+    workspace_dir: Path  # absolute; disjoint from fleet_home and fleet_root
     runner_skill: str
     tdd_skill: str
     qa_skill: str
@@ -210,6 +215,7 @@ def load_config(
     home: Path = fleet_home if fleet_home is not None else _env_fleet_home()
     root: Path = fleet_root if fleet_root is not None else FLEET_ROOT
     raw: Mapping[str, object] = _read_toml(config_path, home)
+    _refuse_worktree_dir(raw, home)
     board: Mapping[str, object] = _section(raw, "board")
     pipeline: Mapping[str, object] = _section(raw, "pipeline")
 
@@ -233,7 +239,7 @@ def load_config(
         parent_scope_ids=_resolve_parent_scope_ids(board, claim_scope),
         states=_resolve_states(board, resolved_provider),
         branch_template=_str(pipeline, "branch_template") or DEFAULT_BRANCH_TEMPLATE,
-        worktree_dir=_str(pipeline, "worktree_dir") or DEFAULT_WORKTREE_DIR,
+        workspace_dir=_resolve_workspace_dir(pipeline, home, root),
         runner_skill=_str(pipeline, "runner_skill") or DEFAULT_RUNNER_SKILL,
         tdd_skill=_str(pipeline, "tdd_skill") or DEFAULT_TDD_SKILL,
         qa_skill=_str(pipeline, "qa_skill") or DEFAULT_QA_SKILL,
@@ -248,6 +254,101 @@ def load_config(
         staleness_threshold_seconds=STALENESS_THRESHOLD_SECONDS,
         github=_resolve_github(board, resolved_provider),
     )
+
+
+def default_workspace_dir(fleet_home: FleetHome) -> Path:
+    """Return the default directory of workspaces: ``FLEET_HOME``'s sibling ``<name>.workspaces``.
+
+    Absolute and symlink-resolved, so it never sits inside ``FLEET_HOME``. The
+    one place the default is derived; every consumer gets the per-Attempt path
+    from the supervisor.
+    """
+    home: Path = fleet_home.resolve()
+    return home.parent / f"{home.name}{WORKSPACE_DIR_SUFFIX}"
+
+
+def _refuse_worktree_dir(raw: Mapping[str, object], fleet_home: Path) -> None:
+    """Refuse a toml that sets the retired ``worktree_dir``, in any table.
+
+    A straight rename would carry ``.claude/worktrees``, which ``workspace_dir``
+    refuses twice (relative, and inside ``FLEET_HOME``), so the message says to
+    delete the line.
+    """
+    where: str | None = _find_key(raw, _RETIRED_WORKTREE_DIR_KEY, ())
+    if where is None:
+        return
+    raise ConfigError(
+        f"{where} is no longer read: workspaces now live outside FLEET_HOME, by default "
+        f"in {default_workspace_dir(FleetHome(fleet_home))}. Delete the line from "
+        "squadra.toml; don't rename it to workspace_dir (an override must be an "
+        "absolute path outside FLEET_HOME and fleet_root)"
+    )
+
+
+def _find_key(table: Mapping[str, object], key: str, path: tuple[str, ...]) -> str | None:
+    """Return the dotted name of the first ``key`` in ``table`` or its sub-tables."""
+    for name, value in table.items():
+        if name == key:
+            return ".".join((*path, name)) if path else name
+        if isinstance(value, Mapping):
+            found: str | None = _find_key(cast("Mapping[str, object]", value), key, (*path, name))
+            if found is not None:
+                return found
+        if isinstance(value, list):
+            for entry in cast("list[object]", value):
+                if isinstance(entry, Mapping):
+                    nested: Mapping[str, object] = cast("Mapping[str, object]", entry)
+                    found = _find_key(nested, key, (*path, name))
+                    if found is not None:
+                        return found
+    return None
+
+
+def _resolve_workspace_dir(
+    pipeline: Mapping[str, object], fleet_home: Path, fleet_root: Path
+) -> Path:
+    """Resolve ``[pipeline] workspace_dir``: absolute, disjoint from ``FLEET_HOME`` and ``fleet_root``.
+
+    No env or flag layer. A relative value is refused, not read relative to
+    anything: it used to mean relative to ``FLEET_HOME``, and changing what the
+    same text means is the silent broadening the invariant forbids. After
+    resolving symlinks, the directory may neither contain nor sit inside
+    ``FLEET_HOME`` or ``fleet_root``; the default is held to the same rule (a
+    ``FLEET_ROOT`` inside it is refused too).
+    """
+    default: Path = default_workspace_dir(FleetHome(fleet_home))
+    raw: str | None = _str(pipeline, "workspace_dir")
+    if raw is None:
+        chosen: Path = default
+        named: str = f"the default workspace_dir {default}"
+        fix: str = (
+            "set [pipeline] workspace_dir to an absolute path outside both, or move FLEET_ROOT"
+        )
+    else:
+        if not Path(raw).is_absolute():
+            raise ConfigError(
+                f"[pipeline] workspace_dir must be an absolute path, got {raw!r}; a relative "
+                "value is refused, not read relative to FLEET_HOME. Set an absolute path "
+                f"outside FLEET_HOME and fleet_root, or delete the line to use {default}"
+            )
+        chosen = Path(raw).resolve()
+        named = f"[pipeline] workspace_dir {chosen}"
+        fix = f"set an absolute path outside both, or delete the line to use {default}"
+    for label, other in (
+        ("FLEET_HOME", fleet_home.resolve()),
+        ("fleet_root", fleet_root.resolve()),
+    ):
+        if _overlaps(chosen, other):
+            raise ConfigError(
+                f"{named} overlaps {label} {other}: workspaces must live outside "
+                f"FLEET_HOME and fleet_root, neither inside the other; {fix}"
+            )
+    return chosen
+
+
+def _overlaps(a: Path, b: Path) -> bool:
+    """Whether one of two resolved paths is the other or contains it."""
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
 
 def load_fleet_name(fleet_home: Path, *, config_path: Path | None = None) -> str:

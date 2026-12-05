@@ -3,8 +3,8 @@
 The credential follows the target remote's host and transport, never the board
 provider. These tests pin the per-host resolution, fail-closed on any other
 remote, and the property the preflight exists for: the supervisor's probe
-(:meth:`squadra.repo.TargetRemote.probe`) and the claim's worktree fetch
-(:meth:`squadra.worktree.GitWorktreeAccess.create`) present the same credential
+(:meth:`squadra.repo.TargetRemote.probe`) and the claim's fetch
+(:meth:`squadra.workspace.BundleWorkspaceAccess.fetch_base`) present the same credential
 for ADO HTTPS, GitHub HTTPS and SSH remotes. No live network: git runners are
 stubbed, and the one real-git test only reads a local ``origin``.
 """
@@ -28,7 +28,7 @@ from squadra.remote_auth import (
 )
 from squadra.repo import TargetRemote
 from squadra.supervisor import build_seams
-from squadra.worktree import GitWorktreeAccess
+from squadra.workspace import BundleWorkspaceAccess
 from tests.helpers.fleet_fakes import FakeBoard
 
 _ADO_HTTPS = "https://your-org@dev.azure.com/your-org/example-project/_git/app-backend"
@@ -146,10 +146,6 @@ class _Recorder:
         self.calls.append(list(args))
         return subprocess.CompletedProcess(list(args), 0, "", "")
 
-    def code(self, args: Sequence[str]) -> int:
-        """The int-returning shape ``GitWorktreeAccess`` runs."""
-        return self(args).returncode
-
 
 def _credential_tokens(argv: Sequence[str], verb: str) -> list[str]:
     """The ``-c`` overrides between the host-side guards and ``verb``."""
@@ -162,16 +158,16 @@ def _credential_tokens(argv: Sequence[str], verb: str) -> list[str]:
     ("url", "expected"),
     [(_ADO_HTTPS, ADO_PAT_HELPER), (_GITHUB_HTTPS, GITHUB_GH_HELPER), (_GITHUB_SSH, ())],
 )
-def test_probe_and_worktree_fetch_present_the_same_credential(
+def test_probe_and_claim_fetch_present_the_same_credential(
     tmp_path: Path, url: str, expected: tuple[str, ...]
 ) -> None:
     probe_git = _Recorder()
     remote = TargetRemote(tmp_path, run=_Origin(url), probe_run=probe_git, environ={})
     fetch_git = _Recorder()
-    worktree = GitWorktreeAccess(tmp_path, run=fetch_git.code, credential=remote.credential)
+    workspace = BundleWorkspaceAccess(tmp_path, run=fetch_git, credential=remote.credential)
 
     probe: RemoteAuthProbe = remote.probe()
-    assert worktree.create(branch="feat/x", worktree=str(tmp_path / "wt")).created is True
+    workspace.fetch_base("main")
 
     assert probe.ok is True
     assert probe.credential == credential_for(url)
@@ -190,12 +186,12 @@ def test_unknown_host_fails_closed_for_probe_and_fetch(tmp_path: Path) -> None:
         environ={},
     )
     fetch_git = _Recorder()
-    worktree = GitWorktreeAccess(tmp_path, run=fetch_git.code, credential=remote.credential)
+    workspace = BundleWorkspaceAccess(tmp_path, run=fetch_git, credential=remote.credential)
 
     assert remote.probe() == RemoteAuthProbe(ok=False, host="gitlab.example.com")
-    assert worktree.create(branch="feat/x", worktree=str(tmp_path / "wt")).created is False
+    assert workspace.fetch_base("main") is None
     assert probe_git.calls == []  # no ls-remote without a credential
-    assert fetch_git.calls == []  # and no fetch: the worktree is never added
+    assert fetch_git.calls == []  # and no fetch: no base, so no workspace is made
 
 
 def test_no_remote_fails_closed(tmp_path: Path) -> None:

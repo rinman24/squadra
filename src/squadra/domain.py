@@ -358,7 +358,7 @@ class State(Enum):
     - :attr:`AWAITING_PR` — the increment handed off and now waits for its PR to
       complete (a deliberate park, never reaped).
     - :attr:`FINALIZING` — the increment's PR has completed; deterministic cleanup
-      (branch delete + worktree prune + ``compose down -v``) runs.
+      (quarantine ref delete + workspace removal + ``compose down -v``) runs.
     - :attr:`DONE` — terminal: finalized and retired.
     - :attr:`WITHDRAWN` — terminal: the increment itself was withdrawn and is
       not held by the fleet: never claimed, or its claim relinquished; never
@@ -555,7 +555,7 @@ class RetryIncrement:
     """Requeue the increment for another attempt (under the attempt budget).
 
     ``attempt`` is the attempt number that just failed; the next claim runs
-    ``attempt + 1`` from a fresh worktree.
+    ``attempt + 1`` from a fresh workspace.
     """
 
     edge: FailureEdge
@@ -585,7 +585,7 @@ class SweepLeak:
 
 @dataclass(frozen=True, slots=True)
 class FinalizeCleanup:
-    """The PR completed — delete the branch, prune the worktree, compose down -v."""
+    """The PR completed — delete the quarantine ref, remove the workspace, compose down -v."""
 
     pr_url: str
 
@@ -594,7 +594,7 @@ class FinalizeCleanup:
 class RelinquishClaim:
     """Give back what the fleet holds on an increment withdrawn in flight; write no state.
 
-    Tears the sandbox down, archives the worktree, parks the status, drops the
+    Tears the sandbox down, removes the workspace, parks the status, drops the
     fleet tags and posts one comment, dropping ``claimed`` last. Keeps the
     branch, any PR and the status file (ADR-0004 decision 1).
     """
@@ -658,7 +658,7 @@ class SandboxSpec:
 
     A neutral descriptor, not a Docker artifact: the adapter maps it to its own
     ``compose -p <project> -f <compose_file>`` invocation and bind-mounts
-    ``worktree`` as the agent's ``/work``.
+    ``workspace`` as the agent's ``/work``.
 
     - ``item_id`` — the increment's board work-item id (also the launch attempt's
       identity in logs).
@@ -666,8 +666,10 @@ class SandboxSpec:
       wholesale; one project per increment attempt keeps concurrent increments isolated).
     - ``compose_file`` — the target-repo-owned ``.squadra/`` compose file the
       adapter runs (target repos own the compose by convention, ADR-0002 §15).
-    - ``worktree`` — the host path bind-mounted as the agent's ``/work`` (the
-      supervisor creates it off ``origin/main`` before launch, ADR-0002 §2).
+    - ``workspace`` — the host path bind-mounted as the agent's ``/work``: the
+      Attempt's workspace, a standalone repository the supervisor makes at the
+      base commit before launch (ADR-0002 §2). Passed to compose as
+      ``FLEET_WORKSPACE``.
     - ``agent_service`` — the compose service whose command *is* the runner
       (``runner-wrap → claude``); the inspect/exec/logs target.
     """
@@ -675,7 +677,7 @@ class SandboxSpec:
     item_id: int
     project: str
     compose_file: Path
-    worktree: Path
+    workspace: Path
     agent_service: str = "agent"
 
 
@@ -724,7 +726,7 @@ class ExecResult:
 # --- manifest / increment-context vocabulary (the commit-only handoff, §§1–2) -----
 #
 # The commit-only agent and the host exchange two bind-mounted JSON files under
-# the worktree's ``.squadra/`` (both uncommitted, gitignored): the supervisor
+# the workspace's ``.squadra/`` (both uncommitted, gitignored): the supervisor
 # injects a read-only :class:`IncrementContext` (``increment.json``) *before* launch —
 # the board reads the agent no longer performs itself — and the agent writes an
 # :class:`OutcomeManifest` (``outcome.json``) as its final act, which the
@@ -766,7 +768,7 @@ class OutcomeManifest:
     :data:`MANIFEST_PARKED_STATES`); ``needs-decision`` routes to the no-PR
     decision park, every other state routes to the clean handoff (push + PR + QA +
     park). ``pr_title`` / ``pr_body`` carry the PR the supervisor opens host-side
-    (the write-tail moved off the agent); ``qa_path`` is the in-worktree path of
+    (the write-tail moved off the agent); ``qa_path`` is the in-workspace path of
     the QA plan the runner authored, recorded rather than turned into a board Task
     by the agent.
     """

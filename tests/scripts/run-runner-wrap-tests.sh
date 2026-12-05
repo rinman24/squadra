@@ -28,12 +28,14 @@ refute() { desc=$1; shift; if "$@" >/dev/null 2>&1; then fail "$desc"; else pass
 
 # Shared env for every wrapper invocation. Heartbeat every second so the
 # liveness test stays fast; fleet root + home isolated under $TMP. The wrapper
-# cds into FLEET_HOME and derives the worktree path under it.
+# cds into FLEET_HOME and records the workspace path it is given in
+# FLEET_WORKSPACE (it never derives one).
 FLEET_HOME=$TMP/home
 mkdir -p "$FLEET_HOME"
+FLEET_WORKSPACE=$TMP/home.workspaces/feat+increment-41-x
 FLEET_HEARTBEAT_INTERVAL_SECONDS=1
 FLEET_PYTHON=$PYTHON
-export FLEET_HOME FLEET_HEARTBEAT_INTERVAL_SECONDS FLEET_PYTHON
+export FLEET_HOME FLEET_WORKSPACE FLEET_HEARTBEAT_INTERVAL_SECONDS FLEET_PYTHON
 unset TMUX_PANE
 
 status_field() { # <fleet-root> <issue-id> <field>
@@ -93,6 +95,11 @@ FLEET_ROOT="$TMP/argcheck" sh "$WRAP" not-a-number feat/x >/dev/null 2>&1
 assert "args: non-numeric issue-id exits 64" [ "$?" -eq 64 ]
 FLEET_ROOT="$TMP/argcheck" sh "$WRAP" 41 feat/x bogus >/dev/null 2>&1
 assert "args: non-numeric attempt exits 64" [ "$?" -eq 64 ]
+FLEET_WORKSPACE='' FLEET_ROOT="$TMP/argcheck" bash "$WRAP" 41 feat/x 1 >/dev/null 2>&1
+assert "env: no FLEET_WORKSPACE exits 64" [ "$?" -eq 64 ]
+FLEET_WORKSPACE=rel/ws FLEET_ROOT="$TMP/argcheck" bash "$WRAP" 41 feat/x 1 >/dev/null 2>&1
+assert "env: relative FLEET_WORKSPACE exits 64" [ "$?" -eq 64 ]
+refute "env: no status seeded without a workspace" [ -f "$TMP/argcheck/41/status.json" ]
 
 # --- healthy run: park + sidecars + prompt ------------------------------------
 
@@ -106,8 +113,8 @@ assert "park: parked_state preserved" \
 assert "park: pr_url recorded" [ "$(field "$ROOT1" 41 pr_url)" = "https://pr/41" ]
 assert "park: roster recorded" grep -q 'task-1' "$ROOT1/41/status.json"
 assert "park: branch seeded" [ "$(field "$ROOT1" 41 branch)" = "feat/increment-41-x" ]
-assert "park: worktree derived with /->+" \
-  [ "$(field "$ROOT1" 41 worktree)" = "$FLEET_HOME/.claude/worktrees/feat+increment-41-x" ]
+assert "park: workspace recorded from FLEET_WORKSPACE" \
+  [ "$(field "$ROOT1" 41 workspace)" = "$FLEET_WORKSPACE" ]
 assert "park: runner.pid written" grep -qE '^[0-9]+$' "$ROOT1/41/runner.pid"
 refute "park: no pane-id without TMUX_PANE" [ -f "$ROOT1/41/pane-id" ]
 assert "park: runner.log written" grep -q 'runner-41-a1' "$ROOT1/41/runner.log"

@@ -5,7 +5,7 @@ as a "read-only smoke" finalized two already-done items, because the cap only ze
 the *claim* budget — the non-claim decisions still mutate. The fix is a boundary,
 not a flag: ``dry_run_seams`` wraps every mutating seam, so a dry-run tick with
 finalize-, reap- AND claim-eligible work performs zero writes anywhere (board,
-sandbox, cleanup, worktree, increment-context, local fleet state) while still reporting
+sandbox, cleanup, workspace, increment-context, local fleet state) while still reporting
 every would-be action. The exhaustiveness invariant is checked directly: every
 mutating ``TickSeams`` field differs from the production default under dry-run, and
 the read seams stay real.
@@ -22,7 +22,7 @@ from squadra.board import AzCliAdo
 from squadra.cleanup import DeterministicCleanup
 from squadra.config import SquadraConfig
 from squadra.domain import IncrementRequest, Lifecycle, SandboxExited
-from squadra.dry_run import DryRunCleanup, DryRunWorktree
+from squadra.dry_run import DryRunCleanup, DryRunWorkspace
 from squadra.remote_auth import RemoteAuthProbe
 from squadra.sandbox import ComposeSandbox, DryRunSandbox
 from squadra.status import FleetStatus, load, write
@@ -33,14 +33,14 @@ from squadra.supervisor import (
     dry_run_seams,
     run_tick,
 )
-from squadra.worktree import GitWorktreeAccess
+from squadra.workspace import BundleWorkspaceAccess
 from tests.helpers.cleanup_fakes import FakeCleanup
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
-from tests.helpers.worktree_fakes import FakeWorktree
+from tests.helpers.workspace_fakes import FakeWorkspace
 
 # fleet_root, make_status, fake_board, make_issue, fake_sandbox, fake_cleanup,
-# fake_worktree, make_seams, make_config are provided by tests/conftest.py
+# fake_workspace, make_seams, make_config are provided by tests/conftest.py
 
 _ANCIENT: str = "2020-01-01T00:00:00+00:00"  # stale for any real clock
 _MUTATING_CALLS: tuple[str, ...] = ("set_state", "add_tag", "remove_tag", "add_comment")
@@ -52,7 +52,7 @@ def test_dry_run_tick_mutates_nothing_and_reports_every_would_be_action(
     fake_board: FakeBoard,
     fake_sandbox: FakeSandbox,
     fake_cleanup: FakeCleanup,
-    fake_worktree: FakeWorktree,
+    fake_workspace: FakeWorkspace,
     make_issue: Callable[..., FakeIssue],
     make_status: Callable[..., FleetStatus],
     make_seams: Callable[..., TickSeams],
@@ -84,28 +84,31 @@ def test_dry_run_tick_mutates_nothing_and_reports_every_would_be_action(
     assert [call for call in fake_board.calls if call[0] in _MUTATING_CALLS] == []
     assert fake_board.issues == issues_before
     assert fake_board.comments == {}
-    # Zero sandbox mutations (no launch / teardown), zero cleanup, zero worktree change.
+    # Zero sandbox mutations (no launch / teardown), zero cleanup, zero workspace change.
     assert fake_sandbox.launches == []
     assert fake_sandbox.teardowns == []
-    assert fake_cleanup.deleted_branches == []
+    assert fake_cleanup.deleted_quarantines == []
+    assert fake_cleanup.removed_workspaces == []
     assert fake_cleanup.composed_down == []
-    assert fake_worktree.created == []
-    assert fake_worktree.archived == []
-    assert fake_worktree.prune_count == 0
+    assert fake_workspace.fetched == []
+    assert fake_workspace.created == []
     # Zero local fleet-state writes.
     assert load(41, fleet_root) == status_before  # status file untouched
-    assert not (fleet_root / "50").exists()  # no claimed-at marker
+    assert not (fleet_root / "50").exists()  # no claimed-at marker, no base commit
 
     # The would-be actions are still planned and reported.
     out: str = capsys.readouterr().out
-    assert "WOULD delete branch 'feat/increment-40-merged'" in out
+    assert "WOULD delete quarantine ref refs/squadra/quarantine/40/1" in out
+    assert "WOULD remove workspace" in out
     assert "WOULD compose down -v project 'squadra-test-fleet-increment-40'" in out
     assert "WOULD remove tag 'fleet:claimed' from #40" in out
     assert "WOULD comment on #40" in out
-    assert "WOULD archive worktree" in out  # reap of #41
+    assert f"WOULD remove workspace {make_config().workspace_dir}" in out  # reap of #41
     assert "WOULD move #41 to queued" in out
     assert "WOULD tear down sandbox squadra-test-fleet-increment-41" in out
-    assert "WOULD create worktree" in out  # claim of #50
+    assert "WOULD fetch origin" in out  # claim of #50
+    assert "WOULD write the base commit of #50" in out
+    assert "WOULD create workspace" in out
     assert "on branch 'feat/increment-50-fresh-increment'" in out  # default template
     assert "WOULD inject increment context" in out
     assert "WOULD move #50 to active" in out
@@ -167,20 +170,22 @@ def test_build_seams_wraps_every_mutating_seam_in_dry_run(
     assert isinstance(real.board, AzCliAdo)
     assert isinstance(real.sandbox, ComposeSandbox)
     assert isinstance(real.cleanup, DeterministicCleanup)
-    assert isinstance(real.worktree, GitWorktreeAccess)
+    assert isinstance(real.workspace, BundleWorkspaceAccess)
 
     dry: TickSeams = build_seams(config, dry_run=True)
     # Every mutating seam is wrapped by its write-blocking decorator.
     assert isinstance(dry.board, ReadOnlyBoard)
     assert isinstance(dry.sandbox, DryRunSandbox)
     assert isinstance(dry.cleanup, DryRunCleanup)
-    assert isinstance(dry.worktree, DryRunWorktree)
+    assert isinstance(dry.workspace, DryRunWorkspace)
     # The callable mutating seams differ from the production defaults...
     assert dry.remote_auth is not real.remote_auth
     assert dry.auth_ok is not real.auth_ok
     assert dry.write_context is not real.write_context
     assert dry.update_status is not real.update_status
+    assert dry.write_base_commit is not real.write_base_commit
     assert dry.write_claimed_at is not real.write_claimed_at
+    assert dry.write_fleet_stamp is not real.write_fleet_stamp
     # ...while the fact-gathering READ seams stay real (pure reads, plan needs them).
     assert dry.read_manifest is real.read_manifest
     assert dry.commits_present is real.commits_present
