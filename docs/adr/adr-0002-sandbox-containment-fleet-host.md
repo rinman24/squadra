@@ -202,3 +202,41 @@ The fleet-host now holds a single tick-time secret pairing in Key Vault
 (`anthropic-api-key` + `fleet-ado-pat`); there is no install-time credential at all.
 app-backend and the board stay on Azure DevOps; only squadra's *distribution* moved
 to PyPI.
+
+## Addendum — the Attempt's Workspace, its commits and the push (SQ7g, 2026-12-04)
+
+Ledger notes N41–N43 (board-writes) found that decision 2's linked worktree fused
+two Resources with opposite owners: the agent's place to work and `FLEET_HOME`'s
+repository. Under the agent's mount git in `/work` could not find its git dir, and
+with `FLEET_HOME/.git` reachable one `git config` there rewrote `FLEET_HOME`'s
+config. Rich ruled Juval's proposal (options 3 + 2) on 2026-10-28 and its transport
+(2b, a bundle the agent writes) on 2026-12-03. This addendum restates three
+decisions; SQ7g1 builds §2, SQ7g2 §3, SQ7g3 §1.
+
+**§2, restated: host-side git is `FLEET_HOME`'s; the Workspace is the agent's.**
+Everything git does on the host side is host-owned: `FLEET_HOME`, the quarantine
+ref, the import, the push. Each Attempt gets its own **Workspace** (GLOSSARY): a
+standalone repository the host makes at the claim and the agent owns from launch
+on. The supervisor fetches the target remote, records the Attempt's base commit
+(the commit `origin/<base_branch>` resolves to in `FLEET_HOME`) under
+`fleet_root/<item>/base-commit`, then clones `FLEET_HOME` into the workspace with
+`--no-hardlinks --no-checkout` (a plain local clone hardlinks `FLEET_HOME`'s object
+files, which would let the agent rewrite them), checks out the Attempt's branch at
+the base commit and removes every remote. In that order, so a workspace exists
+only if its base commit was recorded first. Those pre-launch steps are the only
+host-side git ever run with the workspace as the working directory: inside
+`WorkspaceAccess.create`, before the agent has it, on a repository the host just
+made. After launch the host runs no git in it. Workspaces live outside
+`FLEET_HOME`, by default in its sibling `<FLEET_HOME>.workspaces`, and an
+absolute `[pipeline] workspace_dir` may move them, never overlapping `FLEET_HOME`
+or `fleet_root`. Every exit short of finalize removes the workspace (without
+following symlinks); nothing is archived. Realized by `WorkspaceAccess`
+(`BundleWorkspaceAccess`) and `CleanupAccess.remove_workspace`. Interim, SQ7g1
+only: `commits_present` still counts `<base commit>..HEAD` in the workspace, so
+until SQ7g2 that answer is the agent's.
+
+**§3 (SQ7g2):** the completion triple's commits are `base..tip` of the Attempt's
+quarantine ref in `FLEET_HOME`, imported from the agent's bundle.
+
+**§1 (SQ7g3):** the push runs from `FLEET_HOME` to the `ResolvedRemote`, from the
+verified quarantine ref, under the tick lock.

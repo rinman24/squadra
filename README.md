@@ -97,7 +97,7 @@ built-in defaults  <  squadra.toml  <  FLEET_* env  <  CLI flag
 | `[board.github].repository` / `.project_owner` / `.project_number` | — | **REQUIRED for `github`**, ignored otherwise: the `owner/name` repository whose issues are the board's items, and the owner and number of the Projects v2 board holding their `Status`. Auth is `gh`'s own. A missing key fails loading, naming it. |
 | `[board.states].queued` / `.active` / `.done` / `.withdrawn` | — | Lists of the board's *native* state names mapped onto the neutral `Lifecycle` buckets (many-native→one-neutral allowed; a native name in two buckets is refused). **REQUIRED** unless the provider is ADO-Basic, which defaults to `["To Do"]` / `["Doing"]` / `["Done"]`. GitHub/GitLab statuses are user-defined, so they must be declared. On GitHub a native state is computed: `closed:completed` / `closed:not_planned` / `closed:duplicate` / `closed:` once the issue is closed (closure wins over Status), else the project Status option name; `squadra init --provider github` scaffolds the default map and [ADR-0006](docs/adr/adr-0006-github-native-state.md) gives the rules. `withdrawn` is optional (ADO-Basic has no such state). Every state on the board must be mapped: an unmapped state fails `validate_config`, it is never defaulted to a bucket. |
 | `[pipeline].branch_template` | `feat/increment-{id}-{slug}` | Increment branch naming. squadra owns the `-a{attempt}` retry suffix (fixed rule, not templated). |
-| `[pipeline].worktree_dir` | `.claude/worktrees` | Where increment worktrees are created. |
+| `[pipeline].workspace_dir` | `<FLEET_HOME>.workspaces`, beside `FLEET_HOME` | Where each Attempt's workspace is made (created on first use). Absolute. Must not overlap `FLEET_HOME` or `fleet_root`. No env or flag layer. A toml that still sets the retired `worktree_dir` is refused: delete that line. |
 | `[pipeline].runner_skill` | `/afk-increment-runner` | Skill the runner wrapper invokes per increment. |
 | `[pipeline].tdd_skill` | `/tdd` | TDD skill name, threaded into the runner prompt. |
 | `[pipeline].qa_skill` | `/qa` | QA skill name, threaded into the runner prompt. |
@@ -122,12 +122,25 @@ done   = ["Done"]
 
 [pipeline]
 branch_template = "feat/increment-{id}-{slug}"
-worktree_dir    = ".claude/worktrees"
+# workspace_dir = "/abs/path"     # optional; default <FLEET_HOME>.workspaces
 runner_skill    = "/afk-increment-runner"
 tdd_skill       = "/tdd"
 qa_skill        = "/qa"
 cleanup_skill   = "/cleanup-merged-branches"
 ```
+
+**Upgrading from before SQ7g:** each Attempt's workspace is now a standalone
+repository in `<FLEET_HOME>.workspaces`, outside `FLEET_HOME`, not a linked
+worktree under `.claude/worktrees`. `squadra init` used to write
+`worktree_dir = ".claude/worktrees"` into every `squadra.toml`; loading now refuses
+that key, so delete the line (don't rename it). A `status.json` from before SQ7g
+(it has `worktree`, not `workspace`) is refused too: clean that Increment up by
+hand. Linked worktrees an older squadra left in `FLEET_HOME` are not pruned for
+you: run `git worktree prune` there once they're gone. A consumer compose file
+that bind-mounts `${FLEET_WORKTREE:-..}` still works (its `..` resolves to the
+workspace); squadra now sets `FLEET_WORKSPACE`, so rename the variable to the
+required form `${FLEET_WORKSPACE:?…}`. `runner-wrap.sh` now requires
+`FLEET_WORKSPACE`, the absolute path of the Attempt's workspace.
 
 Operational and secret knobs stay **env-only** with the defaults in
 [Constants](#constants): `FLEET_MAX_RUNNERS`, the intervals
@@ -186,7 +199,7 @@ repo's git (`**/.claude/fleet/`).
 | `issue_id` | int | The increment's board work-item id |
 | `runner_id` | str | Unique id of the runner attempt (e.g. `runner-41-a1-…`) |
 | `branch` | str | Increment branch (`feat/increment-<id>-<kebab>`) |
-| `worktree` | str | Absolute path of the increment's git worktree |
+| `workspace` | str | Absolute host path of the current Attempt's workspace, recorded when the workspace is created. A `status.json` from before SQ7g (with `worktree`) is refused, not mapped |
 | `pr_url` | str \| null | The increment's PR once opened |
 | `phase` | enum | `claiming` → `seams` → `tdd` → `qa` → `parked` → `done` |
 | `parked_state` | enum \| null | `needs-decision`, `qa-ready`, `awaiting-pr-approval`, `failed`, `withdrawn` (set by the fleet only, when it relinquishes a claim; an agent's `outcome.json` cannot declare it) — non-null iff `phase` is `parked` |
@@ -212,7 +225,8 @@ Shell callers (the runner wrapper, skills) use the status CLI:
 ```bash
 squadra increment init \
   --issue-id 41 --runner-id runner-41-a1 \
-  --branch feat/increment-41-example --worktree "$FLEET_HOME/.claude/worktrees/feat+increment-41-example"
+  --branch feat/increment-41-example \
+  --workspace "/opt/squadra/app-backend.workspaces/feat+increment-41-example"
 
 squadra increment update --issue-id 41 --phase tdd
 squadra increment update --issue-id 41 \
@@ -350,7 +364,7 @@ another provider the adapter substitutes that board's configured names.
 
 Only **claim/launch** depends on credentials beyond the board reads: working git
 auth to the target remote (claiming an increment does host-side git remote ops —
-worktree create off `origin/main`, then push) and a working `claude` (the
+the fetch the Attempt's workspace is made from, then push) and a working `claude` (the
 contained runner is the fleet's single LLM call — finalize and reap are
 deterministic).
 
@@ -383,7 +397,7 @@ order, and short-circuits on the first failure:
 1. **Remote preflight** — `git ls-remote` against the target remote (the live
    checkout's `origin`, else `FLEET_APP_REPO_URL`) with that remote's credential,
    non-interactively (`GIT_TERMINAL_PROMPT=0`) with a 30s timeout. The claim's
-   worktree fetch resolves the same remote and credential through the same
+   fetch resolves the same remote and credential through the same
    `TargetRemote`, so the probe cannot pass while the claim's fetch authenticates
    another way. A rejected/expired/wrong-scope credential, a remote with no
    credential, an unreachable remote, a timeout, or no `git` all read as a failure.
@@ -416,8 +430,8 @@ threshold) **and** *dead* (the `runner.pid` sidecar process no longer exists). A
 stale-but-alive runner is always left alone. A **failed park**
 (`parked_state=failed` with no parked tag) is positive failure evidence and skips
 the staleness wait — reaped immediately once the pid is confirmed dead.
-Deliberately parked runners are never reaped. Reaping archives the dead worktree
-to `.claude/fleet/<issue-id>/archive/attempt-N/`, records the reap, drops
+Deliberately parked runners are never reaped. Reaping removes the dead Attempt's
+workspace (nothing is archived), records the reap, drops
 `fleet:claimed`, and moves `Doing → To Do`; the next claim retries with
 attempt+1, and exhausted retries escalate to `fleet:failed` instead.
 
@@ -426,8 +440,8 @@ attempt+1, and exhausted retries escalate to `fleet:failed` instead.
 and reports the would-be actions, with every side effect suppressed at the
 `TickSeams` boundary (`dry_run_seams`): board writes become logged
 `[dry-run] WOULD …` no-ops, no runner pane launches, neither preflight probe runs
-(no `git ls-remote` for the remote, no `claude` spawn for auth), no worktree is
-archived, no local status/marker file is written. Safety is the wrapped boundary,
+(no `git ls-remote` for the remote, no `claude` spawn for auth), no workspace is
+made or removed, no local status/marker file is written. Safety is the wrapped boundary,
 not a flag inside the passes, so a future pass cannot forget to honor it. Only the
 tick lock and the supervisor log are still written — coordination artifacts,
 not fleet state.
@@ -537,7 +551,7 @@ withdraw` refuses an `active` one.
 Someone else can still withdraw an increment the fleet holds in flight: a human
 closes the GitHub issue as not planned, or a withdrawal races a claim. The next
 tick reports it `withdrawn-in-flight` and **relinquishes** the claim: it tears
-the sandbox down, archives the worktree, parks `status.json` as `withdrawn`,
+the sandbox down, removes the workspace, parks `status.json` as `withdrawn`,
 removes the fleet's tags, posts one comment and drops `claimed` last. It writes
 no lifecycle state, and keeps the branch, any PR and the status file (whose
 attempt count holds the retry cap if the item is reopened). From then on the
