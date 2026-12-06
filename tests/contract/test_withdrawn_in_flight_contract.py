@@ -30,7 +30,7 @@ from tests.helpers.board_fakes import ADO_STATES_WITH_WITHDRAWN, AdoShapedFakeBo
 from tests.helpers.cleanup_fakes import FakeCleanup
 from tests.helpers.github_stub import REPOSITORY, StubbedGitHubBoard, StubIssue, StubPull
 from tests.helpers.sandbox_fakes import FakeSandbox
-from tests.helpers.worktree_fakes import FakeWorktree
+from tests.helpers.workspace_fakes import FakeWorkspace
 
 # fleet_root + make_config + make_status come from the repo-root tests/conftest.py.
 
@@ -103,7 +103,7 @@ class Fleet:
     """The tick's non-board seams and config, seeded with one in-flight attempt."""
 
     sandbox: FakeSandbox
-    worktree: FakeWorktree
+    workspace: FakeWorkspace
     cleanup: FakeCleanup
     config: SquadraConfig
 
@@ -113,7 +113,7 @@ class Fleet:
             board=board,
             sandbox=self.sandbox,
             cleanup=self.cleanup,
-            worktree=self.worktree,
+            workspace=self.workspace,
             remote_auth=lambda: RemoteAuthProbe(ok=True),
             auth_ok=lambda: True,
         )
@@ -129,7 +129,7 @@ def fleet(
     make_config: Callable[..., SquadraConfig],
     make_status: Callable[..., FleetStatus],
 ) -> Fleet:
-    """Attempt 2 of :data:`ITEM` in flight: its status, worktree and running sandbox."""
+    """Attempt 2 of :data:`ITEM` in flight: its status, workspace and running sandbox."""
     config: SquadraConfig = make_config(fleet_root=fleet_root)
     write(
         make_status(
@@ -142,14 +142,14 @@ def fleet(
         ),
         fleet_root,
     )
-    _worktree(config).mkdir(parents=True)
+    _workspace(config).mkdir(parents=True)
     sandbox = FakeSandbox()
     sandbox.seed(PROJECT, SandboxRunning())
-    return Fleet(sandbox=sandbox, worktree=FakeWorktree(), cleanup=FakeCleanup(), config=config)
+    return Fleet(sandbox=sandbox, workspace=FakeWorkspace(), cleanup=FakeCleanup(), config=config)
 
 
-def _worktree(config: SquadraConfig) -> Path:
-    return config.fleet_home / config.worktree_dir / BRANCH.replace("/", "+")
+def _workspace(config: SquadraConfig) -> Path:
+    return config.workspace_dir / BRANCH.replace("/", "+")
 
 
 def _states(out: str) -> str:
@@ -170,9 +170,8 @@ def test_closed_between_ticks_is_relinquished_once_and_never_written(
     out: str = capsys.readouterr().out
     assert shape.board.item_state(ITEM) is Lifecycle.WITHDRAWN
     assert ITEM not in shape.state_writes()
-    assert [spec.project for spec in fleet.sandbox.teardowns] == [PROJECT]
-    archive_root: str = str(fleet.config.fleet_root / str(ITEM) / "archive")
-    assert fleet.worktree.archived == [(str(_worktree(fleet.config)), archive_root, ATTEMPT)]
+    assert fleet.sandbox.teardowns == [PROJECT]
+    assert fleet.cleanup.removed_workspaces == [_workspace(fleet.config)]
     assert set(shape.labels()) == {OTHER_LABEL}
     assert len(shape.comments()) == 1
     assert "relinquished" in shape.comments()[0]
@@ -182,7 +181,7 @@ def test_closed_between_ticks_is_relinquished_once_and_never_written(
     assert (status.attempt, status.phase, status.parked_state) == (ATTEMPT, "parked", "withdrawn")
     assert _states(out) == f"{{{ITEM}: 'withdrawn-in-flight'}}"
     assert f"relinquish: #{ITEM} withdrawn in flight (attempt {ATTEMPT})" in out
-    assert fleet.cleanup.deleted_branches == []  # the branch is finalize's, gated on a merge
+    assert fleet.cleanup.deleted_quarantines == []  # finalize's, gated on a merge
 
     # Tick 2: no write of any kind, and the item is no longer gathered.
     labels: tuple[str, ...] = shape.labels()
@@ -192,7 +191,7 @@ def test_closed_between_ticks_is_relinquished_once_and_never_written(
     assert len(shape.comments()) == 1
     assert ITEM not in shape.state_writes()
     assert len(fleet.sandbox.teardowns) == 1
-    assert len(fleet.worktree.archived) == 1
+    assert len(fleet.cleanup.removed_workspaces) == 1
 
 
 def test_closed_as_completed_between_ticks_awaits_its_pr_with_the_sandbox_stopped(
@@ -203,9 +202,9 @@ def test_closed_as_completed_between_ticks_awaits_its_pr_with_the_sandbox_stoppe
 
     assert fleet.tick(shape.board) == 0
     assert _states(capsys.readouterr().out) == f"{{{ITEM}: 'awaiting-pr'}}"
-    assert [spec.project for spec in fleet.sandbox.teardowns] == [PROJECT]
-    assert TAGS.claimed in shape.labels()  # finalize needs the tag, worktree and status
-    assert fleet.worktree.archived == []
+    assert fleet.sandbox.teardowns == [PROJECT]
+    assert TAGS.claimed in shape.labels()  # finalize needs the tag, workspace and status
+    assert fleet.cleanup.removed_workspaces == []
     status: FleetStatus | None = load_or_none(ITEM, fleet.config.fleet_root)
     assert status is not None and status.phase == "tdd"
     assert shape.comments() == []
@@ -219,7 +218,8 @@ def test_closed_as_completed_between_ticks_awaits_its_pr_with_the_sandbox_stoppe
     )
     assert fleet.tick(shape.board) == 0
     assert _states(capsys.readouterr().out) == f"{{{ITEM}: 'finalizing'}}"
-    assert fleet.cleanup.deleted_branches == [BRANCH]
+    assert fleet.cleanup.deleted_quarantines == [(ITEM, ATTEMPT)]
+    assert fleet.cleanup.removed_workspaces == [_workspace(fleet.config)]
     assert TAGS.claimed not in shape.labels()
     assert len(shape.comments()) == 1 and "finalized" in shape.comments()[0]
 
@@ -246,14 +246,14 @@ def test_a_claim_racing_a_withdrawal_is_relinquished_next_tick(
 ) -> None:
     config: SquadraConfig = make_config(fleet_root=fleet_root, cap=1)
     sandbox = FakeSandbox()
-    worktree = FakeWorktree()
+    workspace = FakeWorkspace()
 
     def tick(board: BoardAccess) -> None:
         seams = TickSeams(
             board=board,
             sandbox=sandbox,
             cleanup=FakeCleanup(),
-            worktree=worktree,
+            workspace=workspace,
             remote_auth=lambda: RemoteAuthProbe(ok=True),
             auth_ok=lambda: True,
         )
@@ -275,7 +275,7 @@ def test_a_claim_racing_a_withdrawal_is_relinquished_next_tick(
     tick(board)
     assert _states(capsys.readouterr().out) == f"{{{ITEM}: 'withdrawn-in-flight'}}"
     assert len(board.state_writes) == writes  # no lifecycle write
-    assert [spec.project for spec in sandbox.teardowns] == [PROJECT]
+    assert sandbox.teardowns == [PROJECT]
     assert board.items_in_state(Lifecycle.WITHDRAWN)[0].tags == ()
     assert len(board.comments[ITEM]) == 2  # the claim's, then one relinquish
     assert "relinquished" in board.comments[ITEM][1]

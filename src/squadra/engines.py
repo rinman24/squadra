@@ -16,6 +16,7 @@ engine into the live tick (``squadra.supervisor.run_tick``).
 """
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 import re
 
 from squadra.config import DEFAULT_BRANCH_TEMPLATE, ClaimScope, parent_in_claim_scope
@@ -42,6 +43,48 @@ from squadra.domain import (
     StopContainer,
     SweepLeak,
 )
+
+_UNSAFE_WORKSPACE_NAMES: frozenset[str] = frozenset({"", ".", ".."})
+
+
+def workspace_record_refusal(
+    item_id: int, branch: str, computed: Path, recorded: Path, workspace_dir: Path
+) -> str | None:
+    """Why the tick must leave one claimed Increment alone, or ``None``.
+
+    ``branch`` is the branch its ``status.json`` records; ``computed`` is the
+    workspace the exits would remove (``workspace_dir`` / the branch with ``/``
+    turned into ``+``) and ``recorded`` is the ``workspace`` field, both
+    symlink-resolved by the caller, as is ``workspace_dir``. Refused:
+
+    - a branch that doesn't name exactly one directory directly under
+      ``workspace_dir`` (``..``, ``.``, empty, a NUL, or anything resolving
+      elsewhere): the exits remove ``computed``, so ``"branch": ".."`` would
+      remove the directory holding ``FLEET_HOME`` (Juval, ledger N45);
+    - a recorded workspace outside ``workspace_dir``: the location changed
+      while the Increment was claimed, so the exits would look in the new place,
+      find nothing and leave the old workspace on disk with nothing reporting
+      it, and squadra must never remove whatever path a status file holds.
+
+    The refusal is per Increment: that item gets no action this tick and the
+    rest of the tick goes on, so one bad record can't stop finalize and reap
+    for every other Increment (N45).
+    """
+    name: str = branch.replace("/", "+")
+    if name in _UNSAFE_WORKSPACE_NAMES or "\x00" in name or computed.parent != workspace_dir:
+        return (
+            f"#{item_id}'s recorded branch {branch!r} does not name a workspace directly "
+            f"under workspace_dir {workspace_dir}; nothing is removed for it. Clean the "
+            "Increment up by hand"
+        )
+    if recorded == workspace_dir or not recorded.is_relative_to(workspace_dir):
+        return (
+            f"#{item_id}'s recorded workspace {recorded} lies outside workspace_dir "
+            f"{workspace_dir}: the workspace location changed while it was claimed. "
+            "Restore the workspace_dir it was made under until the Increment "
+            "finishes, or clean the Increment up by hand"
+        )
+    return None
 
 
 def fleet_stamp_refusal(
@@ -407,7 +450,7 @@ class LifecycleEngine:
 
         A fleet-claimed done item whose PR has not completed awaits it. If its
         sandbox is still running (a human moved it to done by hand), the sandbox
-        is stopped; the tag, worktree and status stay, since finalize needs them.
+        is stopped; the tag, workspace and status stay, since finalize needs them.
         """
         if not facts.is_fleet_claimed:
             return _terminal(State.DONE)

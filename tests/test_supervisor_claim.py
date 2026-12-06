@@ -2,7 +2,7 @@
 
 Claim parity with the legacy claim pass (id-order, cap, predecessor/parent-scope
 gating, the state→tag→comment protocol, rollback) plus the new commit-only setup:
-the supervisor creates the increment worktree off fresh ``origin/main`` and injects the
+the supervisor fetches, records the base commit, makes the Attempt's workspace and injects the
 read-only ``increment.json`` context *before* launching the sandbox (ADR-0002 §§1–2).
 The claim budget stays orchestrator-side over the engine's ``SignalClaimable`` set.
 """
@@ -14,18 +14,20 @@ from pathlib import Path
 
 import pytest
 
+from squadra.board import StateWriteRefusedError
 from squadra.config import ClaimScope, SquadraConfig
 from squadra.constants import SUPERVISOR_LOCK_FILENAME
 from squadra.domain import Claimed, Lifecycle, RolledBack
 from squadra.status import FleetStatus, write
 from squadra.supervisor import CLAIMED_AT_FILENAME, TickSeams, run_tick
+from squadra.workspace import BaseCommit, WorkspaceCreateResult
 from tests.helpers.cleanup_fakes import FakeCleanup
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
-from tests.helpers.worktree_fakes import FakeWorktree
+from tests.helpers.workspace_fakes import FAKE_BASE, FakeWorkspace
 
 # fleet_root, make_status, fake_board, make_issue, fake_sandbox, fake_cleanup,
-# fake_worktree, make_seams, make_config are provided by tests/conftest.py
+# fake_workspace, make_seams, make_config are provided by tests/conftest.py
 
 
 def test_tick_skips_when_lock_held(
@@ -168,11 +170,11 @@ def test_fleet_tagged_queued_issue_is_never_claimed(
     assert fake_board.item_state(5) == Lifecycle.QUEUED
 
 
-def test_claim_creates_worktree_and_injects_context_before_launch(
+def test_claim_records_base_then_creates_workspace_and_injects_context_before_launch(
     fleet_root: Path,
     fake_board: FakeBoard,
     fake_sandbox: FakeSandbox,
-    fake_worktree: FakeWorktree,
+    fake_workspace: FakeWorkspace,
     make_issue: Callable[..., FakeIssue],
     make_seams: Callable[..., TickSeams],
     make_config: Callable[..., SquadraConfig],
@@ -183,22 +185,34 @@ def test_claim_creates_worktree_and_injects_context_before_launch(
     config: SquadraConfig = make_config(fleet_home=tmp_path)
 
     contexts: list[tuple[Path, int]] = []
+    order: list[str] = []
+    base_written: list[tuple[int, str]] = []
 
-    def _record_context(worktree: Path, context: object) -> Path:
+    def _record_base(item_id: int, _root: Path, sha: str) -> None:
+        order.append(f"base-commit (creates so far: {len(fake_workspace.created)})")
+        base_written.append((item_id, sha))
+
+    def _record_context(workspace: Path, context: object) -> Path:
         from squadra.domain import IncrementContext  # noqa: PLC0415
 
         assert isinstance(context, IncrementContext)
-        contexts.append((worktree, context.issue_id))
-        return worktree / ".squadra" / "increment.json"
+        contexts.append((workspace, context.issue_id))
+        return workspace / ".squadra" / "increment.json"
 
-    assert run_tick(make_seams(write_context=_record_context), config) == 0
+    seams = make_seams(write_context=_record_context, write_base_commit=_record_base)
+    assert run_tick(seams, config) == 0
 
     branch = "feat/increment-5-add-scope-revocation"
-    expected_wt = tmp_path / config.worktree_dir / branch.replace("/", "+")
-    # Worktree created off fresh origin/main before the launch.
-    assert fake_worktree.created == [(branch, str(expected_wt), "origin/main")]
+    expected_ws = config.workspace_dir / branch.replace("/", "+")
+    # Workspaces live outside FLEET_HOME, in its sibling <FLEET_HOME>.workspaces.
+    assert expected_ws.parent == tmp_path.parent / f"{tmp_path.name}.workspaces"
+    # Fetched, base commit recorded before any create, then the workspace made at it.
+    assert fake_workspace.fetched == ["main"]
+    assert order == ["base-commit (creates so far: 0)"]
+    assert base_written == [(5, FAKE_BASE.sha)]
+    assert fake_workspace.created == [(branch, expected_ws, FAKE_BASE)]
     # Increment context injected for #5 (predecessor states read host-side).
-    assert contexts == [(expected_wt, 5)]
+    assert contexts == [(expected_ws, 5)]
     # And the sandbox was launched for #5.
     assert [spec.item_id for spec in fake_sandbox.launches] == [5]
 
@@ -214,27 +228,59 @@ def test_increment_context_carries_predecessor_states(
 
     captured: dict[str, object] = {}
 
-    def _capture(worktree: Path, context: object) -> Path:
+    def _capture(workspace: Path, context: object) -> Path:
         from squadra.domain import IncrementContext  # noqa: PLC0415
 
         assert isinstance(context, IncrementContext)
         captured["predecessor_states"] = dict(context.predecessor_states)
-        return worktree / "increment.json"
+        return workspace / "increment.json"
 
     assert run_tick(make_seams(write_context=_capture), make_config()) == 0
     assert captured["predecessor_states"] == {3: "done"}
 
 
-def test_worktree_create_failure_does_not_claim(
-    fake_board: FakeBoard,
-    fake_sandbox: FakeSandbox,
-    fake_worktree: FakeWorktree,
+def test_the_base_commit_file_is_written_beside_claimed_at(
+    fleet_root: Path,
     make_issue: Callable[..., FakeIssue],
     make_seams: Callable[..., TickSeams],
     make_config: Callable[..., SquadraConfig],
 ) -> None:
     make_issue(5, title="feat: x")
-    fake_worktree.fail_branches.add("feat/increment-5-x")
+    assert run_tick(make_seams(), make_config()) == 0
+    assert (fleet_root / "5" / "base-commit").read_text() == FAKE_BASE.sha + "\n"
+    assert (fleet_root / "5" / "claimed-at").is_file()
+
+
+def test_a_failed_fetch_records_no_base_and_does_not_claim(
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    fake_workspace: FakeWorkspace,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    make_issue(5, title="feat: x")
+    fake_workspace.base = None
+
+    assert run_tick(make_seams(), make_config()) == 0
+
+    assert fake_workspace.created == []
+    assert not (fleet_root / "5" / "base-commit").exists()
+    assert fake_board.item_state(5) == Lifecycle.QUEUED
+    assert fake_sandbox.launches == []
+
+
+def test_workspace_create_failure_does_not_claim(
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    fake_workspace: FakeWorkspace,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    make_issue(5, title="feat: x")
+    fake_workspace.fail_branches.add("feat/increment-5-x")
 
     assert run_tick(make_seams(), make_config()) == 0
 
@@ -293,7 +339,7 @@ def test_retry_uses_next_attempt_and_suffixes_branch(
     fleet_root: Path,
     fake_board: FakeBoard,
     fake_sandbox: FakeSandbox,
-    fake_worktree: FakeWorktree,
+    fake_workspace: FakeWorkspace,
     make_issue: Callable[..., FakeIssue],
     make_status: Callable[..., FleetStatus],
     make_seams: Callable[..., TickSeams],
@@ -306,9 +352,7 @@ def test_retry_uses_next_attempt_and_suffixes_branch(
     assert run_tick(make_seams(), make_config()) == 0
 
     assert [spec.item_id for spec in fake_sandbox.launches] == [41]
-    assert fake_worktree.created == [
-        ("feat/increment-41-example-a2", str(fake_worktree.created[0][1]), "origin/main")
-    ]
+    assert [created[0] for created in fake_workspace.created] == ["feat/increment-41-example-a2"]
     assert any(
         isinstance(event, Claimed) and event.branch == "feat/increment-41-example-a2"
         for event in fake_board.comments[41]
@@ -338,7 +382,7 @@ def test_cap_zero_suppresses_claims_only(
 
     assert fake_sandbox.launches == []  # no claim
     assert fake_board.item_state(5) == Lifecycle.QUEUED
-    assert fake_cleanup.deleted_branches == ["feat/increment-40-merged"]  # finalize still ran
+    assert fake_cleanup.deleted_quarantines == [(40, 1)]  # finalize still ran
 
 
 def test_parent_scope_filter_limits_claims(
@@ -383,3 +427,112 @@ def test_whole_board_scope_claims_any_parent(
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+# --- a claim undone before its launch held leaves nothing in the way (N45) -------
+
+
+class _DiskLikeWorkspace(FakeWorkspace):
+    """A workspace fake that, like the real one, refuses a path still on disk.
+
+    ``live`` is shared with :class:`_DiskLikeCleanup`, so a workspace stays
+    "on disk" until cleanup removes it.
+    """
+
+    def __init__(self, live: set[Path]) -> None:
+        super().__init__()
+        self.live: set[Path] = live
+
+    def create(self, branch: str, workspace: Path, base: BaseCommit) -> WorkspaceCreateResult:
+        self.created.append((branch, workspace, base))
+        if workspace in self.live:
+            return WorkspaceCreateResult(created=False, branch=branch)
+        self.live.add(workspace)
+        return WorkspaceCreateResult(created=True, branch=branch)
+
+
+class _DiskLikeCleanup(FakeCleanup):
+    """A cleanup fake whose removals take a workspace off the shared ``live`` set."""
+
+    def __init__(self, live: set[Path]) -> None:
+        super().__init__()
+        self.live: set[Path] = live
+
+    def remove_workspace(self, workspace: Path) -> bool:
+        removed: bool = super().remove_workspace(workspace)
+        if removed:
+            self.live.discard(workspace)
+        return removed
+
+
+def test_a_failed_launch_undoes_the_setup_and_the_next_tick_claims_again(
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    # Finding 7: no runner wrote a status, so the next claim derives the same
+    # Attempt and path; a workspace left behind made create refuse it every tick.
+    live: set[Path] = set()
+    workspace = _DiskLikeWorkspace(live)
+    cleanup = _DiskLikeCleanup(live)
+    seams: TickSeams = make_seams(workspace=workspace, cleanup=cleanup)
+    config: SquadraConfig = make_config()
+    make_issue(5, title="feat: x")
+    fake_sandbox.fail_launch.add("squadra-test-fleet-increment-5")
+
+    assert run_tick(seams, config) == 0
+
+    path: Path = config.workspace_dir / "feat+increment-5-x"
+    assert cleanup.removed_workspaces == [path]
+    assert live == set()
+    assert "squadra-test-fleet-increment-5" in fake_sandbox.teardowns
+    assert not (fleet_root / "5" / "base-commit").exists()
+    assert fake_board.item_state(5) == Lifecycle.QUEUED
+
+    fake_sandbox.fail_launch.clear()
+    assert run_tick(seams, config) == 0
+    assert fake_board.item_state(5) == Lifecycle.ACTIVE
+    assert [created[1] for created in workspace.created] == [path, path]
+
+
+def test_a_failed_create_removes_the_recorded_base_commit(
+    fleet_root: Path,
+    fake_workspace: FakeWorkspace,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    make_issue(5, title="feat: x")
+    fake_workspace.fail_branches.add("feat/increment-5-x")
+
+    assert run_tick(make_seams(), make_config()) == 0
+
+    assert not (fleet_root / "5" / "base-commit").exists()
+
+
+def test_a_refused_claim_removes_its_workspace(
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    fake_cleanup: FakeCleanup,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_issue(5, title="feat: x")
+
+    def _refuse(item_id: int, state: Lifecycle) -> None:
+        raise StateWriteRefusedError(f"#{item_id} closed since the gather")
+
+    monkeypatch.setattr(fake_board, "set_state", _refuse)
+    config: SquadraConfig = make_config()
+
+    assert run_tick(make_seams(), config) == 0
+
+    assert fake_cleanup.removed_workspaces == [config.workspace_dir / "feat+increment-5-x"]
+    assert not (fleet_root / "5" / "base-commit").exists()
+    assert fake_sandbox.launches == [] and fake_sandbox.teardowns == []

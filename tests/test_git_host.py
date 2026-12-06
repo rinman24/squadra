@@ -8,11 +8,11 @@ Two layers:
 
 2. End-to-end regression tests against a **real** temp git repo with an
    agent-planted hook, driven through the production adapters
-   (:class:`squadra.worktree.GitWorktreeAccess`,
-   :class:`squadra.cleanup.DeterministicCleanup`) with their real ``_run_quiet``
-   runner — no fake git. They assert a planted ``reference-transaction`` hook does
-   **not** fire when a host-side ref-touching op (worktree-add branch create,
-   branch delete) runs, and that a planted ``pre-push`` hook does **not** fire on a
+   (:class:`squadra.workspace.BundleWorkspaceAccess`,
+   :class:`squadra.cleanup.DeterministicCleanup`) with their real runners — no
+   fake git. They assert a planted ``reference-transaction`` hook does **not**
+   fire when a host-side ref-touching op (the claim's fetch and workspace create,
+   the quarantine ref delete) runs, and that a planted ``pre-push`` hook does **not** fire on a
    host-side ``git push`` built through ``host_git_argv`` — the credential-holding
    op the wired push path must use. Each has a control proving the hook *does* fire
    without the guard, so the tests cannot silently pass for the wrong reason.
@@ -25,7 +25,7 @@ import subprocess
 from squadra.cleanup import DeterministicCleanup
 from squadra.git_host import HOOKS_GUARD, host_git_argv, with_hooks_guard
 from squadra.remote_auth import CredentialKind, RemoteCredential
-from squadra.worktree import GitWorktreeAccess
+from squadra.workspace import BundleWorkspaceAccess
 
 # --- unit: argv construction -------------------------------------------------
 
@@ -80,7 +80,7 @@ def _init_repo(path: Path) -> None:
     """Create a real checkout with an ``origin`` remote and one commit.
 
     A bare ``origin`` is created alongside and the checkout clones from it, so a
-    host-side ``fetch origin`` (the first step of ``GitWorktreeAccess.create``)
+    host-side ``fetch origin`` (``BundleWorkspaceAccess.fetch_base``, the claim's first step)
     succeeds — the test exercises the real adapter path, not a short-circuit.
     """
     origin: Path = path.parent / f"{path.name}-origin.git"
@@ -96,7 +96,7 @@ def _plant_reference_transaction_hook(repo: Path) -> Path:
     """Plant a hook that touches a marker file whenever a ref transaction runs.
 
     ``reference-transaction`` fires on any ref update — a branch create
-    (``worktree add -b``) or a branch delete (``branch -D``) triggers it — so it
+    (``fetch`` updating ``origin/*``) or a ref delete (``update-ref -d``) triggers it — so it
     is a faithful stand-in for a malicious agent-planted hook on the host-side
     git path. Returns the marker path the hook would create.
     """
@@ -119,37 +119,52 @@ def test_control_hook_fires_without_the_guard(tmp_path: Path) -> None:
     assert marker.exists(), "control: planted hook should fire on an unguarded git op"
 
 
-def test_worktree_create_does_not_fire_a_planted_hook(tmp_path: Path) -> None:
+def test_workspace_create_does_not_fire_a_planted_hook(tmp_path: Path) -> None:
     repo: Path = tmp_path / "repo"
     _init_repo(repo)
+    # A new commit on origin, so the claim's fetch moves origin/* (a ref transaction).
+    _git("-C", str(repo), "commit", "--allow-empty", "-qm", "upstream")
+    _git("-C", str(repo), "push", "-q", "origin", "HEAD")
+    branch: str = subprocess.run(
+        ["git", "-C", str(repo), "symbolic-ref", "--short", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    _git("-C", str(repo), "reset", "-q", "--hard", "HEAD~1")
+    _git("-C", str(repo), "update-ref", "-d", f"refs/remotes/origin/{branch}")
     marker: Path = _plant_reference_transaction_hook(repo)
 
     # The origin is a local bare repo, which has no remote credential: stand in an
     # SSH-shaped one (no ``-c`` overrides) so the real fetch runs against it.
     local = RemoteCredential(CredentialKind.SSH, "localhost", ())
-    wt = GitWorktreeAccess(fleet_home=repo, run=_run_quiet, credential=lambda: local)
-    # worktree add -b creates a branch ref -> would fire reference-transaction.
-    result = wt.create(
-        branch="feat/increment-x",
-        worktree=str(tmp_path / "wt-x"),
-        base_ref="HEAD",
-    )
+    access = BundleWorkspaceAccess(fleet_home=repo, credential=lambda: local)
+    base = access.fetch_base(branch)
+    assert base is not None
+    result = access.create("feat/increment-x-a1", tmp_path / "ws-x", base)
 
     assert result.created is True
-    assert not marker.exists(), "host-side worktree create must NOT run a planted hook"
+    assert not marker.exists(), "host-side workspace create must NOT run a planted hook"
 
 
-def test_branch_delete_does_not_fire_a_planted_hook(tmp_path: Path) -> None:
+def test_quarantine_delete_does_not_fire_a_planted_hook(tmp_path: Path) -> None:
     repo: Path = tmp_path / "repo"
     _init_repo(repo)
-    # create a branch to delete, BEFORE planting the hook (so creation is clean)
-    subprocess.run(["git", "-C", str(repo), "branch", "feat/doomed"], check=True)
+    # create the ref to delete, BEFORE planting the hook (so creation is clean)
+    _git("-C", str(repo), "update-ref", "refs/squadra/quarantine/9/1", "HEAD")
     marker: Path = _plant_reference_transaction_hook(repo)
 
-    cleanup = DeterministicCleanup(fleet_home=repo, run=_run_quiet)
-    # branch -D deletes a ref -> would fire reference-transaction.
-    assert cleanup.delete_branch("feat/doomed") is True
-    assert not marker.exists(), "host-side branch delete must NOT run a planted hook"
+    cleanup = DeterministicCleanup(fleet_home=repo, run=_run_quiet, teardown=lambda _p: True)
+    # update-ref -d deletes a ref -> would fire reference-transaction.
+    assert cleanup.delete_quarantine(9, 1) is True
+    assert not marker.exists(), "host-side quarantine delete must NOT run a planted hook"
+    assert (
+        subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "-q", "--verify", "refs/squadra/quarantine/9/1"],
+            check=False,
+        ).returncode
+        != 0
+    )
 
 
 def test_host_side_op_survives_dubious_ownership_scenario(tmp_path: Path) -> None:
@@ -159,7 +174,7 @@ def test_host_side_op_survives_dubious_ownership_scenario(tmp_path: Path) -> Non
     # is what reaches git — proven via the argv builder the adapters now use.)
     repo: Path = tmp_path / "repo"
     _init_repo(repo)
-    argv: list[str] = host_git_argv("worktree", "prune", work_dir=repo)
+    argv: list[str] = host_git_argv("update-ref", "-d", "refs/x", work_dir=repo)
     assert f"safe.directory={repo}" in argv
     assert "safe.directory=*" not in argv
 

@@ -45,6 +45,9 @@ PARKED_STATES: Final[tuple[ParkedState, ...]] = (
 )
 
 _LOCK_FILENAME: Final[str] = ".status.lock"
+# The pre-SQ7g key: refused with its own message, never mapped to ``workspace``
+# (its value names a linked worktree inside FLEET_HOME, which a workspace is not).
+_RETIRED_WORKTREE_KEY: Final[str] = "worktree"
 
 
 class FleetStatusError(ValueError):
@@ -58,7 +61,7 @@ class FleetStatus:
     issue_id: int
     runner_id: str
     branch: str
-    worktree: str
+    workspace: str  # absolute host path of the current Attempt's workspace
     pr_url: str | None
     phase: Phase
     parked_state: ParkedState | None
@@ -93,7 +96,7 @@ _SCHEMA_KEYS: Final[tuple[str, ...]] = (
     "issue_id",
     "runner_id",
     "branch",
-    "worktree",
+    "workspace",
     "pr_url",
     "phase",
     "parked_state",
@@ -119,7 +122,7 @@ def new_status(
     issue_id: int,
     runner_id: str,
     branch: str,
-    worktree: str,
+    workspace: str,
     attempt: int = 1,
 ) -> FleetStatus:
     """Build a fresh status for a just-claimed increment (phase ``claiming``)."""
@@ -128,7 +131,7 @@ def new_status(
         issue_id=issue_id,
         runner_id=runner_id,
         branch=branch,
-        worktree=worktree,
+        workspace=workspace,
         pr_url=None,
         phase="claiming",
         parked_state=None,
@@ -195,7 +198,7 @@ def to_json_dict(status: FleetStatus) -> dict[str, object]:
         "issue_id": status.issue_id,
         "runner_id": status.runner_id,
         "branch": status.branch,
-        "worktree": status.worktree,
+        "workspace": status.workspace,
         "pr_url": status.pr_url,
         "phase": status.phase,
         "parked_state": status.parked_state,
@@ -209,6 +212,12 @@ def to_json_dict(status: FleetStatus) -> dict[str, object]:
 
 def from_json_dict(data: Mapping[str, object]) -> FleetStatus:
     """Parse and validate a status dict, rejecting unknown or malformed keys."""
+    if _RETIRED_WORKTREE_KEY in data:
+        raise FleetStatusError(
+            f"`worktree` was renamed `workspace` in SQ7g. This status.json predates it. "
+            f"Its linked worktree is at {data[_RETIRED_WORKTREE_KEY]!r}. Clean the "
+            "Increment up by hand."
+        )
     unknown: set[str] = set(data) - set(_SCHEMA_KEYS)
     if unknown:
         raise FleetStatusError(f"unknown status.json keys: {sorted(unknown)}")
@@ -216,7 +225,7 @@ def from_json_dict(data: Mapping[str, object]) -> FleetStatus:
         issue_id=_require_int(data, "issue_id"),
         runner_id=_require_str(data, "runner_id"),
         branch=_require_str(data, "branch"),
-        worktree=_require_str(data, "worktree"),
+        workspace=_require_str(data, "workspace"),
         pr_url=_optional_str(data, "pr_url"),
         phase=_as_phase(data.get("phase")),
         parked_state=_as_parked_state(data.get("parked_state")),
@@ -245,6 +254,8 @@ def _validate(status: FleetStatus) -> None:
         )
     if status.attempt < 1:
         raise FleetStatusError(f"attempt must be >= 1, got {status.attempt}")
+    if not Path(status.workspace).is_absolute():
+        raise FleetStatusError(f"workspace must be an absolute host path, got {status.workspace!r}")
 
 
 def _apply(current: FleetStatus, changes: StatusUpdate) -> FleetStatus:
@@ -365,7 +376,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_common_arguments(init_parser)
     init_parser.add_argument("--runner-id", required=True)
     init_parser.add_argument("--branch", required=True)
-    init_parser.add_argument("--worktree", required=True)
+    init_parser.add_argument("--workspace", required=True)
     init_parser.add_argument("--attempt", type=int, default=1)
 
     update_parser = subparsers.add_parser("update", help="update lifecycle fields")
@@ -409,7 +420,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             issue_id=args.issue_id,
             runner_id=args.runner_id,
             branch=args.branch,
-            worktree=args.worktree,
+            workspace=args.workspace,
             attempt=args.attempt,
         ),
         fleet_root=args.fleet_root,

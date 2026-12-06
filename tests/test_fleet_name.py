@@ -8,7 +8,7 @@ stamped for another name, or is unstamped from before names existed, refuses to
 tick while increment dirs hold its work.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 import subprocess
 
@@ -90,7 +90,9 @@ class _RecordingDocker:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
 
-    def __call__(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    def __call__(
+        self, argv: Sequence[str], _extra_env: Mapping[str, str]
+    ) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
         return subprocess.CompletedProcess(list(argv), 0, "", "")
 
@@ -149,11 +151,9 @@ def test_a_teardown_of_alphas_105_names_only_alphas_project(
     alpha = _spec_for(_ITEM, _BRANCH, make_config(fleet_name="alpha"))
     beta = _spec_for(_ITEM, _BRANCH, make_config(fleet_name="beta"))
 
-    assert ComposeSandbox(run=docker).teardown(alpha)
+    assert ComposeSandbox(run=docker).teardown(alpha.project)
     assert alpha.project != beta.project
-    assert docker.calls == [
-        ["compose", "-p", alpha.project, "-f", str(alpha.compose_file), "down", "-v"]
-    ]
+    assert docker.calls == [["compose", "-p", alpha.project, "down", "-v"]]
     assert all(beta.project not in call for call in docker.calls)
 
 

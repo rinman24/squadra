@@ -200,7 +200,7 @@ def test_dead_auth_still_finalizes_a_merged_increment(
     assert run_tick(make_seams(auth_ok=probe), make_config()) == 0
 
     assert probe.calls == 1
-    assert fake_cleanup.deleted_branches == ["feat/increment-40-merged"]
+    assert fake_cleanup.deleted_quarantines == [(40, 1)]
     assert any(isinstance(event, Finalized) for event in fake_board.comments[40])
     assert fake_board.item_state(50) == Lifecycle.QUEUED  # claim skipped
 

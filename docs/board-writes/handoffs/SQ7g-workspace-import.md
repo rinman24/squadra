@@ -87,8 +87,12 @@ writing it in.
   `QuarantinedTip(attempt, ref, sha)`. "Import" is the contract and the
   bundle is 2b's transport. Write `import_commits` in full.
 - **Not yet named (2b, N43):** the bundle's filename beside `outcome.json` in
-  `.squadra/`, and `increment.json`'s field for the recorded base. SQ7g2
-  asks Eric for both before writing either (SQ7g5 builds the field).
+  `.squadra/`. SQ7g2 asks Eric for it before writing it.
+- **Added by SQ7g1** (Eric, `sessions/2026-12-04-eric-sq7g1-base-commit-record.md`,
+  N44): the **base commit**, recorded host-side in `fleet_root/<item>/base-commit`
+  (`BASE_COMMIT_FILENAME`, seam `write_base_commit`), read as a `BaseCommit(sha)`
+  Whole Value; and `increment.json`'s field **`base_commit`** (SQ7g5 builds it).
+  Never bare "base" beside `base_ref`.
 - **`ResolvedRemote(url, credential)`**, returned by `TargetRemote.resolve() ->
   ResolvedRemote | None` (never a `ResolvedRemote` with no credential). It
   asserts at construction that the credential's host is the URL's host. Never
@@ -317,6 +321,18 @@ Q1 ruling as N43 re-ruled it: one exit sequence for every exit short of
 finalize that imports the Attempt's handed-over bundle, the quarantine ref's
 retention, and the glossary and board wording that follow. SQ7g1 built the
 location.
+
+N45 additions (Juval, adopted 2026-12-05; PR #80's review): each exit step runs
+only after the previous one worked (teardown, import, persist the manifest,
+remove; a failed teardown leaves the workspace in place), and the exit is
+resumable: a pending-exit marker in `fleet_root/<item>/` stays until the
+removal works, and every tick re-runs pending exits. Juval's test: a fake
+sandbox whose teardown fails once (workspace and marker survive that tick; the
+next tick tears down and removes; the marker goes), then the same with
+`remove_workspace` failing once. Teardown is already the shared
+`teardown(project)` verb, reading no compose file (#80). Recompute this unit's
+estimate with the resumable exit before starting. Release gate: SQ7g2 merges
+before squadra's first live run on the fleet-host.
 
 Code: `workspace.py`, `manifest.py` (the bundle's filename, beside
 `outcome.json`), `engines.py`, `supervisor.py` (`_build_facts`,

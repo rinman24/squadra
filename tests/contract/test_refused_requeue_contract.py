@@ -23,7 +23,7 @@ from squadra.supervisor import TickSeams, run_tick
 from tests.helpers.cleanup_fakes import FakeCleanup
 from tests.helpers.github_stub import StubbedGitHubBoard, StubIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
-from tests.helpers.worktree_fakes import FakeWorktree
+from tests.helpers.workspace_fakes import FakeWorkspace
 
 # fleet_root + make_config + make_status come from the repo-root tests/conftest.py.
 
@@ -60,7 +60,7 @@ def _seams(board: StubbedGitHubBoard, sandbox: FakeSandbox, **overrides: object)
         board=board,
         sandbox=sandbox,
         cleanup=FakeCleanup(),
-        worktree=FakeWorktree(),
+        workspace=FakeWorkspace(),
         remote_auth=lambda: RemoteAuthProbe(ok=True),
         auth_ok=lambda: True,
         **overrides,  # type: ignore[arg-type]
@@ -112,9 +112,7 @@ def test_a_requeue_that_finds_the_issue_closed_is_reported_and_the_tick_goes_on(
     assert not issue.is_open and issue.state_reason == reason  # never reopened
     assert (CLOSING, Lifecycle.QUEUED) not in board.state_writes
     assert CLOSING not in board.comments  # no Reaped: it was not requeued
-    assert any(
-        spec.project == f"squadra-test-fleet-increment-{CLOSING}" for spec in sandbox.teardowns
-    )
+    assert f"squadra-test-fleet-increment-{CLOSING}" in sandbox.teardowns
     assert f"requeue refused for #{CLOSING}" in capsys.readouterr().out
     assert _claimed(board, BYSTANDER)  # the tick went on
 
@@ -155,11 +153,11 @@ def test_a_claim_that_finds_the_issue_closed_is_reported_and_the_tick_goes_on(
     _seed_bystander(board)
     sandbox = FakeSandbox()
 
-    def closes_while_injecting(worktree: Path, context: object) -> Path:
+    def closes_while_injecting(workspace: Path, context: object) -> Path:
         # The context write is the claim's last step before its state write.
-        if f"increment-{CLOSING}-" in str(worktree):
+        if f"increment-{CLOSING}-" in str(workspace):
             close(board, CLOSING, reason)
-        return worktree
+        return workspace
 
     seams: TickSeams = _seams(board, sandbox, write_context=closes_while_injecting)
     assert run_tick(seams, make_config(fleet_root=fleet_root, cap=1)) == 0
