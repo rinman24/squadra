@@ -322,6 +322,18 @@ finalize that imports the Attempt's handed-over bundle, the quarantine ref's
 retention, and the glossary and board wording that follow. SQ7g1 built the
 location.
 
+N45 additions (Juval, adopted 2026-12-05; PR #80's review): each exit step runs
+only after the previous one worked (teardown, import, persist the manifest,
+remove; a failed teardown leaves the workspace in place), and the exit is
+resumable: a pending-exit marker in `fleet_root/<item>/` stays until the
+removal works, and every tick re-runs pending exits. Juval's test: a fake
+sandbox whose teardown fails once (workspace and marker survive that tick; the
+next tick tears down and removes; the marker goes), then the same with
+`remove_workspace` failing once. Teardown is already the shared
+`teardown(project)` verb, reading no compose file (#80). Recompute this unit's
+estimate with the resumable exit before starting. Release gate: SQ7g2 merges
+before squadra's first live run on the fleet-host.
+
 Code: `workspace.py`, `manifest.py` (the bundle's filename, beside
 `outcome.json`), `engines.py`, `supervisor.py` (`_build_facts`,
 `_read_commits_present`, `_retry`, `_escalate`, `_escalate_egress`, the timeout
