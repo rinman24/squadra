@@ -184,6 +184,7 @@ def test_build_seams_wraps_every_mutating_seam_in_dry_run(
     assert dry.write_context is not real.write_context
     assert dry.update_status is not real.update_status
     assert dry.write_base_commit is not real.write_base_commit
+    assert dry.remove_base_commit is not real.remove_base_commit
     assert dry.write_claimed_at is not real.write_claimed_at
     assert dry.write_fleet_stamp is not real.write_fleet_stamp
     # ...while the fact-gathering READ seams stay real (pure reads, plan needs them).

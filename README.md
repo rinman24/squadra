@@ -134,13 +134,22 @@ repository in `<FLEET_HOME>.workspaces`, outside `FLEET_HOME`, not a linked
 worktree under `.claude/worktrees`. `squadra init` used to write
 `worktree_dir = ".claude/worktrees"` into every `squadra.toml`; loading now refuses
 that key, so delete the line (don't rename it). A `status.json` from before SQ7g
-(it has `worktree`, not `workspace`) is refused too: clean that Increment up by
-hand. Linked worktrees an older squadra left in `FLEET_HOME` are not pruned for
-you: run `git worktree prune` there once they're gone. A consumer compose file
-that bind-mounts `${FLEET_WORKTREE:-..}` still works (its `..` resolves to the
-workspace); squadra now sets `FLEET_WORKSPACE`, so rename the variable to the
-required form `${FLEET_WORKSPACE:?…}`. `runner-wrap.sh` now requires
-`FLEET_WORKSPACE`, the absolute path of the Attempt's workspace.
+(it has `worktree`, not `workspace`) is refused per item, and the rest of the
+tick goes on: a claimed Increment with one is left alone, logged every tick,
+until you clean it up by hand; any other item with one is skipped, logged every
+tick, until you delete that `status.json`. Linked worktrees an older squadra
+left in `FLEET_HOME` are not pruned for you: run `git worktree prune` there once
+they're gone. A consumer compose file that bind-mounts `${FLEET_WORKTREE:-..}`
+still works (its `..` resolves to the workspace); squadra now sets
+`FLEET_WORKSPACE`, so rename the variable to the required form
+`${FLEET_WORKSPACE:?…}`. That rename is the whole consumer change for now.
+squadra sets the variable on `compose up` only: `up` is the one call that reads
+the compose file, and every later call (`ps`, `logs`, `down`, `exec`) is scoped
+by project name alone, from `/`, so an agent that edits the file can't affect
+them. `runner-wrap.sh` now requires `FLEET_WORKSPACE`, the absolute path of the
+Attempt's workspace, but nothing runs it inside the container yet, so there is
+nothing to forward to the agent service; how the per-Attempt facts reach the
+in-container runner is settled when it's wired.
 
 Operational and secret knobs stay **env-only** with the defaults in
 [Constants](#constants): `FLEET_MAX_RUNNERS`, the intervals

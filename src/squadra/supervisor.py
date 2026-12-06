@@ -121,7 +121,7 @@ from squadra.engines import (
     LifecycleEngine,
     fleet_stamp_refusal,
     increment_branch,
-    recorded_workspace_refusal,
+    workspace_record_refusal,
 )
 from squadra.git_host import host_git_argv
 from squadra.manifest import ManifestRead, read_manifest, write_increment_context
@@ -329,6 +329,11 @@ def _write_base_commit(item_id: int, fleet_root: Path, sha: str) -> None:
     (directory / BASE_COMMIT_FILENAME).write_text(sha + "\n", encoding="utf-8")
 
 
+def _remove_base_commit(item_id: int, fleet_root: Path) -> None:
+    """Remove the recorded base commit, when a claim is undone before its launch held."""
+    (fleet_root / str(item_id) / BASE_COMMIT_FILENAME).unlink(missing_ok=True)
+
+
 def _read_base_commit(item_id: int, fleet_root: Path) -> BaseCommit | None:
     """Return the recorded base commit, or ``None`` when absent or malformed."""
     path: Path = fleet_root / str(item_id) / BASE_COMMIT_FILENAME
@@ -358,7 +363,8 @@ class TickSeams:
     auth probe via ``auth_ok`` (each spawns a process and so is itself a side
     effect a dry run must not perform); increment-context injection via
     ``write_context``; the local fleet-state writes via ``update_status`` /
-    ``write_base_commit`` / ``write_claimed_at`` / ``write_fleet_stamp``. Keeping this exhaustive is what makes ``dry_run_seams`` a
+    ``write_base_commit`` / ``remove_base_commit`` / ``write_claimed_at`` /
+    ``write_fleet_stamp``. Keeping this exhaustive is what makes ``dry_run_seams`` a
     write-blocking boundary rather than a flag — never add a side effect without
     routing it through a seam.
 
@@ -379,6 +385,7 @@ class TickSeams:
     commits_present: Callable[[Path, BaseCommit], bool] = field(default=_read_commits_present)
     update_status: Callable[[int, StatusUpdate, Path], object] = field(default=update)
     write_base_commit: Callable[[int, Path, str], None] = field(default=_write_base_commit)
+    remove_base_commit: Callable[[int, Path], None] = field(default=_remove_base_commit)
     write_claimed_at: Callable[[int, Path, str], None] = field(default=_write_claimed_at)
     write_fleet_stamp: Callable[[Path, str], None] = field(default=_write_fleet_stamp)
 
@@ -422,6 +429,29 @@ class IncrementView:
         return _branch_for(self.item, self.status, config)
 
 
+@dataclass(frozen=True, slots=True)
+class RefusedIncrement:
+    """An Increment the tick leaves alone: no facts, no decision, no action.
+
+    A problem with one item stops at that item; only fleet-wide problems stop
+    the tick (Juval, ledger N45). A refused item is logged every tick until a
+    human fixes it, and a claimed ACTIVE one still counts against the claim
+    budget, since its sandbox may still be running.
+    """
+
+    item: WorkItem
+    lifecycle: Lifecycle
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class TickGather:
+    """The tick's gathered Increments: those it decides for, and those it leaves alone."""
+
+    views: list[IncrementView]
+    refused: list[RefusedIncrement]
+
+
 def run_tick(seams: TickSeams, config: SquadraConfig) -> int:
     """Run one serialized supervisor tick (gather facts → decide → execute)."""
     with supervisor_lock(config.fleet_root) as acquired:
@@ -441,56 +471,73 @@ def run_tick(seams: TickSeams, config: SquadraConfig) -> int:
         if stamp != config.fleet_name:
             seams.write_fleet_stamp(config.fleet_root, config.fleet_name)
         engine = LifecycleEngine()
-        views: list[IncrementView] = _gather(seams, config, engine)
-        misplaced: str | None = recorded_workspace_refusal(
-            _recorded_workspaces(views), config.workspace_dir
-        )
-        if misplaced is not None:
-            _log(f"tick refused — {misplaced}")
-            return 1
-        if _claim_work_pending(views, config):
+        gathered: TickGather = _gather(seams, config, engine)
+        views: list[IncrementView] = gathered.views
+        for refused in gathered.refused:
+            _log(f"#{refused.item.item_id} left alone this tick — {refused.reason}")
+        held: tuple[int, ...] = _held_inflight(gathered.refused, config.tags)
+        if _claim_work_pending(views, config, held):
             # Both probes guard the claim/launch path only (finalize + reap never
             # claim and never touch this auth). The remote probe runs first and
             # short-circuits, so a dead credential never pays to spawn the claude probe.
             remote: RemoteAuthProbe = seams.remote_auth()
             if not remote.ok:
                 _log(_remote_auth_rejected_message(remote))
-                _execute_non_claim(seams, config, views)
+                _execute_non_claim(seams, config, views, held)
                 return 0
             if not seams.auth_ok():
                 _log(
                     "claude auth-unavailable — skipped the claim/launch decisions; "
                     "running the non-claim decisions only, retrying next tick"
                 )
-                _execute_non_claim(seams, config, views)
+                _execute_non_claim(seams, config, views, held)
                 return 0
-        _execute(seams, config, views)
+        _execute(seams, config, views, held)
     return 0
 
 
-def _recorded_workspaces(views: Sequence[IncrementView]) -> dict[int, Path]:
-    """Each fleet-claimed Increment's recorded workspace path, symlink-resolved."""
-    return {
-        view.item.item_id: Path(view.status.workspace).resolve()
-        for view in views
-        if view.status is not None and view.facts.is_fleet_claimed
-    }
+def _held_inflight(refused: Sequence[RefusedIncrement], tags: Tags) -> tuple[int, ...]:
+    """Return the refused Increments still counting against the claim budget."""
+    return tuple(
+        r.item.item_id
+        for r in refused
+        if r.lifecycle is Lifecycle.ACTIVE and tags.claimed in r.item.tags
+    )
+
+
+def _refusal_for(item: WorkItem, status: FleetStatus | None, config: SquadraConfig) -> str | None:
+    """Why the tick leaves one fleet-claimed Increment's record alone, or ``None``.
+
+    Checks the path the exits would remove (from the recorded branch) as well
+    as the recorded ``workspace`` field: the guard covers what is deleted.
+    """
+    if status is None or config.tags.claimed not in item.tags:
+        return None
+    workspace_dir: Path = config.workspace_dir.resolve()
+    return workspace_record_refusal(
+        item.item_id,
+        status.branch,
+        _workspace_for(status.branch, config).resolve(),
+        Path(status.workspace).resolve(),
+        workspace_dir,
+    )
 
 
 def _execute_non_claim(
-    seams: TickSeams, config: SquadraConfig, views: Sequence[IncrementView]
+    seams: TickSeams,
+    config: SquadraConfig,
+    views: Sequence[IncrementView],
+    held: Sequence[int],
 ) -> None:
     """Run the finalize + reap decisions only — the degraded auth-probe path.
 
     Every claim/launch decision is dropped so no increment is claimed, but in-flight
     finalize and reap still proceed (they never claim and never touch that auth).
     """
-    _execute(seams, config, [v for v in views if not _is_claim(v)])
+    _execute(seams, config, [v for v in views if not _is_claim(v)], held)
 
 
-def _gather(
-    seams: TickSeams, config: SquadraConfig, engine: LifecycleEngine
-) -> list[IncrementView]:
+def _gather(seams: TickSeams, config: SquadraConfig, engine: LifecycleEngine) -> TickGather:
     """Build the per-increment fact set + decision for every fleet-relevant increment.
 
     The fleet-relevant set is the union of the ACTIVE and DONE buckets (in-flight
@@ -500,6 +547,11 @@ def _gather(
     withdrawn item is not the fleet's and is left out. Each item is projected to
     facts host-side, then the engine decides. Items are sorted by id for
     deterministic ordering (the legacy passes' ordering).
+
+    An item whose ``status.json`` is refused (a pre-SQ7g file, or malformed), or
+    whose claimed record names a workspace the exits must not touch, is set
+    aside as a :class:`RefusedIncrement` instead: no facts are read for it and
+    nothing is done to it, and the rest of the tick goes on.
     """
     items: dict[int, tuple[WorkItem, Lifecycle]] = {}
     for bucket in (Lifecycle.DONE, Lifecycle.ACTIVE, Lifecycle.QUEUED):
@@ -509,9 +561,18 @@ def _gather(
         if config.tags.claimed in item.tags:
             items[item.item_id] = (item, Lifecycle.WITHDRAWN)
     views: list[IncrementView] = []
+    refused: list[RefusedIncrement] = []
     for item_id in sorted(items):
         item, bucket = items[item_id]
-        status: FleetStatus | None = load_or_none(item_id, config.fleet_root)
+        try:
+            status: FleetStatus | None = load_or_none(item_id, config.fleet_root)
+        except FleetStatusError as exc:
+            refused.append(RefusedIncrement(item, bucket, f"status file refused: {exc}"))
+            continue
+        reason: str | None = _refusal_for(item, status, config)
+        if reason is not None:
+            refused.append(RefusedIncrement(item, bucket, reason))
+            continue
         facts: LifecycleFacts = _build_facts(seams, config, item, bucket, status)
         views.append(
             IncrementView(
@@ -522,7 +583,7 @@ def _gather(
                 decision=engine.decide(facts),
             )
         )
-    return views
+    return TickGather(views=views, refused=refused)
 
 
 def _build_facts(
@@ -707,14 +768,23 @@ def _workspace_for(branch: str, config: SquadraConfig) -> Path:
 # --- execution: map each engine intent onto the Access seams ------------------
 
 
-def _execute(seams: TickSeams, config: SquadraConfig, views: Sequence[IncrementView]) -> None:
+def _execute(
+    seams: TickSeams,
+    config: SquadraConfig,
+    views: Sequence[IncrementView],
+    held: Sequence[int],
+) -> None:
     """Run every increment's decided actions, enforcing the cross-increment claim budget.
 
     Non-claim actions run first (finalize, retry, escalate, handoff, teardown);
     the claim budget is then applied over the engine's ``SignalClaimable`` set so
     the orchestrator claims at most ``cap - inflight`` increments this tick.
+    ``held`` are refused Increments still in flight: they count against the cap.
     """
-    inflight: tuple[int, ...] = tuple(v.item.item_id for v in views if _is_inflight(v, config.tags))
+    inflight: tuple[int, ...] = (
+        *(v.item.item_id for v in views if _is_inflight(v, config.tags)),
+        *held,
+    )
     claimable: list[IncrementView] = []
     for view in views:
         for action in view.decision.actions:
@@ -744,7 +814,7 @@ def _run_action(
         case ParkNeedsDecision():
             _park_needs_decision(seams, config, view)
         case StopContainer():
-            seams.sandbox.teardown(_spec(view, config))
+            _teardown(seams, view.item.item_id, _spec(view, config).project)
         case RetryIncrement(edge=_, attempt=attempt):
             _retry(seams, config, view, attempt)
         case EscalateExhausted(edge=_, attempt=attempt, cap=cap):
@@ -752,7 +822,7 @@ def _run_action(
         case EscalateEgressDenied(denied_host=host):
             _escalate_egress(seams, config, view, host)
         case SweepLeak():
-            seams.sandbox.teardown(_spec(view, config))
+            _teardown(seams, view.item.item_id, _spec(view, config).project)
         case RelinquishClaim():
             _relinquish(seams, config, view)
         case SignalClaimable() | LaunchSandbox():
@@ -807,7 +877,7 @@ def _handoff(seams: TickSeams, config: SquadraConfig, view: IncrementView) -> No
             StatusUpdate(phase="parked", parked_state="awaiting-pr-approval"),
             config.fleet_root,
         )
-    seams.sandbox.teardown(_spec(view, config))
+    _teardown(seams, view.item.item_id, _spec(view, config).project)
 
 
 def _park_needs_decision(seams: TickSeams, config: SquadraConfig, view: IncrementView) -> None:
@@ -819,7 +889,7 @@ def _park_needs_decision(seams: TickSeams, config: SquadraConfig, view: Incremen
             StatusUpdate(phase="parked", parked_state="needs-decision"),
             config.fleet_root,
         )
-    seams.sandbox.teardown(_spec(view, config))
+    _teardown(seams, view.item.item_id, _spec(view, config).project)
 
 
 def _retry(seams: TickSeams, config: SquadraConfig, view: IncrementView, attempt: int) -> None:
@@ -835,8 +905,8 @@ def _retry(seams: TickSeams, config: SquadraConfig, view: IncrementView, attempt
     comment: the refusal is reported for this item and the tick goes on.
     """
     spec: SandboxSpec = _spec(view, config)
-    seams.sandbox.teardown(spec)
-    seams.cleanup.remove_workspace(spec.workspace)
+    _teardown(seams, view.item.item_id, spec.project)
+    _remove_workspace(seams, view.item.item_id, spec.workspace)
     if view.status is not None:
         seams.update_status(
             view.item.item_id,
@@ -866,8 +936,8 @@ def _escalate(
     workspace removed.
     """
     spec: SandboxSpec = _spec(view, config)
-    seams.sandbox.teardown(spec)
-    seams.cleanup.remove_workspace(spec.workspace)
+    _teardown(seams, view.item.item_id, spec.project)
+    _remove_workspace(seams, view.item.item_id, spec.workspace)
     seams.board.add_tag(view.item.item_id, config.tags.failed)
     seams.board.add_comment(view.item.item_id, Escalated(attempt=attempt, cap=cap))
     seams.board.remove_tag(view.item.item_id, config.tags.claimed)
@@ -883,7 +953,7 @@ def _escalate_egress(
     torn down. The fleet ``claimed`` tag is dropped so the item is no longer
     fleet-owned in flight.
     """
-    seams.sandbox.teardown(_spec(view, config))
+    _teardown(seams, view.item.item_id, _spec(view, config).project)
     seams.board.add_tag(view.item.item_id, config.tags.failed)
     seams.board.add_comment(
         view.item.item_id,
@@ -909,8 +979,8 @@ def _relinquish(seams: TickSeams, config: SquadraConfig, view: IncrementView) ->
     """
     item_id: int = view.item.item_id
     spec: SandboxSpec = _spec(view, config)
-    seams.sandbox.teardown(spec)
-    seams.cleanup.remove_workspace(spec.workspace)
+    _teardown(seams, item_id, spec.project)
+    _remove_workspace(seams, item_id, spec.workspace)
     if view.status is not None:
         seams.update_status(
             item_id, StatusUpdate(phase="parked", parked_state="withdrawn"), config.fleet_root
@@ -926,6 +996,30 @@ def _relinquish(seams: TickSeams, config: SquadraConfig, view: IncrementView) ->
         f"relinquish: #{item_id} withdrawn in flight (attempt {attempt}) — sandbox torn down, "
         f"workspace removed; branch {branch} and any open PR left as they are"
     )
+
+
+def _teardown(seams: TickSeams, item_id: int, project: str) -> bool:
+    """Tear ``project`` down through the shared verb, logging a failure.
+
+    Each exit still runs once (``claimed`` is dropped whatever happens here):
+    SQ7g2 makes the exit sequence resumable. Until then a failure is at least
+    reported, not lost (Juval, ledger N45).
+    """
+    torn_down: bool = seams.sandbox.teardown(project)
+    if not torn_down:
+        _log(
+            f"teardown: compose down -v failed for #{item_id} ({project}); its "
+            "containers, networks or volumes may be left running"
+        )
+    return torn_down
+
+
+def _remove_workspace(seams: TickSeams, item_id: int, workspace: Path) -> bool:
+    """Remove an Attempt's workspace, logging a failure (see :func:`_teardown`)."""
+    removed: bool = seams.cleanup.remove_workspace(workspace)
+    if not removed:
+        _log(f"cleanup: could not remove #{item_id}'s workspace {workspace}; left on disk")
+    return removed
 
 
 def _claim_up_to_budget(
@@ -989,10 +1083,13 @@ def _claim_and_launch(
     base commit was recorded first) and injects the read-only increment context
     *before* the launch (ADR-0002 §§1–2), then moves the board (state→active,
     claimed tag, ``Claimed`` comment, claimed-at marker) and launches the sandbox.
-    A failed fetch or create claims nothing; a failed launch rolls the claim back
-    to QUEUED. A board that refuses the claim's or the rollback's state write (the
-    issue closed since the gather) is reported for this item, and the tick goes
-    on; a refused claim leaves its fresh workspace in place.
+    A failed fetch claims nothing. A failed create, a refused claim and a
+    failed launch each undo what the claim set up (the project torn down after a
+    launch, the workspace removed, the base commit's record removed), so the
+    next claim of the same Attempt finds no workspace in its way; a failed launch
+    also rolls the claim back to QUEUED. A board that refuses the claim's or the
+    rollback's state write (the issue closed since the gather) is reported for
+    this item, and the tick goes on.
     """
     item: WorkItem = view.item
     branch: str = increment_branch(item.item_id, item.title, attempt, config.branch_template)
@@ -1010,20 +1107,39 @@ def _claim_and_launch(
     seams.write_base_commit(item.item_id, config.fleet_root, base.sha)
     if not seams.workspace.create(branch, spec.workspace, base).created:
         _log(f"claim: workspace create failed for #{item.item_id} ({branch}); not claimed")
+        seams.remove_base_commit(item.item_id, config.fleet_root)
         return False
     seams.write_context(spec.workspace, _increment_context(seams, item))
 
     if not _set_state_or_report(seams, item.item_id, Lifecycle.ACTIVE, "claim"):
+        _undo_claim_setup(seams, config, item.item_id, spec, launched=False)
         return False
     seams.board.add_tag(item.item_id, config.tags.claimed)
     seams.board.add_comment(item.item_id, Claimed(runner_id=runner_id, branch=branch, when=now))
     seams.write_claimed_at(item.item_id, config.fleet_root, now)
     if seams.sandbox.launch(spec):
         return True
+    _undo_claim_setup(seams, config, item.item_id, spec, launched=True)
     seams.board.remove_tag(item.item_id, config.tags.claimed)
     if _set_state_or_report(seams, item.item_id, Lifecycle.QUEUED, "rollback"):
         seams.board.add_comment(item.item_id, RolledBack(reason="sandbox launch failed"))
     return False
+
+
+def _undo_claim_setup(
+    seams: TickSeams, config: SquadraConfig, item_id: int, spec: SandboxSpec, *, launched: bool
+) -> None:
+    """Undo a claim's host-side setup: the project (if launched), workspace, base commit.
+
+    Without this, the next claim of the item derives the same Attempt (no runner
+    wrote a status), so the same workspace path, and ``create`` refuses an
+    existing path every tick. A removal that fails is logged; the item then
+    stays unclaimable until a human removes the workspace.
+    """
+    if launched:
+        _teardown(seams, item_id, spec.project)
+    _remove_workspace(seams, item_id, spec.workspace)
+    seams.remove_base_commit(item_id, config.fleet_root)
 
 
 def _set_state_or_report(seams: TickSeams, item_id: int, state: Lifecycle, what: str) -> bool:
@@ -1065,13 +1181,15 @@ def _increment_context(seams: TickSeams, item: WorkItem) -> IncrementContext:
 # --- claim-work gating for the auth probe (claim-only, ADR-0002 decision 4) ----
 
 
-def _claim_work_pending(views: Sequence[IncrementView], config: SquadraConfig) -> bool:
+def _claim_work_pending(
+    views: Sequence[IncrementView], config: SquadraConfig, held: Sequence[int]
+) -> bool:
     """Whether this tick will try to claim+launch — the only claude-dependent work.
 
     Finalize cleanup is deterministic now, so only a claim within budget pays for
     the auth probe. Idle and saturated ticks never probe (budget <= 0 ⇒ no claim).
     """
-    inflight: int = sum(1 for v in views if _is_inflight(v, config.tags))
+    inflight: int = sum(1 for v in views if _is_inflight(v, config.tags)) + len(held)
     if config.cap - inflight <= 0:
         return False
     return any(_is_claim(v) for v in views)
@@ -1202,6 +1320,11 @@ def _dry_run_write_base_commit(item_id: int, _fleet_root: Path, _sha: str) -> No
     _log(f"[dry-run] WOULD write the base commit of #{item_id}")
 
 
+def _dry_run_remove_base_commit(item_id: int, _fleet_root: Path) -> None:
+    """Absorb the base-commit removal, logging it."""
+    _log(f"[dry-run] WOULD remove the base commit of #{item_id}")
+
+
 def _dry_run_write_claimed_at(item_id: int, _fleet_root: Path, _timestamp: str) -> None:
     """Absorb the claimed-at marker write, logging it."""
     _log(f"[dry-run] WOULD write the claimed-at marker of #{item_id}")
@@ -1236,6 +1359,7 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
         write_context=_dry_run_write_context,
         update_status=_dry_run_update_status,
         write_base_commit=_dry_run_write_base_commit,
+        remove_base_commit=_dry_run_remove_base_commit,
         write_claimed_at=_dry_run_write_claimed_at,
         write_fleet_stamp=_dry_run_write_fleet_stamp,
     )
@@ -1244,10 +1368,13 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
 def build_seams(config: SquadraConfig, *, dry_run: bool = False) -> TickSeams:
     """Build the production seams; with ``dry_run``, wrap them so nothing can mutate."""
     remote: TargetRemote = TargetRemote(config.fleet_home)
+    # One ComposeSandbox backs both: finalize's compose_down is the same
+    # project-keyed teardown verb the exits use (N45).
+    sandbox: ComposeSandbox = ComposeSandbox()
     seams = TickSeams(
         board=build_board(config),
-        sandbox=ComposeSandbox(),
-        cleanup=DeterministicCleanup(config.fleet_home),
+        sandbox=sandbox,
+        cleanup=DeterministicCleanup(config.fleet_home, teardown=sandbox.teardown),
         # One TargetRemote backs both, so the probe runs the claim fetch's auth path.
         workspace=BundleWorkspaceAccess(config.fleet_home, credential=remote.credential),
         remote_auth=remote.probe,

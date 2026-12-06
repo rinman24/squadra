@@ -112,9 +112,7 @@ def test_a_requeue_that_finds_the_issue_closed_is_reported_and_the_tick_goes_on(
     assert not issue.is_open and issue.state_reason == reason  # never reopened
     assert (CLOSING, Lifecycle.QUEUED) not in board.state_writes
     assert CLOSING not in board.comments  # no Reaped: it was not requeued
-    assert any(
-        spec.project == f"squadra-test-fleet-increment-{CLOSING}" for spec in sandbox.teardowns
-    )
+    assert f"squadra-test-fleet-increment-{CLOSING}" in sandbox.teardowns
     assert f"requeue refused for #{CLOSING}" in capsys.readouterr().out
     assert _claimed(board, BYSTANDER)  # the tick went on
 

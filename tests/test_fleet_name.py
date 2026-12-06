@@ -151,11 +151,9 @@ def test_a_teardown_of_alphas_105_names_only_alphas_project(
     alpha = _spec_for(_ITEM, _BRANCH, make_config(fleet_name="alpha"))
     beta = _spec_for(_ITEM, _BRANCH, make_config(fleet_name="beta"))
 
-    assert ComposeSandbox(run=docker).teardown(alpha)
+    assert ComposeSandbox(run=docker).teardown(alpha.project)
     assert alpha.project != beta.project
-    assert docker.calls == [
-        ["compose", "-p", alpha.project, "-f", str(alpha.compose_file), "down", "-v"]
-    ]
+    assert docker.calls == [["compose", "-p", alpha.project, "down", "-v"]]
     assert all(beta.project not in call for call in docker.calls)
 
 

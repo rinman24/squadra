@@ -170,7 +170,7 @@ def test_closed_between_ticks_is_relinquished_once_and_never_written(
     out: str = capsys.readouterr().out
     assert shape.board.item_state(ITEM) is Lifecycle.WITHDRAWN
     assert ITEM not in shape.state_writes()
-    assert [spec.project for spec in fleet.sandbox.teardowns] == [PROJECT]
+    assert fleet.sandbox.teardowns == [PROJECT]
     assert fleet.cleanup.removed_workspaces == [_workspace(fleet.config)]
     assert set(shape.labels()) == {OTHER_LABEL}
     assert len(shape.comments()) == 1
@@ -202,7 +202,7 @@ def test_closed_as_completed_between_ticks_awaits_its_pr_with_the_sandbox_stoppe
 
     assert fleet.tick(shape.board) == 0
     assert _states(capsys.readouterr().out) == f"{{{ITEM}: 'awaiting-pr'}}"
-    assert [spec.project for spec in fleet.sandbox.teardowns] == [PROJECT]
+    assert fleet.sandbox.teardowns == [PROJECT]
     assert TAGS.claimed in shape.labels()  # finalize needs the tag, workspace and status
     assert fleet.cleanup.removed_workspaces == []
     status: FleetStatus | None = load_or_none(ITEM, fleet.config.fleet_root)
@@ -275,7 +275,7 @@ def test_a_claim_racing_a_withdrawal_is_relinquished_next_tick(
     tick(board)
     assert _states(capsys.readouterr().out) == f"{{{ITEM}: 'withdrawn-in-flight'}}"
     assert len(board.state_writes) == writes  # no lifecycle write
-    assert [spec.project for spec in sandbox.teardowns] == [PROJECT]
+    assert sandbox.teardowns == [PROJECT]
     assert board.items_in_state(Lifecycle.WITHDRAWN)[0].tags == ()
     assert len(board.comments[ITEM]) == 2  # the claim's, then one relinquish
     assert "relinquished" in board.comments[ITEM][1]

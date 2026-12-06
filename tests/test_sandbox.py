@@ -141,7 +141,7 @@ def test_logs_returns_the_compose_logs_stdout() -> None:
 def test_teardown_composes_down_with_volumes() -> None:
     docker = _CannedDocker(results={"down": (0, "")})
     sandbox = ComposeSandbox(run=docker)
-    assert sandbox.teardown(_spec()) is True
+    assert sandbox.teardown("squadra-increment-141") is True
     argv: list[str] = docker.calls[-1]
     assert "down" in argv
     assert "-v" in argv
@@ -152,7 +152,7 @@ def test_teardown_reports_failure_on_nonzero_exit() -> None:
     docker = _CannedDocker(results={"down": (1, "")})
     sandbox = ComposeSandbox(run=docker)
     # a leaked teardown is the teardown-failed edge (a non-blocking leak)
-    assert sandbox.teardown(_spec()) is False
+    assert sandbox.teardown("squadra-increment-141") is False
 
 
 # --- ComposeSandbox.exec ------------------------------------------------------
@@ -170,9 +170,10 @@ def test_exec_runs_the_command_in_the_agent_service() -> None:
     assert argv[-2:] == ["cat", "/work/.squadra/outcome.json"]
 
 
-def test_fleet_workspace_reaches_every_compose_call() -> None:
-    # Compose interpolates the consumer's file on every call, so the workspace
-    # the agent's /work binds must be set on ps, logs, down and exec as on up.
+def test_only_launch_reads_the_compose_file() -> None:
+    # The compose file sits in the agent-writable workspace (N45). Only ``up``
+    # reads it, with FLEET_WORKSPACE set for its interpolation; every later call
+    # is scoped by project name alone: no -f, no workspace path, no workspace env.
     docker = _CannedDocker(results={"ps": (0, "cid\n"), "inspect": (0, "[]")})
     sandbox = ComposeSandbox(run=docker)
     spec: SandboxSpec = _spec()
@@ -180,13 +181,45 @@ def test_fleet_workspace_reaches_every_compose_call() -> None:
     sandbox.inspect(spec)
     sandbox.logs(spec)
     sandbox.exec(spec, ("true",))
-    sandbox.teardown(spec)
-    compose_envs: list[dict[str, str]] = [
-        env for call, env in zip(docker.calls, docker.envs, strict=True) if call[0] == "compose"
+    sandbox.teardown(spec.project)
+    compose: list[tuple[list[str], dict[str, str]]] = [
+        (call, env)
+        for call, env in zip(docker.calls, docker.envs, strict=True)
+        if call[0] == "compose"
     ]
-    verbs: set[str] = {call[5] for call in docker.calls if call[0] == "compose"}
-    assert verbs == {"up", "ps", "logs", "exec", "down"}
-    assert compose_envs and all(env == {"FLEET_WORKSPACE": "/ws/feat+x-a1"} for env in compose_envs)
+    up, *later = compose
+    assert up[0][:5] == ["compose", "-p", spec.project, "-f", str(spec.compose_file)]
+    assert up[0][5] == "up"
+    assert up[1] == {"FLEET_WORKSPACE": "/ws/feat+x-a1"}
+    assert {call[3] for call, _env in later} == {"ps", "logs", "exec", "down"}
+    for call, env in later:
+        assert call[:3] == ["compose", "-p", spec.project]
+        assert "-f" not in call
+        assert not any(arg.startswith(str(spec.workspace)) for arg in call)
+        assert env == {}
+
+
+def test_teardown_and_inspect_hold_when_the_agent_breaks_the_compose_file(
+    tmp_path: Path,
+) -> None:
+    # The agent can make the compose file unparseable, delete it, or rename its
+    # services. Teardown and inspect never read it, so their argv is the same.
+    spec: SandboxSpec = SandboxSpec(
+        item_id=141,
+        project="squadra-increment-141",
+        compose_file=tmp_path / ".squadra" / "compose.yaml",
+        workspace=tmp_path,
+    )
+    docker = _CannedDocker(results={"ps": (0, "cid\n"), "inspect": (0, "[]")})
+    sandbox = ComposeSandbox(run=docker)
+    sandbox.teardown(spec.project)
+    sandbox.inspect(spec)
+    before: list[list[str]] = list(docker.calls)
+    spec.compose_file.parent.mkdir()
+    spec.compose_file.write_text("services: [not: valid")
+    sandbox.teardown(spec.project)
+    sandbox.inspect(spec)
+    assert docker.calls[len(before) :] == before
 
 
 def test_exec_propagates_a_nonzero_exit_code() -> None:
@@ -254,7 +287,7 @@ def test_dry_run_launch_is_a_logged_noop(capsys: pytest.CaptureFixture[str]) -> 
 def test_dry_run_teardown_is_a_logged_noop(capsys: pytest.CaptureFixture[str]) -> None:
     inner = FakeSandbox()
     sandbox = DryRunSandbox(inner)
-    assert sandbox.teardown(_spec()) is True
+    assert sandbox.teardown("squadra-increment-141") is True
     assert inner.teardowns == []
     assert "[dry-run] WOULD" in capsys.readouterr().out
 
@@ -274,7 +307,7 @@ def test_dry_run_blocks_every_mutation_but_no_read(capsys: pytest.CaptureFixture
     inner.seed("squadra-increment-141", SandboxRunning())
     sandbox = DryRunSandbox(inner)
     sandbox.launch(_spec())
-    sandbox.teardown(_spec())
+    sandbox.teardown("squadra-increment-141")
     sandbox.exec(_spec(), ("true",))
     sandbox.inspect(_spec())
     sandbox.logs(_spec())

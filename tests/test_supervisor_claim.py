@@ -14,11 +14,13 @@ from pathlib import Path
 
 import pytest
 
+from squadra.board import StateWriteRefusedError
 from squadra.config import ClaimScope, SquadraConfig
 from squadra.constants import SUPERVISOR_LOCK_FILENAME
 from squadra.domain import Claimed, Lifecycle, RolledBack
 from squadra.status import FleetStatus, write
 from squadra.supervisor import CLAIMED_AT_FILENAME, TickSeams, run_tick
+from squadra.workspace import BaseCommit, WorkspaceCreateResult
 from tests.helpers.cleanup_fakes import FakeCleanup
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
@@ -425,3 +427,112 @@ def test_whole_board_scope_claims_any_parent(
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+# --- a claim undone before its launch held leaves nothing in the way (N45) -------
+
+
+class _DiskLikeWorkspace(FakeWorkspace):
+    """A workspace fake that, like the real one, refuses a path still on disk.
+
+    ``live`` is shared with :class:`_DiskLikeCleanup`, so a workspace stays
+    "on disk" until cleanup removes it.
+    """
+
+    def __init__(self, live: set[Path]) -> None:
+        super().__init__()
+        self.live: set[Path] = live
+
+    def create(self, branch: str, workspace: Path, base: BaseCommit) -> WorkspaceCreateResult:
+        self.created.append((branch, workspace, base))
+        if workspace in self.live:
+            return WorkspaceCreateResult(created=False, branch=branch)
+        self.live.add(workspace)
+        return WorkspaceCreateResult(created=True, branch=branch)
+
+
+class _DiskLikeCleanup(FakeCleanup):
+    """A cleanup fake whose removals take a workspace off the shared ``live`` set."""
+
+    def __init__(self, live: set[Path]) -> None:
+        super().__init__()
+        self.live: set[Path] = live
+
+    def remove_workspace(self, workspace: Path) -> bool:
+        removed: bool = super().remove_workspace(workspace)
+        if removed:
+            self.live.discard(workspace)
+        return removed
+
+
+def test_a_failed_launch_undoes_the_setup_and_the_next_tick_claims_again(
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    # Finding 7: no runner wrote a status, so the next claim derives the same
+    # Attempt and path; a workspace left behind made create refuse it every tick.
+    live: set[Path] = set()
+    workspace = _DiskLikeWorkspace(live)
+    cleanup = _DiskLikeCleanup(live)
+    seams: TickSeams = make_seams(workspace=workspace, cleanup=cleanup)
+    config: SquadraConfig = make_config()
+    make_issue(5, title="feat: x")
+    fake_sandbox.fail_launch.add("squadra-test-fleet-increment-5")
+
+    assert run_tick(seams, config) == 0
+
+    path: Path = config.workspace_dir / "feat+increment-5-x"
+    assert cleanup.removed_workspaces == [path]
+    assert live == set()
+    assert "squadra-test-fleet-increment-5" in fake_sandbox.teardowns
+    assert not (fleet_root / "5" / "base-commit").exists()
+    assert fake_board.item_state(5) == Lifecycle.QUEUED
+
+    fake_sandbox.fail_launch.clear()
+    assert run_tick(seams, config) == 0
+    assert fake_board.item_state(5) == Lifecycle.ACTIVE
+    assert [created[1] for created in workspace.created] == [path, path]
+
+
+def test_a_failed_create_removes_the_recorded_base_commit(
+    fleet_root: Path,
+    fake_workspace: FakeWorkspace,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    make_issue(5, title="feat: x")
+    fake_workspace.fail_branches.add("feat/increment-5-x")
+
+    assert run_tick(make_seams(), make_config()) == 0
+
+    assert not (fleet_root / "5" / "base-commit").exists()
+
+
+def test_a_refused_claim_removes_its_workspace(
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    fake_cleanup: FakeCleanup,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_issue(5, title="feat: x")
+
+    def _refuse(item_id: int, state: Lifecycle) -> None:
+        raise StateWriteRefusedError(f"#{item_id} closed since the gather")
+
+    monkeypatch.setattr(fake_board, "set_state", _refuse)
+    config: SquadraConfig = make_config()
+
+    assert run_tick(make_seams(), config) == 0
+
+    assert fake_cleanup.removed_workspaces == [config.workspace_dir / "feat+increment-5-x"]
+    assert not (fleet_root / "5" / "base-commit").exists()
+    assert fake_sandbox.launches == [] and fake_sandbox.teardowns == []

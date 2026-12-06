@@ -16,7 +16,6 @@ from pathlib import Path
 
 import pytest
 
-from squadra import supervisor
 from squadra.config import SquadraConfig
 from squadra.domain import (
     Escalated,
@@ -162,7 +161,7 @@ def test_exited_crash_requeues_and_removes_the_workspace(
     assert "fleet:claimed" not in fake_board.issues[41].tags
     assert any(isinstance(event, Reaped) for event in fake_board.comments[41])
     # The sandbox was torn down and the dead Attempt's workspace removed, never archived.
-    assert any(spec.project == _project(41) for spec in fake_sandbox.teardowns)
+    assert _project(41) in fake_sandbox.teardowns
     workspace: Path = make_config().workspace_dir / "feat+increment-41-example"
     assert fake_cleanup.removed_workspaces == [workspace]
     assert not (fleet_root / "41" / "archive").exists()
@@ -234,6 +233,32 @@ def test_exhausted_attempt_escalates_to_fleet_failed(
     assert any(isinstance(event, Escalated) for event in fake_board.comments[41])
 
 
+def test_a_failed_teardown_or_removal_is_logged_not_lost(
+    fleet_root: Path,
+    fake_sandbox: FakeSandbox,
+    fake_cleanup: FakeCleanup,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Findings 3 and 4, until SQ7g2 makes the exit resumable (N45).
+    make_issue(41, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
+    write(make_status(phase="tdd", last_heartbeat=_now()), fleet_root)
+    fake_sandbox.seed(_project(41), SandboxExited(exit_code=1))
+    fake_sandbox.fail_teardown.add(_project(41))
+    config: SquadraConfig = make_config()
+    workspace: Path = config.workspace_dir / "feat+increment-41-example"
+    fake_cleanup.fail_workspaces.add(workspace)
+
+    assert run_tick(make_seams(), config) == 0
+
+    out: str = capsys.readouterr().out
+    assert f"teardown: compose down -v failed for #41 ({_project(41)})" in out
+    assert f"cleanup: could not remove #41's workspace {workspace}; left on disk" in out
+
+
 def test_deliberate_park_is_never_reaped(
     fleet_root: Path,
     fake_board: FakeBoard,
@@ -300,7 +325,7 @@ def test_clean_handoff_parks_awaiting_pr_and_tears_down(
 
     assert "fleet:awaiting-pr-approval" in fake_board.issues[41].tags
     assert load(41, fleet_root).parked_state == "awaiting-pr-approval"
-    assert any(spec.project == _project(41) for spec in fake_sandbox.teardowns)
+    assert _project(41) in fake_sandbox.teardowns
 
 
 def test_needs_decision_manifest_parks_for_a_human(
@@ -369,7 +394,7 @@ def test_agent_timeout_stops_the_container_then_requeues(
     assert run_tick(make_seams(), make_config()) == 0
 
     # StopContainer then RetryIncrement -> torn down + requeued.
-    assert any(spec.project == _project(41) for spec in fake_sandbox.teardowns)
+    assert _project(41) in fake_sandbox.teardowns
     assert fake_board.item_state(41) == Lifecycle.QUEUED
     assert any(isinstance(event, Reaped) for event in fake_board.comments[41])
 
@@ -428,10 +453,33 @@ def _manifest_stub(
     return _read
 
 
-# --- the workspace location refusal (SQ7g0's Q2 ruling) --------------------------
+# --- per-item refusals (SQ7g0's Q2 ruling; Juval, N45) ------------------------------
 
 
-def test_tick_refuses_a_claimed_increment_recorded_outside_workspace_dir(
+def _legacy_status(item_id: int) -> dict[str, object]:
+    """A pre-SQ7g status.json: ``worktree`` where ``workspace`` is now."""
+    return {
+        "issue_id": item_id,
+        "runner_id": f"runner-{item_id}-a1",
+        "branch": f"feat/increment-{item_id}-example",
+        "worktree": f"/opt/squadra/app-backend/.claude/worktrees/feat+increment-{item_id}-example",
+        "pr_url": None,
+        "phase": "tdd",
+        "parked_state": None,
+        "worker_roster": [],
+        "started_at": _now(),
+        "last_heartbeat": _now(),
+        "attempt": 1,
+        "last_error": None,
+    }
+
+
+def _write_raw_status(fleet_root: Path, item_id: int, data: dict[str, object]) -> None:
+    (fleet_root / str(item_id)).mkdir(parents=True, exist_ok=True)
+    (fleet_root / str(item_id) / "status.json").write_text(json.dumps(data))
+
+
+def test_a_claimed_increment_recorded_outside_workspace_dir_is_left_alone(
     fleet_root: Path,
     tmp_path: Path,
     fake_board: FakeBoard,
@@ -444,7 +492,8 @@ def test_tick_refuses_a_claimed_increment_recorded_outside_workspace_dir(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     # workspace_dir changed while #41 was claimed: its workspace is elsewhere. The
-    # tick must not look in the new place and leave (or remove) the old one.
+    # tick must not look in the new place and leave (or remove) the old one, and
+    # the refusal stops at #41: the fresh #50 is still claimed.
     make_issue(41, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
     old: Path = tmp_path / "old-workspaces" / "feat+increment-41-example"
     write(make_status(phase="tdd", last_heartbeat=_now(), workspace=str(old)), fleet_root)
@@ -452,15 +501,18 @@ def test_tick_refuses_a_claimed_increment_recorded_outside_workspace_dir(
     make_issue(50, title="feat: fresh")
 
     config: SquadraConfig = make_config()
-    assert run_tick(make_seams(), config) == 1
+    assert run_tick(make_seams(), config) == 0
 
     out: str = capsys.readouterr().out
-    assert f"tick refused — #41's recorded workspace {old.resolve()} lies outside" in out
-    assert f"workspace_dir {config.workspace_dir}" in out
+    assert (
+        f"#41 left alone this tick — #41's recorded workspace {old.resolve()} lies outside" in out
+    )
+    assert f"workspace_dir {config.workspace_dir.resolve()}" in out
     assert "Restore the workspace_dir it was made under" in out
-    assert fake_board.comments == {}
-    assert fake_sandbox.launches == [] and fake_sandbox.teardowns == []
+    assert 41 not in fake_board.comments
+    assert _project(41) not in fake_sandbox.teardowns
     assert fake_cleanup.removed_workspaces == []
+    assert [spec.item_id for spec in fake_sandbox.launches] == [50]
 
 
 def test_tick_ignores_a_recorded_workspace_once_the_item_is_not_claimed(
@@ -477,43 +529,160 @@ def test_tick_ignores_a_recorded_workspace_once_the_item_is_not_claimed(
     assert run_tick(make_seams(), make_config()) == 0
 
 
-def test_main_refuses_a_pre_sq7g_status_file_with_its_own_message(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
+@pytest.mark.parametrize("branch", ["..", ".", ""])
+def test_a_branch_that_escapes_workspace_dir_removes_nothing(
+    branch: str,
+    fleet_root: Path,
+    fake_sandbox: FakeSandbox,
+    fake_cleanup: FakeCleanup,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Juval (N45): the exits remove workspace_dir / <branch>, not the recorded
+    # workspace. A status with "branch": ".." would remove the directory holding
+    # FLEET_HOME; "." every workspace. The guard checks the path that is removed.
+    config: SquadraConfig = make_config()
+    make_issue(41, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
+    inside: str = str(config.workspace_dir / "feat+increment-41-example")
+    write(
+        make_status(phase="tdd", last_heartbeat=_ANCIENT, branch=branch, workspace=inside),
+        fleet_root,
+    )
+    fake_sandbox.seed(_project(41), SandboxExited(exit_code=1))
+
+    assert run_tick(make_seams(), config) == 0
+
+    assert fake_cleanup.removed_workspaces == []
+    assert fake_sandbox.teardowns == []
+    assert f"#41's recorded branch {branch!r} does not name a workspace" in capsys.readouterr().out
+
+
+def test_a_pre_sq7g_status_file_on_a_claimed_increment_is_left_alone(
     fleet_root: Path,
     fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    fake_cleanup: FakeCleanup,
     make_issue: Callable[..., FakeIssue],
     make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     make_issue(41, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
-    (fleet_root / "41").mkdir(parents=True)
-    legacy: dict[str, object] = {
-        "issue_id": 41,
-        "runner_id": "runner-41-a1",
-        "branch": "feat/increment-41-example",
-        "worktree": "/opt/squadra/app-backend/.claude/worktrees/feat+increment-41-example",
-        "pr_url": None,
-        "phase": "tdd",
-        "parked_state": None,
-        "worker_roster": [],
-        "started_at": _now(),
-        "last_heartbeat": _now(),
-        "attempt": 1,
-        "last_error": None,
-    }
-    (fleet_root / "41" / "status.json").write_text(json.dumps(legacy))
-    (fleet_root / "fleet-name").write_text("test-fleet\n")
-    (tmp_path / "squadra.toml").write_text(
-        '[fleet]\nname = "test-fleet"\n[board]\nclaim_scope = "whole-board"\n'
+    _write_raw_status(fleet_root, 41, _legacy_status(41))
+    make_issue(50, title="feat: fresh")
+
+    assert run_tick(make_seams(), make_config(cap=2)) == 0
+
+    out: str = capsys.readouterr().out
+    assert "#41 left alone this tick — status file refused: `worktree` was renamed" in out
+    assert 41 not in fake_board.comments
+    assert fake_sandbox.teardowns == [] and fake_cleanup.removed_workspaces == []
+    assert [spec.item_id for spec in fake_sandbox.launches] == [50]
+
+
+def test_a_refused_claimed_increment_still_counts_against_the_cap(
+    fleet_root: Path,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    # Its sandbox may still run: leaving it alone must not free its slot.
+    make_issue(41, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
+    _write_raw_status(fleet_root, 41, _legacy_status(41))
+    make_issue(50, title="feat: fresh")
+
+    assert run_tick(make_seams(), make_config(cap=1)) == 0
+
+    assert fake_sandbox.launches == []
+
+
+def test_one_poisoned_item_per_condition_stops_only_itself(
+    fleet_root: Path,
+    tmp_path: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    fake_cleanup: FakeCleanup,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Juval's fixture (N45): items in every bucket, one poisoned per condition.
+    # The tick exits 0, every unpoisoned item is finalized or reaped, and each
+    # poisoned item is untouched and named in the log.
+    config: SquadraConfig = make_config(cap=3)
+    # Unpoisoned: a merged PR awaiting finalize, and a dead runner awaiting reap.
+    make_issue(10, state=Lifecycle.DONE, tags=["fleet:claimed"])
+    write(
+        make_status(
+            issue_id=10,
+            phase="parked",
+            parked_state="awaiting-pr-approval",
+            branch="feat/increment-10-example",
+            workspace=str(config.workspace_dir / "feat+increment-10-example"),
+        ),
+        fleet_root,
     )
+    fake_board.completed_prs["feat/increment-10-example"] = "https://pr/10"
+    make_issue(11, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
+    write(
+        make_status(
+            issue_id=11,
+            phase="tdd",
+            last_heartbeat=_ANCIENT,
+            branch="feat/increment-11-example",
+            workspace=str(config.workspace_dir / "feat+increment-11-example"),
+        ),
+        fleet_root,
+    )
+    fake_sandbox.seed(_project(11), SandboxExited(exit_code=1))
+    # Poisoned: an old status on a claimed item, an old status on a Done item,
+    # a workspace recorded out of bounds, and a traversing branch.
+    make_issue(20, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
+    _write_raw_status(fleet_root, 20, _legacy_status(20))
+    make_issue(21, state=Lifecycle.DONE, tags=[])
+    _write_raw_status(fleet_root, 21, _legacy_status(21))
+    make_issue(22, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
+    write(
+        make_status(
+            issue_id=22,
+            phase="tdd",
+            last_heartbeat=_ANCIENT,
+            branch="feat/increment-22-example",
+            workspace=str(tmp_path / "elsewhere" / "feat+increment-22-example"),
+        ),
+        fleet_root,
+    )
+    make_issue(23, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
+    write(
+        make_status(
+            issue_id=23,
+            phase="tdd",
+            last_heartbeat=_ANCIENT,
+            branch="..",
+            workspace=str(config.workspace_dir / "x"),
+        ),
+        fleet_root,
+    )
+    for poisoned in (20, 22, 23):
+        fake_sandbox.seed(_project(poisoned), SandboxExited(exit_code=1))
 
-    def _build(_config: SquadraConfig, *, dry_run: bool = False) -> TickSeams:
-        return make_seams()
+    assert run_tick(make_seams(), config) == 0
 
-    monkeypatch.setattr(supervisor, "build_seams", _build)
-    rc: int = supervisor.main(["--fleet-root", str(fleet_root), "--fleet-home", str(tmp_path)])
-    assert rc == 1
-    err: str = capsys.readouterr().err
-    assert "status file refused: `worktree` was renamed `workspace` in SQ7g" in err
-    assert "Traceback" not in err
+    out: str = capsys.readouterr().out
+    assert any(isinstance(event, Finalized) for event in fake_board.comments[10])
+    assert any(isinstance(event, Reaped) for event in fake_board.comments[11])
+    for poisoned in (20, 21, 22, 23):
+        assert f"#{poisoned} left alone this tick" in out
+        assert poisoned not in fake_board.comments
+        assert _project(poisoned) not in fake_sandbox.teardowns
+        assert _project(poisoned) not in fake_cleanup.composed_down
+    assert {path.name for path in fake_cleanup.removed_workspaces} <= {
+        "feat+increment-10-example",
+        "feat+increment-11-example",
+    }

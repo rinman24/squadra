@@ -18,7 +18,12 @@ there: that would fail every tick, or delete a human's branch of the same name.
 It deletes the Attempt's quarantine ref instead (``update-ref -d``, which exits
 0 on an absent ref).
 
-``DeterministicCleanup`` is the concrete adapter. The git/docker command runner
+The compose project is torn down through the one teardown verb,
+:meth:`squadra.sandbox.SandboxAccess.teardown` (``teardown(project)``), shared
+with the sandbox exits, so how a project is torn down is decided in one place
+(Juval, ledger N45).
+
+``DeterministicCleanup`` is the concrete adapter. The git command runner
 is injected as a constructor seam (mirroring ``AzCliAdo.run`` in
 :mod:`squadra.board`), so unit and contract tests drive it against a fake — no
 live git or docker daemon is required. The dry-run wrapper lives alongside in
@@ -102,6 +107,9 @@ class DeterministicCleanup:
     The command runner is injected so tests drive a fake; in production it is
     :func:`_run_quiet`. ``fleet_home`` is the repo squadra operates on (the
     ``git -C`` target for the quarantine ref). ``remove_tree`` is the disk seam.
+    ``teardown`` is the shared project teardown verb, required so no default
+    can drift from it: in production the tick's
+    :class:`~squadra.sandbox.ComposeSandbox`'s ``teardown``.
     """
 
     def __init__(
@@ -109,11 +117,14 @@ class DeterministicCleanup:
         fleet_home: str | Path,
         run: Callable[[Sequence[str]], int] = _run_quiet,
         remove_tree: Callable[[Path], bool] = remove_tree_no_follow,
+        *,
+        teardown: Callable[[str], bool],
     ) -> None:
-        """Bind the cleaner to its repo root, a command runner and a disk remover."""
+        """Bind the cleaner to its repo root, a command runner, a disk remover and a teardown."""
         self._fleet_home = str(fleet_home)
         self._run = run
         self._remove_tree = remove_tree
+        self._teardown: Callable[[str], bool] = teardown
 
     def delete_quarantine(self, item_id: int, attempt: int) -> bool:
         """Delete the Attempt's quarantine ref with ``git update-ref -d`` (absent: exit 0)."""
@@ -125,8 +136,8 @@ class DeterministicCleanup:
         return self._remove_tree(workspace)
 
     def compose_down(self, project: str) -> bool:
-        """Tear the leftover compose project down with volumes (``down -v``)."""
-        return self._run(["docker", "compose", "-p", project, "down", "-v"]) == 0
+        """Tear the leftover compose project down with volumes, through the shared verb."""
+        return self._teardown(project)
 
     def finalize(self, item_id: int, attempt: int, workspace: Path, project: str) -> CleanupResult:
         """Run delete-quarantine → remove-workspace → compose-down, best-effort.

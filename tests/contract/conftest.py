@@ -235,7 +235,10 @@ def cleanup(request: pytest.FixtureRequest) -> CleanupAccess:
     shape: str = request.param
     if shape == "real":
         return DeterministicCleanup(
-            fleet_home="/repo", run=_all_succeed, remove_tree=lambda _path: True
+            fleet_home="/repo",
+            run=_all_succeed,
+            remove_tree=lambda _path: True,
+            teardown=lambda _project: True,
         )
     return FakeCleanup()
 

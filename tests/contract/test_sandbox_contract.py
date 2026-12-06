@@ -75,7 +75,7 @@ def test_teardown_reports_success_and_the_sandbox_becomes_absent(
 ) -> None:
     access: SandboxAccess = sandbox
     access.launch(sandbox_spec)
-    assert access.teardown(sandbox_spec) is True
+    assert access.teardown(sandbox_spec.project) is True
     assert isinstance(access.inspect(sandbox_spec), SandboxAbsent)
 
 
@@ -83,7 +83,7 @@ def test_teardown_failure_is_reported(sandbox: FakeSandbox, sandbox_spec: Sandbo
     sandbox.fail_teardown.add(sandbox_spec.project)
     access: SandboxAccess = sandbox
     access.launch(sandbox_spec)
-    assert access.teardown(sandbox_spec) is False
+    assert access.teardown(sandbox_spec.project) is False
 
 
 # --- logs / exec --------------------------------------------------------------
@@ -149,9 +149,9 @@ def test_compose_adapter_inspect_no_container_is_absent(sandbox_spec: SandboxSpe
 
 def test_compose_adapter_teardown_and_failure(sandbox_spec: SandboxSpec) -> None:
     ok: SandboxAccess = ComposeSandbox(run=_CannedDocker({"down": (0, "")}))
-    assert ok.teardown(sandbox_spec) is True
+    assert ok.teardown(sandbox_spec.project) is True
     leaked: SandboxAccess = ComposeSandbox(run=_CannedDocker({"down": (1, "")}))
-    assert leaked.teardown(sandbox_spec) is False
+    assert leaked.teardown(sandbox_spec.project) is False
 
 
 def test_compose_adapter_logs_and_exec(sandbox_spec: SandboxSpec) -> None:

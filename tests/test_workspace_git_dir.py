@@ -265,7 +265,9 @@ def test_finalize_completes_against_a_standalone_workspace(tmp_path: Path) -> No
     ref: str = quarantine_ref(7, 1)
     _git("-C", str(home), "update-ref", ref, base.sha)
 
-    result = DeterministicCleanup(home, _git_only).finalize(7, 1, workspace, "squadra-x-7")
+    result = DeterministicCleanup(home, _git_only, teardown=lambda _p: True).finalize(
+        7, 1, workspace, "squadra-x-7"
+    )
 
     assert (result.quarantine_deleted, result.workspace_removed, result.compose_down) == (
         True,
@@ -276,7 +278,10 @@ def test_finalize_completes_against_a_standalone_workspace(tmp_path: Path) -> No
     assert _git("-C", str(home), "rev-parse", "-q", "--verify", ref).returncode != 0
     assert _git("-C", str(home), "rev-parse", "-q", "--verify", _BRANCH).returncode == 0
     # Deleting an absent quarantine ref is a no-op that succeeds (exit 0).
-    assert DeterministicCleanup(home, _git_only).delete_quarantine(7, 1) is True
+    assert (
+        DeterministicCleanup(home, _git_only, teardown=lambda _p: True).delete_quarantine(7, 1)
+        is True
+    )
 
 
 def _agent_repo(workspace: Path, *, redirect: bool = False) -> None:
@@ -300,7 +305,10 @@ def test_cleanup_removes_a_workspace_whose_git_dir_was_replaced(tmp_path: Path) 
     home, _, workspace, _ = _fleet(tmp_path)
     _agent_repo(workspace, redirect=True)
     (workspace / "out").symlink_to(home)
-    assert DeterministicCleanup(home, _git_only).remove_workspace(workspace) is True
+    assert (
+        DeterministicCleanup(home, _git_only, teardown=lambda _p: True).remove_workspace(workspace)
+        is True
+    )
     assert not workspace.exists()
     assert (home / ".git").is_dir()
 
@@ -424,3 +432,14 @@ def test_b_the_commit_count_still_reads_the_workspace_and_runs_nothing(tmp_path:
 
     assert _read_commits_present(workspace, base) is True
     assert not marker.exists()
+
+
+def test_create_fails_closed_when_its_parent_cannot_be_made(tmp_path: Path) -> None:
+    # Finding 5: an OSError from mkdir (here the parent's parent is a file) fails
+    # this one create closed instead of escaping and ending the tick.
+    home, _, _, base = _fleet(tmp_path)
+    blocker: Path = tmp_path / "not-a-dir"
+    blocker.write_text("")
+    access = BundleWorkspaceAccess(home, credential=lambda: None)
+    result = access.create(_BRANCH, blocker / "workspaces" / "ws", base)
+    assert result.created is False

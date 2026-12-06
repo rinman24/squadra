@@ -111,11 +111,19 @@ def _run_git(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
 
 
 def _remove_partial(workspace: Path) -> None:
-    """Remove a workspace the create itself half-made (before any agent had it)."""
-    if workspace.is_symlink() or workspace.is_file():
-        workspace.unlink()
-    elif workspace.is_dir():
-        shutil.rmtree(workspace)
+    """Remove a workspace the create itself half-made (before any agent had it).
+
+    Best-effort: an ``OSError`` is swallowed, since the create is already
+    failing closed; the leftover is reported by the next create's refusal of an
+    existing path.
+    """
+    try:
+        if workspace.is_symlink() or workspace.is_file():
+            workspace.unlink()
+        elif workspace.is_dir():
+            shutil.rmtree(workspace)
+    except OSError:
+        return
 
 
 class BundleWorkspaceAccess:
@@ -182,11 +190,16 @@ class BundleWorkspaceAccess:
         remote removal are the only host-side git ops ever run with the
         workspace as the working directory: here, before the agent has it, on a
         repository the host just made. An existing path is refused, never
-        cloned into; a create that fails partway removes what it made.
+        cloned into; a create that fails partway removes what it made. A disk
+        error (``workspace_dir`` can't be made, a full disk) fails the create
+        closed rather than raising, so one claim's failure never ends the tick.
         """
         if workspace.exists() or workspace.is_symlink():
             return WorkspaceCreateResult(created=False, branch=branch)
-        workspace.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            workspace.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return WorkspaceCreateResult(created=False, branch=branch)
         cloned = self._run(
             host_git_argv(
                 "clone",

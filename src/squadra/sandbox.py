@@ -39,8 +39,11 @@ class SandboxAccess(Protocol):
 
     Replaces the ``Launcher`` protocol. ``launch`` / ``teardown`` / ``exec`` are
     the mutations; ``inspect`` / ``logs`` are the reads (so the dry-run decorator
-    blocks exactly the mutations). All take a :class:`SandboxSpec` — the per-increment
-    compose project — so one adapter instance serves every concurrent increment.
+    blocks exactly the mutations). One adapter instance serves every concurrent
+    increment. ``teardown`` takes only the project name, a host-held identity: the
+    compose file lives in the agent-writable workspace, so no call after
+    ``launch`` may depend on it (Juval, ledger N45), and the type keeps a later
+    change from passing it back in.
     """
 
     def launch(self, spec: SandboxSpec) -> bool:
@@ -66,11 +69,13 @@ class SandboxAccess(Protocol):
         """Return the agent container's captured logs (``compose logs``)."""
         ...
 
-    def teardown(self, spec: SandboxSpec) -> bool:
-        """Remove the whole compose project + volumes (``compose down -v``).
+    def teardown(self, project: str) -> bool:
+        """Remove the whole compose ``project`` + volumes (``compose down -v``).
 
-        Returns ``False`` when teardown left resources behind (the
-        ``teardown-failed`` edge — an orthogonal, non-blocking leak).
+        Keyed by the project name alone, never a compose file: the one teardown
+        verb, shared by the sandbox exits and finalize's cleanup. Returns
+        ``False`` when teardown left resources behind (the ``teardown-failed``
+        edge — an orthogonal, non-blocking leak).
         """
         ...
 
@@ -115,9 +120,28 @@ def status_from_inspect(state: object) -> SandboxStatus:
 DockerRun = Callable[[Sequence[str], Mapping[str, str]], "subprocess.CompletedProcess[str]"]
 
 # The variable a consumer's compose file bind-mounts as ``/work``: the absolute
-# host path of the Attempt's workspace. Set on every compose call, since compose
-# interpolates the file on ``ps``, ``logs``, ``down`` and ``exec`` as on ``up``.
+# host path of the Attempt's workspace. Set on ``up`` only: ``launch`` is the one
+# call that reads the compose file, so it is the one call that interpolates it.
 WORKSPACE_ENV: Final[str] = "FLEET_WORKSPACE"
+
+# The environment variable that names a compose file when no ``-f`` is given.
+# Dropped from every docker call, so a project-scoped call reads no file at all.
+_COMPOSE_FILE_ENV: Final[str] = "COMPOSE_FILE"
+
+# Every docker call runs from the filesystem root. Without ``-f``, compose looks
+# for a compose file in the working directory and its parents; ``/`` has none,
+# so a project-scoped call can't pick up ``FLEET_HOME``'s. With ``-f`` (``up``),
+# relative paths resolve against the compose file's directory, not the cwd.
+_DOCKER_CWD: Final[str] = "/"
+
+
+def compose_project_argv(project: str, *args: str) -> list[str]:
+    """Return the argv of a compose call scoped by project name alone, with no ``-f``.
+
+    Every compose call after ``launch`` (``ps``, ``logs``, ``down``, ``exec``)
+    uses this form, so none reads the compose file the agent can write.
+    """
+    return ["compose", "-p", project, *args]
 
 
 def _run_docker(
@@ -125,49 +149,65 @@ def _run_docker(
 ) -> "subprocess.CompletedProcess[str]":
     """Run a ``docker`` command, capturing output; never raises on a non-zero exit.
 
-    ``extra_env`` is set on top of the host's environment. Non-zero is
+    ``extra_env`` is set on top of the host's environment, less
+    ``COMPOSE_FILE``; the call runs from ``/`` (see ``_DOCKER_CWD``). Non-zero is
     information the adapter needs (a failed build, a leaked teardown, an exec
     exit status), not an exception — the engine classifies the failure edge from
     the returned code, so ``check=False`` is deliberate.
     """
+    env: dict[str, str] = {k: v for k, v in os.environ.items() if k != _COMPOSE_FILE_ENV}
     return subprocess.run(
         ["docker", *args],
         capture_output=True,
         text=True,
         check=False,
-        env={**os.environ, **extra_env},
+        env={**env, **extra_env},
+        cwd=_DOCKER_CWD,
     )
 
 
 class ComposeSandbox:
     """``SandboxAccess`` backed by ``docker compose`` (the agent-as-command model).
 
-    Each call maps a :class:`~squadra.domain.SandboxSpec` onto a project-scoped
-    ``docker compose -p <project> -f <compose_file>`` invocation (the
-    target-repo-owned ``.squadra/`` compose, ADR-0002 §15). ``launch`` builds +
-    ``up -d`` the project (the agent service's command *is* the runner, so
-    bringing it up *is* starting the agent) and returns immediately; ``inspect``
-    derives the agent's liveness/exit from ``docker inspect`` of the agent
-    container; ``teardown`` removes the whole project with its volumes. The
-    command runner is injected (the DI seam, like ``AzCliAdo``'s ``run``) so unit
-    tests use a canned runner — no live Docker.
+    ``launch`` is the only call that reads the compose file (``docker compose
+    -p <project> -f <compose_file> up``, the target-repo-owned ``.squadra/``
+    compose, ADR-0002 §15): it builds + ``up -d`` the project (the agent
+    service's command *is* the runner, so bringing it up *is* starting the
+    agent) and returns immediately. Every later call is scoped by the project
+    name alone (:func:`compose_project_argv`): the file sits in the
+    agent-writable workspace, so an agent that edits or deletes it can't hide
+    its container from ``inspect`` or survive ``teardown``. ``inspect`` derives
+    the agent's liveness/exit from ``docker inspect`` of the agent container;
+    ``teardown`` removes the whole project with its volumes. The command runner
+    is injected (the DI seam, like ``AzCliAdo``'s ``run``) so unit tests use a
+    canned runner — no live Docker.
     """
 
     def __init__(self, run: DockerRun = _run_docker) -> None:
         """Wire the adapter to its docker command runner (the test seam)."""
         self._run = run
 
-    def _compose(self, spec: SandboxSpec) -> list[str]:
-        """Build the project-scoped ``compose`` prefix shared by every compose call."""
-        return ["compose", "-p", spec.project, "-f", str(spec.compose_file)]
-
-    def _run_compose(self, spec: SandboxSpec, *args: str) -> "subprocess.CompletedProcess[str]":
-        """Run one compose call with ``FLEET_WORKSPACE`` set to the Attempt's workspace."""
-        return self._run([*self._compose(spec), *args], {WORKSPACE_ENV: str(spec.workspace)})
+    def _run_project(self, project: str, *args: str) -> "subprocess.CompletedProcess[str]":
+        """Run one compose call scoped by project name alone (no file, no workspace env)."""
+        return self._run(compose_project_argv(project, *args), {})
 
     def launch(self, spec: SandboxSpec) -> bool:
-        """Build + ``compose up -d`` the project; ``False`` if the build/up failed."""
-        completed = self._run_compose(spec, "up", "-d", "--build")
+        """Build + ``compose up -d`` the project; ``False`` if the build/up failed.
+
+        The one call that reads the compose file, with ``FLEET_WORKSPACE`` set
+        to the Attempt's workspace for its interpolation.
+        """
+        argv: list[str] = [
+            "compose",
+            "-p",
+            spec.project,
+            "-f",
+            str(spec.compose_file),
+            "up",
+            "-d",
+            "--build",
+        ]
+        completed = self._run(argv, {WORKSPACE_ENV: str(spec.workspace)})
         return completed.returncode == 0
 
     def inspect(self, spec: SandboxSpec) -> SandboxStatus:
@@ -178,7 +218,7 @@ class ComposeSandbox:
         down), then ``docker inspect <id>`` yields ``[0].State`` for
         :func:`status_from_inspect`.
         """
-        ps = self._run_compose(spec, "ps", "-q", spec.agent_service)
+        ps = self._run_project(spec.project, "ps", "-q", spec.agent_service)
         container_id: str = ps.stdout.strip()
         if not container_id:
             return SandboxAbsent()
@@ -187,17 +227,17 @@ class ComposeSandbox:
 
     def logs(self, spec: SandboxSpec) -> str:
         """Return ``compose logs <agent>`` stdout (the contained run's output)."""
-        completed = self._run_compose(spec, "logs", spec.agent_service)
+        completed = self._run_project(spec.project, "logs", spec.agent_service)
         return completed.stdout
 
-    def teardown(self, spec: SandboxSpec) -> bool:
-        """``compose down -v`` the whole project; ``False`` on a leaked teardown."""
-        completed = self._run_compose(spec, "down", "-v")
+    def teardown(self, project: str) -> bool:
+        """``compose -p <project> down -v``, no file; ``False`` on a leaked teardown."""
+        completed = self._run_project(project, "down", "-v")
         return completed.returncode == 0
 
     def exec(self, spec: SandboxSpec, command: tuple[str, ...]) -> ExecResult:
         """Run ``command`` in the running agent container (``compose exec -T``)."""
-        completed = self._run_compose(spec, "exec", "-T", spec.agent_service, *command)
+        completed = self._run_project(spec.project, "exec", "-T", spec.agent_service, *command)
         return ExecResult(exit_code=completed.returncode, stdout=completed.stdout)
 
 
@@ -258,9 +298,9 @@ class DryRunSandbox:
         _log(f"[dry-run] WOULD launch sandbox {spec.project} for #{spec.item_id}")
         return True
 
-    def teardown(self, spec: SandboxSpec) -> bool:
+    def teardown(self, project: str) -> bool:
         """Absorb the mutation, logging the would-be teardown."""
-        _log(f"[dry-run] WOULD tear down sandbox {spec.project} (compose down -v)")
+        _log(f"[dry-run] WOULD tear down sandbox {project} (compose down -v)")
         return True
 
     def exec(self, spec: SandboxSpec, command: tuple[str, ...]) -> ExecResult:

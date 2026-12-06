@@ -154,7 +154,7 @@ def test_quarantine_delete_does_not_fire_a_planted_hook(tmp_path: Path) -> None:
     _git("-C", str(repo), "update-ref", "refs/squadra/quarantine/9/1", "HEAD")
     marker: Path = _plant_reference_transaction_hook(repo)
 
-    cleanup = DeterministicCleanup(fleet_home=repo, run=_run_quiet)
+    cleanup = DeterministicCleanup(fleet_home=repo, run=_run_quiet, teardown=lambda _p: True)
     # update-ref -d deletes a ref -> would fire reference-transaction.
     assert cleanup.delete_quarantine(9, 1) is True
     assert not marker.exists(), "host-side quarantine delete must NOT run a planted hook"

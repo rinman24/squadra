@@ -40,7 +40,7 @@ class FakeSandbox:
     logs_by_project: dict[str, str] = field(default_factory=dict[str, str])
     exec_result: ExecResult = ExecResult(exit_code=0, stdout="")
     launches: list[SandboxSpec] = field(default_factory=list[SandboxSpec])
-    teardowns: list[SandboxSpec] = field(default_factory=list[SandboxSpec])
+    teardowns: list[str] = field(default_factory=list[str])
     inspects: list[str] = field(default_factory=list[str])
     execs: list[tuple[str, tuple[str, ...]]] = field(
         default_factory=list[tuple[str, tuple[str, ...]]]
@@ -79,12 +79,12 @@ class FakeSandbox:
         """Return the project's seeded logs (empty when unseeded)."""
         return self.logs_by_project.get(spec.project, "")
 
-    def teardown(self, spec: SandboxSpec) -> bool:
+    def teardown(self, project: str) -> bool:
         """Record the teardown; project becomes absent unless configured to fail."""
-        self.teardowns.append(spec)
-        if spec.project in self.fail_teardown:
+        self.teardowns.append(project)
+        if project in self.fail_teardown:
             return False
-        self.statuses[spec.project] = SandboxAbsent()
+        self.statuses[project] = SandboxAbsent()
         return True
 
     def exec(self, spec: SandboxSpec, command: tuple[str, ...]) -> ExecResult:

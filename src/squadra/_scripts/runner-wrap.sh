@@ -57,8 +57,12 @@ FLEET_HOME=${FLEET_HOME:-$(pwd)}
 WORKSPACE=${FLEET_WORKSPACE:-}
 case $WORKSPACE in
   /*) ;;
+  '')
+    echo "runner-wrap.sh: FLEET_WORKSPACE is not set: it must be the absolute path of the Attempt's workspace" >&2
+    exit 64
+    ;;
   *)
-    echo "runner-wrap.sh: FLEET_WORKSPACE must be the absolute path of the Attempt's workspace" >&2
+    echo "runner-wrap.sh: FLEET_WORKSPACE must be the absolute path of the Attempt's workspace, got '$WORKSPACE'" >&2
     exit 64
     ;;
 esac
