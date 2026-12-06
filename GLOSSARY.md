@@ -13,6 +13,7 @@ _Avoid_: Instance, squadra instance (a deployment word), deployment, board (the 
 **Increment**:
 One board item taken through the fleet as a single unit of delivery. Its identity is the board item: every attempt, and every claim, branch and PR an attempt makes, belongs to the same Increment. It is delivered when one of its PRs merges.
 - _Vertical_: delivers a behaviour observable end to end.
+  An increment need not change a service to be vertical. The increment whose delivery first makes the behaviour observable end to end is vertical, even when earlier increments built every service it uses.
 - _Foundation_: delivers no behaviour of its own; exists so that the later increments it names can. Not vertical, by definition.
 
 An increment with neither attribute is still an increment; the kind of change it makes is carried by its commit type, not by a name.
