@@ -122,8 +122,8 @@ parent_scope_ids = []
 branch_template = "{DEFAULT_BRANCH_TEMPLATE}"
 
 # Where each Attempt's workspace (the repository its agent works in) is made.
-# Default: FLEET_HOME's sibling `<FLEET_HOME>{WORKSPACE_DIR_SUFFIX}`, created on
-# first use. To override, set an absolute path; it must not contain or sit
+# Default: `<FLEET_HOME>{WORKSPACE_DIR_SUFFIX}` beside FLEET_HOME's resolved path
+# (a symlinked FLEET_HOME puts it beside its target), created on first use. To override, set an absolute path; it must not contain or sit
 # inside FLEET_HOME or the fleet root:
 # workspace_dir = "/abs/path/outside/FLEET_HOME"
 

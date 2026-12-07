@@ -219,15 +219,21 @@ ref, the import, the push. Each Attempt gets its own **Workspace** (GLOSSARY): a
 standalone repository the host makes at the claim and the agent owns from launch
 on. The supervisor fetches the target remote, records the Attempt's base commit
 (the commit `origin/<base_branch>` resolves to in `FLEET_HOME`) under
-`fleet_root/<item>/base-commit`, then clones `FLEET_HOME` into the workspace with
-`--no-hardlinks --no-checkout` (a plain local clone hardlinks `FLEET_HOME`'s object
-files, which would let the agent rewrite them), checks out the Attempt's branch at
-the base commit and removes every remote. In that order, so a workspace exists
-only if its base commit was recorded first. Those pre-launch steps are the only
+`fleet_root/<item>/base-commit`, then makes the workspace with `git init`,
+fetches that one commit into it from `FLEET_HOME` (no tags, no `FETCH_HEAD`) and
+checks out the Attempt's branch at it. No remote is ever added, and the create
+fails closed unless `HEAD` is the base commit and the Attempt's branch is the
+only ref: `FLEET_HOME`'s local branches and tags are a human's state, and an
+unpushed commit on a local `main` would pass the import's verification as the
+agent's own (Juval, ledger N45). The fetch copies objects through git's
+transport, so no file shares an inode with `FLEET_HOME` (a plain local clone
+hardlinks its object files, which would let the agent rewrite them). In that
+order, so a workspace exists only if its base commit was recorded first. Those pre-launch steps are the only
 host-side git ever run with the workspace as the working directory: inside
 `WorkspaceAccess.create`, before the agent has it, on a repository the host just
 made. After launch the host runs no git in it. Workspaces live outside
-`FLEET_HOME`, by default in its sibling `<FLEET_HOME>.workspaces`, and an
+`FLEET_HOME`, by default in `<name>.workspaces` beside `FLEET_HOME`'s resolved
+path (a symlinked `FLEET_HOME` puts them beside its target, on its volume), and an
 absolute `[pipeline] workspace_dir` may move them, never overlapping `FLEET_HOME`
 or `fleet_root`. Every exit short of finalize removes the workspace (without
 following symlinks); nothing is archived. Realized by `WorkspaceAccess`

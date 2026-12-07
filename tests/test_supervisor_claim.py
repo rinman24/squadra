@@ -11,13 +11,15 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 import fcntl
 from pathlib import Path
+import subprocess
 
 import pytest
 
 from squadra.board import StateWriteRefusedError
 from squadra.config import ClaimScope, SquadraConfig
 from squadra.constants import SUPERVISOR_LOCK_FILENAME
-from squadra.domain import Claimed, Lifecycle, RolledBack
+from squadra.domain import Claimed, Lifecycle, RolledBack, WorkItemLinks
+from squadra.remote_auth import RemoteAuthProbe
 from squadra.status import FleetStatus, write
 from squadra.supervisor import CLAIMED_AT_FILENAME, TickSeams, run_tick
 from squadra.workspace import BaseCommit, WorkspaceCreateResult
@@ -536,3 +538,96 @@ def test_a_refused_claim_removes_its_workspace(
     assert fake_cleanup.removed_workspaces == [config.workspace_dir / "feat+increment-5-x"]
     assert not (fleet_root / "5" / "base-commit").exists()
     assert fake_sandbox.launches == [] and fake_sandbox.teardowns == []
+
+
+# --- reads before writes: no workspace left by a board error or a context write --
+
+
+def test_a_board_error_in_the_context_read_leaves_nothing_and_the_next_tick_claims(
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A4 (Juval, ledger N45): finding 7 reopened. A transient board error ends
+    # the tick by design; read before any host write, it leaves no workspace and
+    # no base commit, so the next tick claims the same Attempt.
+    live: set[Path] = set()
+    workspace = _DiskLikeWorkspace(live)
+    armed: list[bool] = [False]
+    probes: list[int] = [0]
+
+    def _arm_then_ok() -> RemoteAuthProbe:
+        # The tick probes the remote after the gather, before claims: arm the
+        # board error for the first tick's claim only.
+        probes[0] += 1
+        armed[0] = probes[0] == 1
+        return RemoteAuthProbe(ok=True)
+
+    real_links = fake_board.item_links
+
+    def _links_failing_once(item_id: int) -> WorkItemLinks:
+        if armed[0]:
+            armed[0] = False
+            raise subprocess.CalledProcessError(1, ["gh", "api"])
+        return real_links(item_id)
+
+    monkeypatch.setattr(fake_board, "item_links", _links_failing_once)
+    seams: TickSeams = make_seams(workspace=workspace, remote_auth=_arm_then_ok)
+    config: SquadraConfig = make_config()
+    make_issue(5, title="feat: x")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        run_tick(seams, config)
+
+    assert workspace.fetched == [] and workspace.created == []
+    assert live == set()
+    assert not (fleet_root / "5" / "base-commit").exists()
+
+    assert run_tick(seams, config) == 0
+    assert fake_board.item_state(5) == Lifecycle.ACTIVE
+    assert [created[1] for created in workspace.created] == [
+        config.workspace_dir / "feat+increment-5-x"
+    ]
+
+
+def test_a_failed_context_write_undoes_the_claim_setup_and_the_tick_goes_on(
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    # A4: an OSError writing increment.json (a full disk) is a failed create: the
+    # workspace and base commit are removed, nothing is claimed, and the next
+    # claimable is still tried in the same tick.
+    live: set[Path] = set()
+    workspace = _DiskLikeWorkspace(live)
+    cleanup = _DiskLikeCleanup(live)
+    config: SquadraConfig = make_config(cap=2)
+    failing: Path = config.workspace_dir / "feat+increment-5-x"
+
+    def _write_context(path: Path, _context: object) -> Path:
+        if path == failing:
+            raise OSError(28, "No space left on device")
+        return path / ".squadra" / "increment.json"
+
+    seams: TickSeams = make_seams(
+        workspace=workspace, cleanup=cleanup, write_context=_write_context
+    )
+    make_issue(5, title="feat: x")
+    make_issue(6, title="feat: y")
+
+    assert run_tick(seams, config) == 0
+
+    assert cleanup.removed_workspaces == [failing]
+    assert not (fleet_root / "5" / "base-commit").exists()
+    assert fake_board.item_state(5) == Lifecycle.QUEUED
+    assert "fleet:claimed" not in fake_board.issues[5].tags
+    assert fake_board.item_state(6) == Lifecycle.ACTIVE
+    assert [launch.project for launch in fake_sandbox.launches] == [
+        "squadra-test-fleet-increment-6"
+    ]

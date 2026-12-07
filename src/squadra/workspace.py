@@ -127,7 +127,7 @@ def _remove_partial(workspace: Path) -> None:
 
 
 class BundleWorkspaceAccess:
-    """``WorkspaceAccess`` backed by a no-hardlinks clone of ``FLEET_HOME``.
+    """``WorkspaceAccess`` that makes each workspace from ``FLEET_HOME`` at the base commit.
 
     ``fleet_home`` is the repo squadra operates on. ``credential`` resolves the
     credential for its target remote at fetch time (in production
@@ -178,64 +178,76 @@ class BundleWorkspaceAccess:
         return self.read_base(base_branch)
 
     def create(self, branch: str, workspace: Path, base: BaseCommit) -> WorkspaceCreateResult:
-        """Clone ``FLEET_HOME`` into ``workspace``, check out ``branch`` at ``base``, drop remotes.
+        """Make ``workspace`` a new repository holding only ``base``'s history, on ``branch``.
 
         Precondition: the caller recorded ``base`` before calling, so a
         workspace exists only if its Attempt's base commit was recorded first.
 
-        ``--no-hardlinks``: a plain local clone hardlinks ``FLEET_HOME``'s object
-        files, and a shared inode would let the agent, as the files' owner,
-        rewrite an object in ``FLEET_HOME``. ``--no-checkout`` leaves ``HEAD``
-        for the checkout of ``branch`` at the base commit. The checkout and the
-        remote removal are the only host-side git ops ever run with the
-        workspace as the working directory: here, before the agent has it, on a
-        repository the host just made. An existing path is refused, never
-        cloned into; a create that fails partway removes what it made. A disk
-        error (``workspace_dir`` can't be made, a full disk) fails the create
-        closed rather than raising, so one claim's failure never ends the tick.
+        ``init``, then a fetch of the one commit ``base`` from ``FLEET_HOME``
+        (no tags, no ``FETCH_HEAD``), then a checkout of ``branch`` at it. No
+        remote is ever added, and nothing else of ``FLEET_HOME`` crosses over:
+        not its local branches or tags (a human's unpushed commits on a local
+        ``main`` would pass the import's verification as the agent's own,
+        Juval, ledger N45), and not their objects. The fetch copies objects
+        through git's transport, so no file shares an inode with ``FLEET_HOME``
+        (a shared inode would let the agent, as the file's owner, rewrite an
+        object there). These are the only host-side git ops ever run with the
+        workspace as the working directory: here, before the agent has it, on
+        a repository the host just made.
+
+        An existing path is refused, never written into; a create that fails
+        after ``init`` removes what it made. A filesystem ``OSError`` (a
+        ``workspace_dir`` that can't be searched or made, a full disk) fails the
+        create closed, and a path the create can't see is never removed, since
+        it may be someone else's. A missing ``git`` binary still raises: the
+        claim's ``fetch_base`` runs git first, so the tick stops before any
+        write, which is the fleet-wide failure it is (N45).
         """
-        if workspace.exists() or workspace.is_symlink():
-            return WorkspaceCreateResult(created=False, branch=branch)
+        refused: WorkspaceCreateResult = WorkspaceCreateResult(created=False, branch=branch)
         try:
+            if workspace.exists() or workspace.is_symlink():
+                return refused
             workspace.parent.mkdir(parents=True, exist_ok=True)
         except OSError:
-            return WorkspaceCreateResult(created=False, branch=branch)
-        cloned = self._run(
-            host_git_argv(
-                "clone",
-                "--quiet",
-                "--no-hardlinks",
-                "--no-checkout",
-                "--",
-                str(self._fleet_home),
-                str(workspace),
-                work_dir=self._fleet_home,
-            )
-        )
-        if cloned.returncode != 0:
+            return refused
+        initialised = self._run(host_git_argv("init", "--quiet", "--", str(workspace)))
+        if initialised.returncode != 0:
             _remove_partial(workspace)
-            return WorkspaceCreateResult(created=False, branch=branch)
+            return refused
         if not self._prepare(branch, workspace, base):
             _remove_partial(workspace)
-            return WorkspaceCreateResult(created=False, branch=branch)
+            return refused
         return WorkspaceCreateResult(created=True, branch=branch)
 
     def _prepare(self, branch: str, workspace: Path, base: BaseCommit) -> bool:
-        """Run the pre-launch steps in the fresh clone: branch at base, no remotes.
+        """Fill the fresh repository: fetch ``base`` from ``FLEET_HOME``, branch at it.
 
-        Each step's result is checked: ``HEAD`` must be ``base`` and ``git
-        remote`` must list nothing, or the create fails closed.
+        Each step's result is checked, then the post-condition: ``HEAD`` is
+        ``base``, ``git remote`` lists nothing and the only ref is
+        ``refs/heads/<branch>``, or the create fails closed.
         """
+        fetched = self._run(
+            host_git_argv(
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                str(self._fleet_home),
+                base.sha,
+                work_dir=workspace,
+            )
+        )
+        if fetched.returncode != 0:
+            return False
         checkout = self._run(
             host_git_argv("checkout", "--quiet", "-b", branch, base.sha, work_dir=workspace)
         )
         if checkout.returncode != 0:
             return False
-        for remote in self._remotes(workspace) or ():
-            removed = self._run(host_git_argv("remote", "remove", remote, work_dir=workspace))
-            if removed.returncode != 0:
-                return False
         if self._remotes(workspace) != ():
+            return False
+        if self._refs(workspace) != (f"refs/heads/{branch}",):
             return False
         head = self._run(host_git_argv("rev-parse", "HEAD", work_dir=workspace))
         return head.returncode == 0 and head.stdout.strip() == base.sha
@@ -243,6 +255,13 @@ class BundleWorkspaceAccess:
     def _remotes(self, workspace: Path) -> tuple[str, ...] | None:
         """Return the workspace's remote names, or ``None`` when ``git remote`` fails."""
         listed = self._run(host_git_argv("remote", work_dir=workspace))
+        if listed.returncode != 0:
+            return None
+        return tuple(name for name in listed.stdout.split() if name)
+
+    def _refs(self, workspace: Path) -> tuple[str, ...] | None:
+        """Return every ref in the workspace, or ``None`` when ``for-each-ref`` fails."""
+        listed = self._run(host_git_argv("for-each-ref", "--format=%(refname)", work_dir=workspace))
         if listed.returncode != 0:
             return None
         return tuple(name for name in listed.stdout.split() if name)

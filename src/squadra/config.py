@@ -257,9 +257,12 @@ def load_config(
 
 
 def default_workspace_dir(fleet_home: FleetHome) -> Path:
-    """Return the default directory of workspaces: ``FLEET_HOME``'s sibling ``<name>.workspaces``.
+    """Return the default directory of workspaces: ``<name>.workspaces`` beside ``FLEET_HOME``.
 
-    Absolute and symlink-resolved, so it never sits inside ``FLEET_HOME``. The
+    Beside ``FLEET_HOME``'s resolved path: a symlinked ``FLEET_HOME`` puts the
+    workspaces beside its target, on its volume, where each Attempt's full copy
+    of the objects belongs (Juval, ledger N45). Absolute. The disjointness
+    check in ``_resolve_workspace_dir`` keeps it out of ``FLEET_HOME``. The
     one place the default is derived; every consumer gets the per-Attempt path
     from the supervisor.
     """

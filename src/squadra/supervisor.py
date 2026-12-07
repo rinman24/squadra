@@ -1083,11 +1083,13 @@ def _claim_and_launch(
     base commit was recorded first) and injects the read-only increment context
     *before* the launch (ADR-0002 §§1–2), then moves the board (state→active,
     claimed tag, ``Claimed`` comment, claimed-at marker) and launches the sandbox.
-    A failed fetch claims nothing. A failed create, a refused claim and a
-    failed launch each undo what the claim set up (the project torn down after a
-    launch, the workspace removed, the base commit's record removed), so the
-    next claim of the same Attempt finds no workspace in its way; a failed launch
-    also rolls the claim back to QUEUED. A board that refuses the claim's or the
+    The context's board reads run before any host write, so a board error that
+    ends the tick (any but a refused state write) leaves nothing on disk. A
+    failed fetch claims nothing. A failed create, a failed context write, a
+    refused claim and a failed launch each undo what the claim set up (the
+    project torn down after a launch, the workspace removed, the base commit's
+    record removed), so the next claim of the same Attempt finds no workspace in
+    its way; a failed launch also rolls the claim back to QUEUED. A board that refuses the claim's or the
     rollback's state write (the issue closed since the gather) is reported for
     this item, and the tick goes on.
     """
@@ -1096,6 +1098,9 @@ def _claim_and_launch(
     spec: SandboxSpec = _spec_for(item.item_id, branch, config)
     now: str = _utcnow_iso()
     runner_id: str = f"runner-{item.item_id}-a{attempt}"
+    # Reads before writes: a board error here ends the tick before any host write
+    # (Juval, ledger N45: finding 7 reopened by this path).
+    context: IncrementContext = _increment_context(seams, item)
 
     base: BaseCommit | None = seams.workspace.fetch_base(config.base_branch)
     if base is None:
@@ -1109,7 +1114,14 @@ def _claim_and_launch(
         _log(f"claim: workspace create failed for #{item.item_id} ({branch}); not claimed")
         seams.remove_base_commit(item.item_id, config.fleet_root)
         return False
-    seams.write_context(spec.workspace, _increment_context(seams, item))
+    try:
+        seams.write_context(spec.workspace, context)
+    except OSError as exc:
+        _log(
+            f"claim: increment context write failed for #{item.item_id} ({branch}): {exc}; not claimed"
+        )
+        _undo_claim_setup(seams, config, item.item_id, spec, launched=False)
+        return False
 
     if not _set_state_or_report(seams, item.item_id, Lifecycle.ACTIVE, "claim"):
         _undo_claim_setup(seams, config, item.item_id, spec, launched=False)
