@@ -1869,6 +1869,17 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
       `runner-wrap.sh`'s header no longer says the supervisor sets
       `FLEET_WORKSPACE`. No *Claim record* glossary entry before SQ10 (row SQ10).
 
+- N46 (claude-skills T2-D9 (2), Eric's ruling on build-by-layers): **a
+  vertical increment need not change a service.** Under layer pulses
+  (N39) the layer rows build every service, and the behaviour becomes
+  observable only when the last row lands: a claude-skills `Behaviours` row,
+  which merges an end-to-end test and touches no service. Vertical's
+  meaning stays. GLOSSARY.md gains one note under _Vertical_, word for word
+  from Eric (board-knowledge `sessions/2026-12-04-eric-t2d8-pulse-vocabulary.md`,
+  section 2). Glossary text only: squadra's code never reads Vertical. No
+  GLOSSARY-SETTLED row changes; Increment's row (settled 2026-10-06) still
+  holds.
+
 ## Session log
 
 | Session | Date | Unit | Outcome | Handoff written |
@@ -1921,3 +1932,4 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
 | Handoff (PR #80 re-review) | 2026-12-05 | — | At Rich's request, PR #80 open at `6847cc3` (`CLEAN`, CI green; trailers rewritten out and force-pushed). Wrote `handoffs/SQ7g1-pre-merge-review.md`: a second `/code-review 80` before merge, checked against N45, ruled decisions not re-raised, no fix or merge without Rich. No code | `handoffs/SQ7g1-pre-merge-review.md` (gate: PR #80 open and `CLEAN`) |
 | PR #80 re-review | 2026-12-06 | SQ7g1 | Gate checked (#80 at `0c19232`, `CLEAN`, CI green). `/code-review 80` at the default level: N45's fixes hold, no new important defect; two gaps already ruled to SQ10 and SQ7g5, four nits. Validation green. Juval on nits 1, 2, 4 and Eric on nit 3 (subagents, by the skills' steps); Eric's final vocabulary pass skipped at Rich's request. #80 merged (`45d5e7a`) before the fixes, so they're built in a follow-up PR from `main`: A1, A4 (finding 7 reopened), B (workspace by init plus a one-commit fetch), C and nit-3 wording; rows SQ7i and SQ10 lines. N45 | none. SQ7g2 next (`handoffs/SQ7g-workspace-import.md`; gate: PR #80 merged, and this follow-up merged) |
 | Row and handoff (SQ11) | 2026-12-06 | — | At Rich's request, PR #82 still open, so on the same branch. Row SQ11 and `handoffs/SQ11-fleet-host-layout.md`: `/ask-juval` then `/ask-eric` on the fleet-host's layout for many fleets, from N45's answer on where workspaces land and Rich's note that the host was provisioned for one application before squadra. Facts from the provisioning files, not the VM (deallocated). No code | `handoffs/SQ11-fleet-host-layout.md` (gate: PR #82 merged). SQ7g2 also next; one at a time |
+| N46 (docs) | 2026-12-06 | — | At Rich's request, from claude-skills T2-prep (Part B), after PR #82 merged (`1974f9d`). Added Eric's Vertical note to GLOSSARY.md and N46. No code | none |
