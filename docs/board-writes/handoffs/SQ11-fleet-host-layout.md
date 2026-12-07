@@ -4,11 +4,21 @@ Rich starts a fresh `claude` session in `~/Code/squadra` and gives it this file.
 The session runs `/ask-juval`, then `/ask-eric`, records both, and asks Rich to
 rule. It builds nothing.
 
-Gate: PR #82 (the follow-up to #80, which carries this file) merged on squadra
-`main`, and no other board-writes unit in flight. Fetch first, then
-fast-forward the `feat/board-writes` worktree (`.claude/worktrees/board-writes`)
-to `origin/main`. If it can't fast-forward, stop and tell Rich. Before SQ7g2 or
-after it doesn't matter, but not alongside it (one board-writes PR at a time).
+Gate: the PR that updated this handoff merged on squadra `main`, on top of
+PR #82 (the follow-up to #80, which added this file, `1974f9d`) and PR #81
+(`docs/vertical-note`, `c9e9e29`), and no other board-writes unit in flight.
+Fetch first, then fast-forward the `feat/board-writes` worktree
+(`.claude/worktrees/board-writes`) and the main checkout to `origin/main`. If
+either can't fast-forward, stop and tell Rich. Before SQ7g2 or after it doesn't
+matter, but not alongside it (one board-writes PR at a time).
+
+PR #81 merged after this file was first written. It has nothing to do with the
+fleet-host: it adds Eric's note under _Vertical_ in `GLOSSARY.md` and ledger
+N46 (from claude-skills T2-D9). Two consequences here: the ledger's last note is
+now N46, so this session's ruling note is **N47**; and the session-log row
+"N46 (docs)" now follows "Row and handoff (SQ11)", so add this session's row
+after it. The dependabot PRs (#13, #14) are not board-writes units and don't
+block the gate.
 
 ## Context
 
@@ -109,7 +119,7 @@ Read only these:
    facts, plus Juval's layout as the material to name.
 5. **Put the decisions to Rich one at a time**, smallest first. Fill in the
    Choice of both session files with his words.
-6. **Record.** Add a ledger note (the next N) with the rulings, update row
+6. **Record.** Add ledger note N47 (N46 is #81's Vertical note) with the rulings, update row
    SQ11 and any row the rulings touch (SQ7i, SQ7c, SQ7h, SQ10), and add build
    rows if a build follows. Add a session-log row. Commit on
    `feat/board-writes` with type-prefixed subjects and no Claude trailers, push,
