@@ -97,7 +97,7 @@ built-in defaults  <  squadra.toml  <  FLEET_* env  <  CLI flag
 | `[board.github].repository` / `.project_owner` / `.project_number` | — | **REQUIRED for `github`**, ignored otherwise: the `owner/name` repository whose issues are the board's items, and the owner and number of the Projects v2 board holding their `Status`. Auth is `gh`'s own. A missing key fails loading, naming it. |
 | `[board.states].queued` / `.active` / `.done` / `.withdrawn` | — | Lists of the board's *native* state names mapped onto the neutral `Lifecycle` buckets (many-native→one-neutral allowed; a native name in two buckets is refused). **REQUIRED** unless the provider is ADO-Basic, which defaults to `["To Do"]` / `["Doing"]` / `["Done"]`. GitHub/GitLab statuses are user-defined, so they must be declared. On GitHub a native state is computed: `closed:completed` / `closed:not_planned` / `closed:duplicate` / `closed:` once the issue is closed (closure wins over Status), else the project Status option name; `squadra init --provider github` scaffolds the default map and [ADR-0006](docs/adr/adr-0006-github-native-state.md) gives the rules. `withdrawn` is optional (ADO-Basic has no such state). Every state on the board must be mapped: an unmapped state fails `validate_config`, it is never defaulted to a bucket. |
 | `[pipeline].branch_template` | `feat/increment-{id}-{slug}` | Increment branch naming. squadra owns the `-a{attempt}` retry suffix (fixed rule, not templated). |
-| `[pipeline].workspace_dir` | `<FLEET_HOME>.workspaces`, beside `FLEET_HOME` | Where each Attempt's workspace is made (created on first use). Absolute. Must not overlap `FLEET_HOME` or `fleet_root`. No env or flag layer. A toml that still sets the retired `worktree_dir` is refused: delete that line. |
+| `[pipeline].workspace_dir` | `<FLEET_HOME>.workspaces`, beside `FLEET_HOME`'s resolved path (a symlinked `FLEET_HOME` puts them beside its target) | Where each Attempt's workspace is made (created on first use). Absolute. Must not overlap `FLEET_HOME` or `fleet_root`. No env or flag layer. A toml that still sets the retired `worktree_dir` is refused: delete that line. |
 | `[pipeline].runner_skill` | `/afk-increment-runner` | Skill the runner wrapper invokes per increment. |
 | `[pipeline].tdd_skill` | `/tdd` | TDD skill name, threaded into the runner prompt. |
 | `[pipeline].qa_skill` | `/qa` | QA skill name, threaded into the runner prompt. |
@@ -122,7 +122,7 @@ done   = ["Done"]
 
 [pipeline]
 branch_template = "feat/increment-{id}-{slug}"
-# workspace_dir = "/abs/path"     # optional; default <FLEET_HOME>.workspaces
+# workspace_dir = "/abs/path"     # optional; default <FLEET_HOME>.workspaces (resolved path)
 runner_skill    = "/afk-increment-runner"
 tdd_skill       = "/tdd"
 qa_skill        = "/qa"
@@ -130,8 +130,8 @@ cleanup_skill   = "/cleanup-merged-branches"
 ```
 
 **Upgrading from before SQ7g:** each Attempt's workspace is now a standalone
-repository in `<FLEET_HOME>.workspaces`, outside `FLEET_HOME`, not a linked
-worktree under `.claude/worktrees`. `squadra init` used to write
+repository in `<FLEET_HOME>.workspaces` (beside `FLEET_HOME`'s resolved path),
+outside `FLEET_HOME`, not a linked worktree under `.claude/worktrees`. `squadra init` used to write
 `worktree_dir = ".claude/worktrees"` into every `squadra.toml`; loading now refuses
 that key, so delete the line (don't rename it). A `status.json` from before SQ7g
 (it has `worktree`, not `workspace`) is refused per item, and the rest of the
@@ -208,7 +208,7 @@ repo's git (`**/.claude/fleet/`).
 | `issue_id` | int | The increment's board work-item id |
 | `runner_id` | str | Unique id of the runner attempt (e.g. `runner-41-a1-…`) |
 | `branch` | str | Increment branch (`feat/increment-<id>-<kebab>`) |
-| `workspace` | str | Absolute host path of the current Attempt's workspace, recorded when the workspace is created. A `status.json` from before SQ7g (with `worktree`) is refused, not mapped |
+| `workspace` | str | Absolute host path of the Attempt's workspace, as `runner-wrap.sh` received it in `FLEET_WORKSPACE`. Written by `squadra increment init` when the runner starts, not at the claim. Nothing runs `runner-wrap.sh` in the contained flow yet, so a contained claim has no `status.json`, and the per-Increment location refusal has nothing to check. The fleet never deletes this path: the exits remove `workspace_dir/<branch>`, and the field is only checked against `workspace_dir`. Branch, workspace and Attempt move to the host's claim record in SQ10. A `status.json` from before SQ7g (with `worktree`) is refused, not mapped |
 | `pr_url` | str \| null | The increment's PR once opened |
 | `phase` | enum | `claiming` → `seams` → `tdd` → `qa` → `parked` → `done` |
 | `parked_state` | enum \| null | `needs-decision`, `qa-ready`, `awaiting-pr-approval`, `failed`, `withdrawn` (set by the fleet only, when it relinquishes a claim; an agent's `outcome.json` cannot declare it) — non-null iff `phase` is `parked` |

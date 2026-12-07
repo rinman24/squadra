@@ -18,8 +18,10 @@
 #
 # Env (required):
 #   FLEET_WORKSPACE                   absolute host path of the Attempt's workspace, the
-#                                     same value compose bind-mounts as /work (the
-#                                     supervisor sets it; this script never derives it)
+#                                     same value compose bind-mounts as /work. Set by
+#                                     whatever launches the runner; nothing does in the
+#                                     contained flow yet (see README upgrade note). This
+#                                     script never derives it
 #
 # Env knobs (optional):
 #   FLEET_HOME                        repo squadra operates on (default: cwd)
