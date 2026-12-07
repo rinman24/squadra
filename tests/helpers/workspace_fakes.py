@@ -58,14 +58,17 @@ class ScriptedGit:
     """A git runner for :class:`squadra.workspace.BundleWorkspaceAccess` with no live git.
 
     Answers ``rev-parse`` with ``base`` (the base commit, and ``HEAD`` once
-    checked out), ``remote`` with ``remotes`` until a ``remote remove``, and
-    exits non-zero for any verb listed in ``fail``. Records every argv.
+    checked out), ``remote`` with ``remotes``, and ``for-each-ref`` with the
+    branch a ``checkout -b`` made plus ``extra_refs``; exits non-zero for any
+    verb listed in ``fail``. Records every argv.
     """
 
     base: str = FAKE_BASE.sha
-    remotes: list[str] = field(default_factory=lambda: ["origin"])
+    remotes: list[str] = field(default_factory=list[str])
+    extra_refs: list[str] = field(default_factory=list[str])
     fail: set[str] = field(default_factory=set[str])
     calls: list[list[str]] = field(default_factory=list[list[str]])
+    _branch: str | None = None
 
     def __call__(self, args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
         """Record ``args``; answer as the scripted repository would."""
@@ -77,10 +80,13 @@ class ScriptedGit:
             return subprocess.CompletedProcess(argv, 1, "", "scripted failure")
         if verb[0] == "rev-parse":
             stdout = self.base + "\n"
-        elif verb[:2] == ("remote", "remove"):
-            self.remotes.remove(verb[2])
+        elif verb[:3] == ("checkout", "--quiet", "-b"):
+            self._branch = verb[3]
         elif verb == ("remote",):
             stdout = "".join(f"{name}\n" for name in self.remotes)
+        elif verb[0] == "for-each-ref":
+            refs: list[str] = [f"refs/heads/{self._branch}"] if self._branch else []
+            stdout = "".join(f"{ref}\n" for ref in [*refs, *self.extra_refs])
         return subprocess.CompletedProcess(argv, 0, stdout, "")
 
     def verbs(self) -> list[tuple[str, ...]]:

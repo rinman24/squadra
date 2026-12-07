@@ -23,7 +23,7 @@ One claim of an Increment and all the work done under it: its branch, workspace,
 _Avoid_: Run (a run is the Runner's session), retry as a noun (Retry stays a verb, as in RetryIncrement)
 
 **Workspace**:
-The git repository an Attempt's agent works in, mounted in its sandbox as `/work`. It lives outside `FLEET_HOME`, never inside it. The fleet makes it at the claim from `FLEET_HOME` at the base commit, with no remotes, and records that base on the host. From then on it belongs to the agent: the host runs no git in it. Its commits reach the fleet only by import into `FLEET_HOME`, where they are verified and pushed. Each Attempt has its own workspace, and the next Attempt starts from a fresh one.
+The git repository an Attempt's agent works in, mounted in its sandbox as `/work`. It lives outside `FLEET_HOME`, never inside it. The fleet makes it at the claim from `FLEET_HOME` at the base commit, with no remotes and no ref but the Attempt's branch, and records that base on the host. From then on it belongs to the agent: the host runs no git in it. Its commits reach the fleet only by import into `FLEET_HOME`, where they are verified and pushed. Each Attempt has its own workspace, and the next Attempt starts from a fresh one.
 _Avoid_: Worktree (a linked worktree shares the fleet home's refs and config, which is exactly what a workspace must not do), clone and checkout (both mean the fleet home's own copy, in `repo.py`), increment workspace (a workspace belongs to one Attempt). Not billet's Workspace: fleet docs call that a berth.
 
 **Withdrawn**:

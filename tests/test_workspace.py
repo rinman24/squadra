@@ -88,9 +88,7 @@ def test_read_base_refuses_output_that_is_not_an_object_name(tmp_path: Path) -> 
     assert _access(tmp_path, ScriptedGit(base="not-a-sha")).read_base("main") is None
 
 
-def test_create_clones_without_hardlinks_then_branches_at_base_and_drops_remotes(
-    tmp_path: Path,
-) -> None:
+def test_create_inits_then_fetches_only_the_base_and_branches_at_it(tmp_path: Path) -> None:
     home: Path = tmp_path / "home"
     workspace: Path = tmp_path / "home.workspaces" / "feat+increment-9-x-a1"
     git = ScriptedGit()
@@ -98,16 +96,75 @@ def test_create_clones_without_hardlinks_then_branches_at_base_and_drops_remotes
     assert result == WorkspaceCreateResult(created=True, branch=_BRANCH)
     assert workspace.parent.is_dir()  # workspace_dir is made on first use
     assert git.verbs() == [
-        ("clone", "--quiet", "--no-hardlinks", "--no-checkout", "--", str(home), str(workspace)),
+        ("init", "--quiet", "--", str(workspace)),
+        (
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--",
+            str(home),
+            FAKE_BASE.sha,
+        ),
         ("checkout", "--quiet", "-b", _BRANCH, FAKE_BASE.sha),
         ("remote",),
-        ("remote", "remove", "origin"),
-        ("remote",),
+        ("for-each-ref", "--format=%(refname)"),
         ("rev-parse", "HEAD"),
     ]
-    # The clone runs from FLEET_HOME; only the pre-launch steps run in the workspace.
-    assert _guarded_at(git.calls[0], home)
+    # init names its directory; every later step runs in the workspace, and none
+    # adds a remote, so there is nothing to strip.
+    assert "-C" not in git.calls[0]
     assert all(_guarded_at(call, workspace) for call in git.calls[1:])
+
+
+@pytest.mark.parametrize(
+    ("remotes", "extra_refs"),
+    [(["origin"], []), ([], ["refs/heads/main"]), ([], ["refs/tags/v1"])],
+)
+def test_create_fails_closed_on_any_remote_or_ref_but_the_branch(
+    tmp_path: Path, remotes: list[str], extra_refs: list[str]
+) -> None:
+    # Juval (ledger N45): FLEET_HOME's local branches and tags are a human's
+    # state; any of them in the workspace fails the create.
+    workspace: Path = tmp_path / "ws"
+    git = ScriptedGit(remotes=remotes, extra_refs=extra_refs)
+    git_run = git.__call__
+
+    def run_and_make(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+        completed = git_run(args)
+        if "init" in args:
+            workspace.mkdir()
+        return completed
+
+    access = BundleWorkspaceAccess(
+        fleet_home=tmp_path, run=run_and_make, credential=_ssh_credential
+    )
+    assert access.create(_BRANCH, workspace, FAKE_BASE).created is False
+    assert not workspace.exists()
+
+
+def test_create_fails_closed_without_removing_a_path_it_cannot_see(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A1 (Juval, ledger N45): an unsearchable workspace_dir raises from the
+    # existence probe; the create reports not-created, runs no git and removes
+    # nothing (the path may be someone else's).
+    workspace: Path = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "keep").write_text("x")
+    real_exists = Path.exists
+
+    def exists(self: Path) -> bool:
+        if self == workspace:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", exists)
+    git = ScriptedGit()
+    assert _access(tmp_path, git).create(_BRANCH, workspace, FAKE_BASE).created is False
+    monkeypatch.undo()
+    assert git.calls == []
+    assert (workspace / "keep").read_text() == "x"
 
 
 def test_create_refuses_an_existing_path(tmp_path: Path) -> None:
@@ -120,7 +177,7 @@ def test_create_refuses_an_existing_path(tmp_path: Path) -> None:
     assert (workspace / "keep").read_text() == "x"
 
 
-@pytest.mark.parametrize("verb", ["clone", "checkout", "remote"])
+@pytest.mark.parametrize("verb", ["init", "fetch", "checkout", "remote", "for-each-ref"])
 def test_a_failed_step_creates_nothing(tmp_path: Path, verb: str) -> None:
     workspace: Path = tmp_path / "ws"
     git = ScriptedGit(fail={verb})
@@ -128,8 +185,8 @@ def test_a_failed_step_creates_nothing(tmp_path: Path, verb: str) -> None:
 
     def run_and_make(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
         completed = original_run(args)
-        if "clone" in args and completed.returncode == 0:
-            workspace.mkdir()  # what a real clone leaves behind
+        if "init" in args and completed.returncode == 0:
+            workspace.mkdir()  # what a real init leaves behind
         return completed
 
     access = BundleWorkspaceAccess(

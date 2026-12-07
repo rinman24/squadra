@@ -3,8 +3,9 @@
 The agent's sandbox bind-mounts only the Attempt's workspace as ``/work``
 (app-backend's ``.squadra/compose.yaml``: ``${FLEET_WORKTREE:-..}:/work``; squadra
 sets ``FLEET_WORKSPACE`` from SQ7g). Since SQ7g1 the workspace is a standalone
-repository: a ``--no-hardlinks`` clone of ``FLEET_HOME`` at the Attempt's base
-commit, with no remotes, living outside ``FLEET_HOME`` in ``<FLEET_HOME>.workspaces``.
+repository holding only the Attempt's base commit and its history (``init``, then
+a fetch of that one commit from ``FLEET_HOME``), on its branch, with no remotes
+and no other ref, living outside ``FLEET_HOME`` in ``<FLEET_HOME>.workspaces``.
 Each test acts, as the agent, only on files inside the workspace, then looks at
 ``FLEET_HOME`` or runs a host-side git op as the supervisor builds it. Real git,
 local bare repos and a loopback listener only; no network, no container.
@@ -164,13 +165,44 @@ def test_no_file_in_the_workspace_shares_an_inode_with_fleet_home(tmp_path: Path
 
 
 def test_control_a_plain_local_clone_does_share_inodes(tmp_path: Path) -> None:
-    # Control for test 4 (handoff fact 1): without --no-hardlinks, git hardlinks
+    # Control for test 4 (handoff fact 1): a plain local clone hardlinks
     # FLEET_HOME's object files, so test 4 can fail for the right reason.
     home, _, _, _ = _fleet(tmp_path)
     _git("-C", str(home), "gc", "-q")
     plain: Path = tmp_path / "plain"
     _git("clone", "-q", str(home), str(plain))
     assert not _inodes(plain / ".git").isdisjoint(_inodes(home / ".git"))
+
+
+def test_nothing_of_fleet_home_but_the_base_reaches_the_workspace(tmp_path: Path) -> None:
+    # Juval's discriminating test (ledger N45, PR #80's second review): FLEET_HOME's
+    # local main holds an unpushed commit on top of the base, plus a tag. The
+    # workspace holds only the Attempt's branch, and not even the unpushed
+    # commit's object, which SQ7g2's verification could not tell from the agent's.
+    origin: Path = tmp_path / "origin.git"
+    home: Path = tmp_path / "home"
+    _git("init", "-q", "--bare", "-b", "main", str(origin))
+    _git("init", "-q", "-b", "main", str(home))
+    (home / "app.txt").write_text("app\n")
+    _git("-C", str(home), "add", "app.txt")
+    _git("-C", str(home), "commit", "-q", "-m", "app")
+    _git("-C", str(home), "remote", "add", "origin", str(origin))
+    _git("-C", str(home), "push", "-q", "origin", "main")
+    _git("-C", str(home), "tag", "v1")
+    (home / "unpushed.txt").write_text("a human's work\n")
+    _git("-C", str(home), "add", "unpushed.txt")
+    _git("-C", str(home), "commit", "-q", "-m", "unpushed")
+    ahead: str = _out("-C", str(home), "rev-parse", "HEAD")
+    access = BundleWorkspaceAccess(home, credential=lambda: _LOCAL)
+    base: BaseCommit | None = access.fetch_base("main")
+    assert base is not None and base.sha != ahead
+    workspace: Path = default_workspace_dir(FleetHome(home)) / _BRANCH.replace("/", "+")
+    assert access.create(_BRANCH, workspace, base).created
+
+    assert _out("for-each-ref", "--format=%(refname)", cwd=workspace) == f"refs/heads/{_BRANCH}"
+    assert _git("cat-file", "-e", ahead, cwd=workspace).returncode != 0
+    assert not (workspace / ".git" / "FETCH_HEAD").exists()
+    assert _inodes(workspace).isdisjoint(_inodes(home / ".git"))
 
 
 def test_no_listing_of_fleet_home_or_fleet_root_shows_the_workspace(tmp_path: Path) -> None:
