@@ -56,6 +56,10 @@ Under ~100K tokens per session, hard ceiling 120K, one unit per session.
 | SQ9 | SQ8b's finding (N32): `squadra board queue --body-file PATH` read the file in text mode, whose universal newlines turned `\r\n` into `\n`, so a CRLF body was not passed exactly as given (N19) and a planner's own CRLF body would then meet an A3 or N14 refusal. Read the bytes and decode UTF-8 (shared with `partial-items --requests-file`); a body file that is not UTF-8 is exit 2 like any unreadable `--body-file`, not a traceback. Stdin already kept `\r\n` | — (SQ8b) | SQ8 | done (PR #63); N33 |
 | SQ10 | The in-container runner's wiring: the agent service's command runs the runner, which until now nothing does (N44's fact 7). No design yet; this row collects what's ruled to land in it or before it (N45, Juval, adopted 2026-12-05). (1) The host's claim record is the only source of any value that names a host path, a ref or a counter: branch, workspace and Attempt number live in a record the host writes at claim, beside `claimed-at` and `base-commit`; `status.json` carries only the run's reports (phase, heartbeat, `parked_state`, `last_error`) and is validated like `outcome.json`, never a path to delete or a counter to trust. (2) Every per-Attempt fact (issue id, branch, attempt, workspace) reaches the runner through one channel, not one through the consumer's compose `environment:` (N45, finding 2). (3) Juval's test, before the wiring: one claimed item with `branch: ".."`, a workspace outside `workspace_dir`, `attempt: 0` and an unparseable compose file, among ten awaiting finalize; nothing outside its host-recorded workspace is touched, only it is parked, its project is torn down by name, the other ten finalize. (4) Entry condition, on the fleet-host (no Docker on Rich's Mac): launch a project, break and then delete its compose file, call `teardown(project)` from the tick's working directory, and confirm with docker queries that don't go through compose that no containers, networks or volumes remain for the project, each checked separately. If it fails, SQ7h's host-held copy or label filters go behind the same verb. (5) Whether the host can remove what the agent's uid writes (root-owned files under `/work`; N45, finding 4). (6) N43's (d), the bundle checkpoint, on its trigger. (7) Eric (N45, second review): add *Claim record* to GLOSSARY (host-written at claim: `claimed-at`, `base-commit`, branch, workspace, Attempt), and reserve "recorded" for it; re-point the traversal check at the claim record's branch | — (N43, N44, N45) | SQ7g2 and SQ7g5; SQ7g2 also before the first live run | todo; row added by N45 (the wiring had none, N43). No handoff |
 | SQ11 | The fleet-host's layout, now that it may host many fleets (Rich, 2026-12-06: provisioned "a long time ago, before squadra", for one application, gswa-backend, called `app-backend` in squadra's docs; squadra "may be working across many repos and projects at a time"). As provisioned: `FLEET_HOME=/opt/squadra/app-backend`, `/opt/squadra` an ordinary directory cloud-init creates and hands to `azureuser`, no data disk, mount or symlink, app-backend cloned in place by the first `fleet-tick`, the default workspaces at `/opt/squadra/app-backend.workspaces` on the OS disk (N45, second review, C). One `fleet-host.env` naming one fleet, one venv and one `PINNED_VERSION` for the host, though the units are already per fleet (SQ5g, SQ5g2). `/ask-juval` on the layout (per-fleet vs host-wide, a data disk, what changes in squadra vs provisioning, and when), then `/ask-eric` on its names; Rich rules; ledger, rows and build rows follow. No code, no VM start | — (N34–N36, N42, N45) | PR #82 merged; not alongside another board-writes unit | todo; added at Rich's request 2026-12-06. `handoffs/SQ11-fleet-host-layout.md` |
+| SQ12 | Glossary and ADR-0007 for N47, before any code. GLOSSARY.md: Eric's entries Host, Holder, Claim, Fleet lease and Rehost; the Attempt amendment (charged = ran and failed; declined and rolled-back claims are not Attempts; the five endings); Relinquish's three fixes; "claim budget" and "attempt budget" in full. ADR-0007, parallel hosts (i′): one host at a time through the fleet lease, the contract, the closed ending set and the records that are not endings, the charge rule, the must-do and must-not lists, deferral (ii) with its triggers, (iii) deferred indefinitely. `/domain-modeling` for the glossary, Eric reviews. No code | — (N47) | N47 | todo |
+| SQ13 | Credential, per N47 and claude-skills T2-D13. (a) No fallback to `gh`'s own login: a fleet with no configured credential refuses to start. (b) Strip `GH_TOKEN` and any GitHub credential from the environment `compose up` gets (`sandbox.py:158-164`). (c) The credential Utility `token(repository) -> (token, expires_at)`, with a static and an App-minted implementation. (d) README Install, one line: create an agent PR author for your trust domain before installing. (a) and (b) come before the first run on any machine logged in to `gh` as `rinman24` | — (N47) | N47 | todo |
+| SQ14 | The claim contract (i′), per N47: must-do items 1–7; the charged count and `AttemptBudgetExhausted`; endings name Attempt n; Escalated's cause; `Escalated.cap` → `attempt_budget`; the property test. Answer Juval's conditional-write question before the lease record's format is frozen | — (N47) | SQ12 | todo |
+| SQ15 | `squadra init --check` must not write: check without scaffolding, or report the missing files (N47 finding) | — (N47) | — | todo |
 
 ## Notes from squadra sessions
 
@@ -1880,6 +1884,123 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
   GLOSSARY-SETTLED row changes; Increment's row (settled 2026-10-06) still
   holds.
 
+- N47 (claude-skills T2-auth and T2-auth-record, 2026-12-07): **parallel
+  hosts ruled (i′); the claim becomes one board verb; the attempt budget
+  counts failures; one agent PR author per trust domain.** Rich ruled on
+  2026-12-07 and adopted each advisor text as written. Sources, in
+  board-knowledge `sessions/`: `2026-12-07-juval-parallel-hosts-claim-contract.md`
+  (sections 3 and 4), `2026-12-07-eric-claim-lease-rehost-terms.md`,
+  `2026-12-07-juval-escalated-charged-attempt-budget.md`,
+  `2026-12-07-eric-agent-pr-author-naming.md` and
+  `2026-12-06-juval-github-app-host-switching.md`. No code in this note;
+  rows SQ12–SQ15 carry the work.
+  - Code facts at `9030cf3` (claude-skills T2-auth). The tick model is
+    unchanged (oneshot per tick). A claim is Status → ACTIVE, label
+    `<prefix>claimed`, then a `Claimed` comment (`supervisor.py:1075-1138`).
+    There is no atomic claim, so two hosts on one fleet double-claim. Host B
+    relinquishes A's withdrawn items (`engines.py:400-401`) and finalizes
+    A's done items as attempt 1 (`supervisor.py:740-744`). Branch names
+    collide. `install-units` checks the local host only.
+  - The ruling (Juval's section 4, with Eric's five renames: `release` →
+    `end_claim`, move → rehost, host lock → fleet lease, `Lost` → `HeldBy`,
+    "trust domain" always in full). A fleet runs on exactly one host at a
+    time. A fleet lease on the board enforces this, and a named operation,
+    rehost, transfers it. The claim of an Increment is a single board verb,
+    `claim(increment, holder) -> Claimed | HeldBy(other_holder) |
+    AttemptBudgetExhausted`. Its holder is (fleet name, host id), and the
+    attempt number is derived from the board. An Engine acts only on
+    increments whose claim's holder is this host's holder of this fleet.
+    FLEET_MAX_RUNNERS is per holder: this fleet's runner cap on this host.
+    The board is the only shared state; fleet_root is a host cache.
+    Deferred: (ii), one fleet on several hosts with a lease per item, built
+    behind `claim` with no contract reopened. Triggers: the oldest queued
+    item waits for a sustained period while the host is at its runner cap
+    and saturated, a larger host has been priced and ruled out, and the
+    wait is not explained by pending PR approvals or by the GitHub API
+    budget; or items at the same time need capabilities no single host
+    provides. Deferred indefinitely: (iii), several fleets on one
+    repository. N34 (A′) and SQ5g2 stand; (iii) is considered only for a
+    named case that needs two concurrent configurations on one repository
+    and that (ii) with routing can't serve.
+  - The contract, on the board ResourceAccess: `claim(increment, holder)`;
+    `end_claim(increment, holder, ending)`; `holder_of(increment) -> Holder
+    | None`; `hold_fleet(holder) -> Held | HeldBy(other, last_renewed)`;
+    `surrender_fleet(holder)`. The parameter is `ending`, not `reason`
+    (`RolledBack.reason` is free text). The endings are a closed set:
+    Finalized, Reaped, Escalated, Relinquished, Rehosted. The `Claimed`
+    comment record (`domain.py:184`) gains `holder` and `attempt`, and
+    `claim` returns it: one class, not two. A rolled-back claim is undone,
+    not ended: it starts no Attempt, and its number is claimed again. The
+    host id is configured once per host (for example in
+    `~/.config/squadra/`), never in `squadra.toml`, and is stamped into
+    fleet_root as a check. A rehost ends A's fleet lease and revokes A's
+    live key in one operation: at most one live key per host id.
+  - The attempt budget (Juval, names by Eric). An Attempt is charged to the
+    attempt budget if and only if it ran and ended in failure (Reaped or
+    Escalated). The charged count is the number of distinct Attempt numbers
+    whose ending is Reaped or Escalated, derived from the board. The budget
+    is compared with the charged count, never with the attempt number,
+    because a rehost advances the number without a charge. A claim the
+    fleet declines because the attempt budget is exhausted is not an
+    Attempt: it writes `AttemptBudgetExhausted(charged, attempt_budget)`,
+    which names no Attempt, and no ending. The records that are not endings
+    are Claimed, RolledBack and AttemptBudgetExhausted. Every ending names
+    the Attempt that ended, n, never n + 1 (today `EscalateExhausted`
+    writes n + 1). Escalated carries a cause, exhausted or egress-denied;
+    both are charged. A fresh budget for a reopened egress-denied item
+    would be a separate ruling. Property test: for every history with no
+    Rehosted ending, the board-derived charged count equals today's
+    `status.attempt` at every claim and every failure decision.
+  - Must do now (SQ14), Juval's items in Eric's words. (1) The claim is one
+    adapter verb; the supervisor stops calling set_state, add_tag or
+    add_comment to claim, and the `HeldBy` stand-down comes before
+    `sandbox.launch`. (2) Every Claimed record names its holder. (3) The
+    attempt number and the charged count come from the board. (4) An
+    Engine acts only on its holder's increments: the relinquish, finalize
+    and reap branches, the PROVISIONING classification and cap counting
+    (`supervisor.py:1215-1217`). An item with another holder is foreign
+    and left alone. (5) The fleet lease is a lease record (scope, holder,
+    acquired_at, renewed_at), with scope fleet only for now. (6) A rehost
+    re-stamps the holder on the items it hands over through `end_claim`
+    and `claim`, never through direct writes. (7) The README defines
+    FLEET_MAX_RUNNERS per holder.
+  - Must not do now. Put the host into the fleet name, tag prefix, compose
+    project or branch template. Write "one host at a time" into the Fleet
+    glossary entry (it goes in ADR-0007). Infer ownership from "has my tag
+    and is ACTIVE" (`engines.py:400-401, 457-461, 510-514`). Make a rehost
+    depend on copying fleet_root. Build item-scope leases, per-tick
+    renewal, expiry-based takeover of foreign items, a host registry or
+    cross-host reaping. Pick the arbitration mechanism in the Manager.
+  - Open, for SQ14 before the lease record's format is frozen (Juval): can
+    an App installation token make a conditional write on GitHub (a
+    Projects v2 field, a label or an issue comment) that fails when the
+    current value isn't the expected one? Yes: one conditional write per
+    lease. No: a server-ordered tie-break (the earliest Claimed record
+    wins) after a settling read-back, and the `HeldBy` stand-down is
+    needed now even for the fleet lease.
+  - PR-stage Attempts stay undecided until SQ7g2 designs the
+    review-response path. Juval's two cases are in his section 3.
+  - Agent PR author (claude-skills T2-D13). Each trust domain (the owner of
+    a repository and its board) has its own agent PR author: an App for an
+    org, a machine user, or the user's own account with a PAT. A host
+    holds credentials for one trust domain, and each host has its own
+    credential. squadra gets its token from a credential Utility and never
+    falls back to `gh`'s own login. The term enters this glossary only if
+    squadra's code names it.
+  - Glossary and ADR before code (SQ12). New entries: Host, Holder, Claim,
+    Fleet lease, Rehost (Eric's drafts). Attempt amended with Juval's text
+    and Eric's "declined". Relinquish fixed: "removes the Attempt's
+    workspace"; "(carries a claim whose holder is this fleet on this
+    host)"; "ends the claim last (`end_claim`, Relinquished)". Fleet stays
+    as it is. "Claim budget" (`cap - inflight`) and "attempt budget" are
+    always written in full, never "budget". `Escalated`'s "retry budget"
+    (`domain.py:225`) becomes "attempt budget", and `Escalated.cap` becomes
+    `attempt_budget` (code, SQ14).
+  - Finding: `squadra init --check` writes `runner-skill.md` and
+    `cleanup-skill.md` when they are missing, because `_cmd_init` scaffolds
+    (`cli.py:231`) before it checks (`cli.py:243`). The README says the
+    check writes nothing. A check shouldn't write (SQ15).
+
 ## Session log
 
 | Session | Date | Unit | Outcome | Handoff written |
@@ -1933,3 +2054,4 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
 | PR #80 re-review | 2026-12-06 | SQ7g1 | Gate checked (#80 at `0c19232`, `CLEAN`, CI green). `/code-review 80` at the default level: N45's fixes hold, no new important defect; two gaps already ruled to SQ10 and SQ7g5, four nits. Validation green. Juval on nits 1, 2, 4 and Eric on nit 3 (subagents, by the skills' steps); Eric's final vocabulary pass skipped at Rich's request. #80 merged (`45d5e7a`) before the fixes, so they're built in a follow-up PR from `main`: A1, A4 (finding 7 reopened), B (workspace by init plus a one-commit fetch), C and nit-3 wording; rows SQ7i and SQ10 lines. N45 | none. SQ7g2 next (`handoffs/SQ7g-workspace-import.md`; gate: PR #80 merged, and this follow-up merged) |
 | Row and handoff (SQ11) | 2026-12-06 | — | At Rich's request, PR #82 still open, so on the same branch. Row SQ11 and `handoffs/SQ11-fleet-host-layout.md`: `/ask-juval` then `/ask-eric` on the fleet-host's layout for many fleets, from N45's answer on where workspaces land and Rich's note that the host was provisioned for one application before squadra. Facts from the provisioning files, not the VM (deallocated). No code | `handoffs/SQ11-fleet-host-layout.md` (gate: PR #82 merged). SQ7g2 also next; one at a time |
 | N46 (docs) | 2026-12-06 | — | At Rich's request, from claude-skills T2-prep (Part B), after PR #82 merged (`1974f9d`). Added Eric's Vertical note to GLOSSARY.md and N46. No code | none |
+| N47 (docs) | 2026-12-07 | — | From claude-skills T2-auth-record. Recorded the parallel-hosts ruling (i′), the claim contract, the attempt-budget charge rule and the agent PR author as N47, with rows SQ12–SQ15. No code | none |
