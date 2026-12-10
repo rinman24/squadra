@@ -4,8 +4,11 @@ Rich starts a fresh `claude` session in `~/Code/squadra` and gives it this file.
 The session runs `/ask-juval`, then `/ask-eric`, records both, and asks Rich to
 rule. It builds nothing.
 
-Gate: the PR that refreshed this handoff for N47 merged on squadra `main`, on
-top of PR #84 (`92d51c3`, N47), and no other board-writes unit in flight.
+Gate: the ledger-sync session (`handoffs/SQ11-pre-ledger-sync.md`) done and
+its PRs merged, on squadra `main` after PR #84 (`92d51c3`, N47), and no other
+board-writes unit in flight. If that session changed anything this handoff
+relies on (a row, a note number, a fact), it updated this file; read its
+session-log row "Ledger sync (claude-skills)" first.
 Fetch first, then fast-forward the `feat/board-writes` worktree
 (`.claude/worktrees/board-writes`) and the main checkout to `origin/main`. If
 either can't fast-forward, stop and tell Rich. Not alongside SQ7g2 or SQ12–SQ15
@@ -22,8 +25,9 @@ either can't fast-forward, stop and tell Rich. Not alongside SQ7g2 or SQ12–SQ1
   of this session's question; see facts 8–12. **N47 is ruled: don't reopen
   it.** Ask the advisors what the layout should be given it.
 
-So this session's ruling note is **N48**, and its session-log row goes after
-"N47 (docs)", the last row. The dependabot PRs (#13, #14) are not board-writes
+So this session's ruling note is the next free one: **N48**, or **N49** if the
+ledger-sync session took N48 (its session-log row says). Its session-log row
+goes after the last row. The dependabot PRs (#13, #14) are not board-writes
 units and don't block the gate.
 
 ## Context
@@ -156,7 +160,8 @@ From N47 (ruled 2026-12-07; quoted from the ledger, verify against it):
    SQ12)?" Pass the same facts, plus Juval's layout as the material to name.
 5. **Put the decisions to Rich one at a time**, smallest first. Fill in the
    Choice of both session files with his words.
-6. **Record.** Add ledger note N48 (N47 is the parallel-hosts ruling) with
+6. **Record.** Add the next free ledger note (N48, or N49 after the
+   ledger-sync session took N48; N47 is the parallel-hosts ruling) with
    the rulings, update row SQ11 and any row the rulings touch (SQ7i, SQ7c,
    SQ7h, SQ10, SQ12–SQ14), and add build rows if a build follows. Add a session-log row. Commit on
    `feat/board-writes` with type-prefixed subjects and no Claude trailers, push,
