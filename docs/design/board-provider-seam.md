@@ -143,7 +143,8 @@ built-in defaults  <  squadra.toml  <  FLEET_* env  <  CLI flag
 provider         = "ado"          # ado | github | gitlab   (REQUIRED)
 base_branch      = "main"
 tag_prefix       = "fleet:"
-parent_scope_ids = [105]          # optional; empty = whole project (was FLEET_EPIC_IDS)
+claim_scope      = "parents"      # REQUIRED: parents | whole-board (WSQ1; no default)
+parent_scope_ids = [105]          # the parents claimed under; empty iff whole-board (was FLEET_EPIC_IDS)
 
 [board.states]                    # REQUIRED unless provider is ADO-Basic; many-native→one allowed
 queued = ["To Do"]

@@ -3,7 +3,8 @@
 Frozen by SQ2 (2026-10-09), amended by SQ2c (2026-10-09) to Rich's N7 and N8
 ruling, which reopens DB-D1/DB-D4, by SQ5e (2026-10-27) with the `scope`
 read (claude-skills DB-D12), and by SQ8 (2026-10-27) with the `partial-items`
-read (claude-skills DB-D13, ledger N31). Rulings: claude-skills DB-D1–DB-D5. Layering:
+read (claude-skills DB-D13, ledger N31). Rulings: claude-skills DB-D1–DB-D5,
+with SQ2c's amendment recorded as DB-D10. Layering:
 [ADR-0005](../adr/adr-0005-increment-verbs.md). Code: `squadra.increments`.
 
 ## The contract
@@ -92,10 +93,11 @@ squadra board partial-items --requests-file PATH|-
   - `queue` → `{"item_id": 123}`
   - `withdraw` → `{"item_id": 123, "lifecycle": "withdrawn"}`
   - `origins` → `{"A:I1": {"item_id": 123, "parent": 200, "lifecycle": "queued", "in_claim_scope": true}, ...}`.
+    `parent` is `null` for an item unparented by hand after it was queued.
     Partial items are not in it; `origins` writes one stderr line per partial
     item, naming its item id and Origin, and still exits `0`. A partial item
     whose row was withdrawn before a retry finished it stays on the board for
-    good, and this line is the only place it shows. Both halves come from one
+    good; this line and `partial-items` are where it shows. Both halves come from one
     board read, `IncrementBoard.increments_and_partial_items()` (ledger N18).
   - `scope` → `{"parent": 200, "in_claim_scope": false}`. A read: it exits `0`
     whether the parent is in scope or not, runs `validate_config()` first like
