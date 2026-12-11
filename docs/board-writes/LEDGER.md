@@ -1339,6 +1339,12 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
     repo's CI. Who runs the diff isn't ruled.
   No row: the build is unscheduled (claude-skills ledger, Rich's queue,
   "Added S16").
+  - Since (ledger sync, 2026-12-11): claude-skills DB-D23 rules who runs
+    the diff (T2c proves the conformance check on fixtures, so squadra is
+    off T2c's critical path), and claude-skills' T2 schedules the build
+    (`docs/t2-decomposition/LEDGER.md`). DB-D21 also names an exception
+    this note leaves out: a vertical increment ahead of the pulses for a
+    subsystem whose decomposition hasn't been exercised. Read DB-D21 for it.
 - N40 (SQ7e, Juval's gh `erase` check and Rich's N37 rulings 2–3): **a
   rejected `GH_TOKEN` doesn't log gh out.**
   - **Source.** gh 2.101.0 (Rich's Mac; tag `v2.101.0`, commit `0cf1092`),
@@ -2053,6 +2059,6 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
 | Handoff (PR #80 re-review) | 2026-12-05 | — | At Rich's request, PR #80 open at `6847cc3` (`CLEAN`, CI green; trailers rewritten out and force-pushed). Wrote `handoffs/SQ7g1-pre-merge-review.md`: a second `/code-review 80` before merge, checked against N45, ruled decisions not re-raised, no fix or merge without Rich. No code | `handoffs/SQ7g1-pre-merge-review.md` (gate: PR #80 open and `CLEAN`) |
 | PR #80 re-review | 2026-12-06 | SQ7g1 | Gate checked (#80 at `0c19232`, `CLEAN`, CI green). `/code-review 80` at the default level: N45's fixes hold, no new important defect; two gaps already ruled to SQ10 and SQ7g5, four nits. Validation green. Juval on nits 1, 2, 4 and Eric on nit 3 (subagents, by the skills' steps); Eric's final vocabulary pass skipped at Rich's request. #80 merged (`45d5e7a`) before the fixes, so they're built in a follow-up PR from `main`: A1, A4 (finding 7 reopened), B (workspace by init plus a one-commit fetch), C and nit-3 wording; rows SQ7i and SQ10 lines. N45 | none. SQ7g2 next (`handoffs/SQ7g-workspace-import.md`; gate: PR #80 merged, and this follow-up merged) |
 | Row and handoff (SQ11) | 2026-12-06 | — | At Rich's request, PR #82 still open, so on the same branch. Row SQ11 and `handoffs/SQ11-fleet-host-layout.md`: `/ask-juval` then `/ask-eric` on the fleet-host's layout for many fleets, from N45's answer on where workspaces land and Rich's note that the host was provisioned for one application before squadra. Facts from the provisioning files, not the VM (deallocated). No code | `handoffs/SQ11-fleet-host-layout.md` (gate: PR #82 merged). SQ7g2 also next; one at a time |
-| N46 (docs) | 2026-12-06 | — | At Rich's request, from claude-skills T2-prep (Part B), after PR #82 merged (`1974f9d`). Added Eric's Vertical note to GLOSSARY.md and N46. No code | none |
-| N47 (docs) | 2026-12-07 | — | From claude-skills T2-auth-record. Recorded the parallel-hosts ruling (i′), the claim contract, the attempt-budget charge rule and the agent PR author as N47, with rows SQ12–SQ15. No code | none |
+| N46 (docs) | 2026-12-06 | — | At Rich's request, from claude-skills T2-prep (Part B), after PR #82 merged (`1974f9d`). Added Eric's Vertical note to GLOSSARY.md and N46. No code. Merged as PR #81 (`c9e9e29`) | none |
+| N47 (docs) | 2026-12-07 | — | From claude-skills T2-auth-record. Recorded the parallel-hosts ruling (i′), the claim contract, the attempt-budget charge rule and the agent PR author as N47, with rows SQ12–SQ15. No code. Merged as PR #84 (`92d51c3`) | none |
 | Handoff (ledger sync) | 2026-12-10 | — | At Rich's request, after PR #85 merged (`44d4be1`). Wrote `handoffs/SQ11-pre-ledger-sync.md`: a session before SQ11 that audits squadra's ledger, `verb-contract.md` and glossary against claude-skills' design-to-board, t2-decomposition and wayfinder-port ledgers, its glossary map and its `squadra` call sites (cross-references, statuses and gates, rulings on both sides, contract against code, vocabulary, numbering, open asks), reports to Rich and fixes only what he approves. SQ11's gate and note number now follow it. No code | `handoffs/SQ11-pre-ledger-sync.md` (gate: this PR merged), then `handoffs/SQ11-fleet-host-layout.md` |
