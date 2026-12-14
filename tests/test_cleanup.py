@@ -283,3 +283,33 @@ def test_finalize_makes_no_llm_call() -> None:
     cleanup.finalize(1, Path("/ws/x"), "x")
     assert all(call[0] in ("git", "docker") for call in runner.calls)
     assert not any("claude" in token for call in runner.calls for token in call)
+
+
+def test_retire_quarantine_ref_deletes_only_that_attempts_ref() -> None:
+    # The claim's retire: one guarded `update-ref -d` of (item, attempt), no listing.
+    runner = _RecordingRunner()
+    listing = _Listing(refs=("refs/squadra/quarantine/9/1",))
+    cleanup = DeterministicCleanup(
+        fleet_home=_REPO,
+        run=runner,
+        remove_tree=_no_disk,
+        teardown=_RecordingTeardown(),
+        list_refs=listing,
+    )
+    assert cleanup.retire_quarantine_ref(9, 2) is True
+    assert listing.calls == []
+    assert len(runner.calls) == 1
+    assert _is_guarded_git(runner.calls[0])
+    assert _git_subcommand(runner.calls[0]) == ["update-ref", "-d", "refs/squadra/quarantine/9/2"]
+
+
+def test_retire_quarantine_ref_reports_a_failed_delete() -> None:
+    runner = _RecordingRunner(fail_on=(("refs/squadra/quarantine/9/1",),))
+    cleanup = DeterministicCleanup(
+        fleet_home=_REPO,
+        run=runner,
+        remove_tree=_no_disk,
+        teardown=_RecordingTeardown(),
+        list_refs=_Listing(),
+    )
+    assert cleanup.retire_quarantine_ref(9, 1) is False

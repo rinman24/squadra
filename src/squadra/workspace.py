@@ -36,7 +36,11 @@ the supervisor's preflight probes (:class:`squadra.repo.TargetRemote`). The
 dry-run wrapper lives in :mod:`squadra.dry_run`.
 
 The quarantine ref is built by one function, :func:`quarantine_ref`, and the
-Increment's refs are found under :func:`quarantine_prefix`.
+Increment's refs are found under :func:`quarantine_prefix`. The import only adds
+to a quarantine ref: retiring whatever an earlier claim left under an attempt
+number is the claim's (:meth:`squadra.cleanup.CleanupAccess.retire_quarantine_ref`,
+Juval, ledger N52), so a later tick's import can never destroy a ref an earlier
+tick kept.
 """
 
 from collections.abc import Callable, Sequence
@@ -95,6 +99,18 @@ def quarantine_ref(item_id: int, attempt: int) -> str:
     verification. Commits are pushed from it, never "released" or "promoted".
     """
     return f"{quarantine_prefix(item_id)}{attempt}"
+
+
+def import_scratch_ref(item_id: int, attempt: int) -> str:
+    """Return the scratch ref an Attempt's import fetches into before keeping the tip.
+
+    ``refs/squadra/import/<item>/<attempt>``: outside the quarantine prefix, so
+    nothing reads it as kept commits. The import fetches the bundle's branch
+    here, checks it names a commit, and only then points the quarantine ref at
+    that commit, so a failed fetch never touches the quarantine ref. The import
+    deletes it again whatever happened.
+    """
+    return f"refs/squadra/import/{item_id}/{attempt}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,36 +452,45 @@ class BundleWorkspaceAccess:
 
         1. Refuse to run as root (:attr:`NoCommitsCause.IMPORT_REFUSED`), so
            squadra never writes ``FLEET_HOME`` as root.
-        2. Delete the Attempt's quarantine ref, unconditionally: an attempt
-           number can be claimed more than once, so a ref an earlier Attempt
-           left under this number is never read as this one's.
-        3. Copy ``.squadra/commits.bundle`` to ``fleet_root/<item>/commits.bundle``
+        2. Copy ``.squadra/commits.bundle`` to ``fleet_root/<item>/commits.bundle``
            without following symlinks (:func:`copy_bundle`; absent:
            ``NO_BUNDLE``, not a regular file: ``BUNDLE_REFUSED``).
-        4. Fetch only ``refs/heads/<branch>`` from that copy into the quarantine
-           ref, in ``FLEET_HOME`` (no tags, no ``FETCH_HEAD``), whatever else the
-           bundle lists. The copy is passed as an absolute path, since fleet
-           root may sit outside ``FLEET_HOME``. A missing branch, a prerequisite
-           ``FLEET_HOME`` lacks or a ref that isn't a commit: ``IMPORT_FAILED``,
-           and no ref is left behind.
-        5. Read the tip back, then delete the copy (whatever happened).
+        3. Fetch only ``refs/heads/<branch>`` from that copy into the Attempt's
+           scratch ref (:func:`import_scratch_ref`), in ``FLEET_HOME`` (no tags,
+           no ``FETCH_HEAD``), whatever else the bundle lists. The copy is
+           passed as an absolute path, since fleet root may sit outside
+           ``FLEET_HOME``.
+        4. Resolve the scratch ref to a commit, then point the quarantine ref at
+           that commit. A missing branch, a prerequisite ``FLEET_HOME`` lacks or
+           a tip that isn't a commit: ``IMPORT_FAILED``.
+        5. Delete the scratch ref and the copy (whatever happened).
+
+        The import never deletes the quarantine ref: it only adds, replacing a
+        ref only once a new tip is in hand. Retiring what an earlier claim left
+        under this attempt number is the claim's
+        (:meth:`squadra.cleanup.CleanupAccess.retire_quarantine_ref`), so a
+        re-import on a later tick, with the bundle gone, leaves an earlier
+        tick's tip kept (Juval, ledger N52).
 
         No git runs with the workspace as its working directory or as a
         repository argument: the bundle is read as a file, so the workspace's
         config, hooks and alternates never come into play. Never raises.
         """
+        return self._import(item_id, attempt, branch, workspace)
+
+    def _import(self, item_id: int, attempt: int, branch: str, workspace: Path) -> CommitsKept:
+        """Run the import's steps; see :meth:`import_commits`."""
         if self._geteuid() == 0:
             return NoCommitsKept(NoCommitsCause.IMPORT_REFUSED)
-        ref: str = quarantine_ref(item_id, attempt)
-        if not self._delete_ref(ref):
-            return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
         copy: Path = (self._fleet_root / str(item_id) / BUNDLE_FILENAME).absolute()
+        scratch: str = import_scratch_ref(item_id, attempt)
         try:
             refused: NoCommitsCause | None = copy_bundle(workspace, copy)
             if refused is not None:
                 return NoCommitsKept(refused)
-            return self._fetch(attempt, branch, ref, copy)
+            return self._fetch(item_id, attempt, branch, scratch, copy)
         finally:
+            self._delete_ref(scratch)
             _unlink_quietly(copy)
 
     def _delete_ref(self, ref: str) -> bool:
@@ -473,8 +498,14 @@ class BundleWorkspaceAccess:
         deleted = self._run(host_git_argv("update-ref", "-d", ref, work_dir=self._fleet_home))
         return deleted.returncode == 0
 
-    def _fetch(self, attempt: int, branch: str, ref: str, copy: Path) -> CommitsKept:
-        """Fetch the one branch from the bundle copy into ``ref``; read its tip back."""
+    def _fetch(
+        self, item_id: int, attempt: int, branch: str, scratch: str, copy: Path
+    ) -> CommitsKept:
+        """Fetch the one branch into ``scratch``; keep its commit in the quarantine ref.
+
+        The forced refspec replaces a scratch ref a failed delete left behind;
+        the quarantine ref is written only by ``update-ref``, with a commit.
+        """
         fetched = self._run(
             host_git_argv(
                 "fetch",
@@ -484,20 +515,26 @@ class BundleWorkspaceAccess:
                 "--no-recurse-submodules",
                 "--",
                 str(copy),
-                f"refs/heads/{branch}:{ref}",
+                f"+refs/heads/{branch}:{scratch}",
                 work_dir=self._fleet_home,
             )
         )
         if fetched.returncode != 0:
-            self._delete_ref(ref)
             return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
         tip = self._run(
             host_git_argv(
-                "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", work_dir=self._fleet_home
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"{scratch}^{{commit}}",
+                work_dir=self._fleet_home,
             )
         )
         sha: str = tip.stdout.strip()
         if tip.returncode != 0 or _FULL_SHA.fullmatch(sha) is None:
-            self._delete_ref(ref)
+            return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+        ref: str = quarantine_ref(item_id, attempt)
+        kept = self._run(host_git_argv("update-ref", ref, sha, work_dir=self._fleet_home))
+        if kept.returncode != 0:
             return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
         return QuarantinedTip(attempt=attempt, ref=ref, sha=sha)

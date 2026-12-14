@@ -15,13 +15,16 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 import pytest
 
+from squadra.cleanup import DeterministicCleanup
 from squadra.config import SquadraConfig, default_workspace_dir
 from squadra.domain import Lifecycle, SandboxExited
 from squadra.dry_run import DryRunWorkspace
+from squadra.engines import increment_branch
 from squadra.git_host import FleetHome
 from squadra.manifest import ManifestRead
 from squadra.remote_auth import CredentialKind, RemoteCredential
@@ -38,6 +41,7 @@ from squadra.workspace import (
     NoCommitsCause,
     NoCommitsKept,
     QuarantinedTip,
+    import_scratch_ref,
     quarantine_ref,
 )
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
@@ -162,6 +166,7 @@ def test_a_handed_over_branch_imports_into_the_attempts_quarantine_ref(fleet: _F
     assert kept == QuarantinedTip(attempt=1, ref=quarantine_ref(_ITEM, 1), sha=tip)
     assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == tip
     assert fleet.verified(kept) is True
+    assert not fleet.resolves(import_scratch_ref(_ITEM, 1))  # the scratch ref is gone
     # The host's copy is gone once the import is done; FETCH_HEAD was not rewritten.
     assert not (fleet.fleet_root / str(_ITEM) / "commits.bundle").exists()
     assert (fleet.home / ".git" / "FETCH_HEAD").read_bytes() == fetch_head
@@ -343,31 +348,82 @@ def test_no_marker_in_the_workspace_config_fires_during_the_import(fleet: _Fleet
     assert [key for key, marker in markers.items() if marker.exists()] == []
 
 
-# --- the same key, through a real tick ------------------------------------------
+# --- the import only adds; the claim retires (Juval, ledger N52) -------------------
 
 
-def test_a_planted_ref_under_the_same_number_is_deleted_and_reads_as_no_commits(
+def test_the_import_never_deletes_the_quarantine_ref(fleet: _Fleet) -> None:
+    # A re-import with the bundle gone (or refused, or failing) leaves the tip an
+    # earlier import kept under this number: only the claim retires a ref.
+    tip: str = fleet.commit()
+    fleet.hand_over()
+    assert isinstance(fleet.import_commits(), QuarantinedTip)
+    (fleet.workspace / ".squadra" / "commits.bundle").unlink()
+
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.NO_BUNDLE)
+
+    assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == tip
+
+
+def test_a_fetch_that_fails_leaves_the_quarantine_refs_prior_value(fleet: _Fleet) -> None:
+    # Pins the git assumption option 2 rests on: the fetch targets only the scratch
+    # ref, so a failed one never touches the quarantine ref.
+    kept_before: str = fleet.base.sha
+    _git("update-ref", quarantine_ref(_ITEM, 1), kept_before, cwd=fleet.home)
+    own: str = fleet.commit("agent's own base")
+    fleet.commit()
+    fleet.hand_over(f"{own}..{_BRANCH}")  # a prerequisite FLEET_HOME lacks
+
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+
+    assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == kept_before
+    assert not fleet.resolves(import_scratch_ref(_ITEM, 1))
+
+
+def test_a_tip_that_is_not_a_commit_never_reaches_the_quarantine_ref(fleet: _Fleet) -> None:
+    # The bundle lists the Attempt's branch at a tree, not a commit (a header the
+    # agent rewrote: git won't put a tree on refs/heads/ itself).
+    tree: str = _out("rev-parse", "HEAD^{tree}", cwd=fleet.workspace)
+    _git("tag", "a-tree", tree, cwd=fleet.workspace)
+    bundle: Path = fleet.workspace / ".squadra" / "commits.bundle"
+    bundle.parent.mkdir()
+    made = _git(
+        "bundle", "create", ".squadra/commits.bundle", "refs/tags/a-tree", cwd=fleet.workspace
+    )
+    assert made.returncode == 0, made.stderr
+    raw: bytes = bundle.read_bytes()
+    bundle.write_bytes(raw.replace(b" refs/tags/a-tree\n", f" refs/heads/{_BRANCH}\n".encode(), 1))
+
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+
+    assert not fleet.resolves(quarantine_ref(_ITEM, 1))
+    assert not any(ref.startswith("refs/squadra/") for ref in fleet.refs())
+
+
+# --- through a real tick ------------------------------------------------------------
+
+
+def _tick_seams(
+    fleet: _Fleet, fleet_root: Path, make_seams: Callable[..., TickSeams], **overrides: object
+) -> TickSeams:
+    """Tick seams over the real workspace access and the real cleanup's git."""
+    return make_seams(
+        workspace=fleet.access(fleet_root=fleet_root),
+        cleanup=DeterministicCleanup(fleet.home, teardown=lambda _project: True),
+        **overrides,
+    )
+
+
+def _seed_exited_attempt(
     fleet: _Fleet,
     fleet_root: Path,
-    fake_board: FakeBoard,
     fake_sandbox: FakeSandbox,
     make_issue: Callable[..., FakeIssue],
     make_status: Callable[..., FleetStatus],
-    make_seams: Callable[..., TickSeams],
-    make_config: Callable[..., SquadraConfig],
+    *,
+    exit_code: int,
 ) -> None:
-    # Today's normal case, not an edge: in the contained flow every Attempt is 1,
-    # so `<item>/1` is planted directly (not a "clean restart"). It descends from
-    # the base commit and would verify. Attempt 1 exits with a valid manifest and
-    # hands over no bundle: the ref is deleted and the run reads as no commits.
-    planted: str = fleet.commit("an earlier Attempt's")
-    _git(
-        "fetch", "-q", str(fleet.workspace), f"{_BRANCH}:{quarantine_ref(_ITEM, 1)}", cwd=fleet.home
-    )
-    assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == planted
-    config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
+    """Attempt 1 of #7 claimed, its runner's status written, its container exited."""
     make_issue(_ITEM, title="x", state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
-    now: str = datetime.now(UTC).isoformat(timespec="seconds")
     write(
         make_status(
             issue_id=_ITEM,
@@ -376,22 +432,121 @@ def test_a_planted_ref_under_the_same_number_is_deleted_and_reads_as_no_commits(
             workspace=str(fleet.workspace),
             phase="tdd",
             attempt=1,
-            last_heartbeat=now,
+            last_heartbeat=datetime.now(UTC).isoformat(timespec="seconds"),
         ),
         fleet_root,
     )
     (fleet_root / str(_ITEM) / "base-commit").write_text(fleet.base.sha + "\n")
-    fake_sandbox.seed(f"squadra-test-fleet-increment-{_ITEM}", SandboxExited(exit_code=0))
-    seams: TickSeams = make_seams(
-        workspace=BundleWorkspaceAccess(
-            fleet.home, credential=lambda: _LOCAL, fleet_root=fleet_root, geteuid=lambda: 1000
-        ),
-        read_manifest=_valid_manifest,
-    )
+    fake_sandbox.seed(f"squadra-test-fleet-increment-{_ITEM}", SandboxExited(exit_code=exit_code))
 
-    assert run_tick(seams, config) == 0
+
+def test_a_ref_an_earlier_claim_left_is_retired_by_the_next_claim(
+    fleet: _Fleet,
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    # Today's normal case, not an edge: in the contained flow every Attempt is 1,
+    # so a requeued Increment's next claim reuses `<item>/1`. An earlier claim's
+    # tip sits there, descends from the base commit and would verify. A real claim
+    # of Attempt 1 retires it; the Attempt then exits with a valid manifest and no
+    # bundle, and reads as no commits. (An import that only reordered its delete
+    # would leave the stale ref, and fail this test.)
+    planted: str = fleet.commit("an earlier claim's")
+    _git(
+        "fetch", "-q", str(fleet.workspace), f"{_BRANCH}:{quarantine_ref(_ITEM, 1)}", cwd=fleet.home
+    )
+    assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == planted
+    config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
+    make_issue(_ITEM, title="x")
+    seams: TickSeams = _tick_seams(fleet, fleet_root, make_seams, read_manifest=_valid_manifest)
+
+    assert run_tick(seams, config) == 0  # the claim
+
+    assert fake_board.item_state(_ITEM) == Lifecycle.ACTIVE
+    assert not fleet.resolves(quarantine_ref(_ITEM, 1))
+    claimed: Path = config.workspace_dir / increment_branch(_ITEM, "x", 1).replace("/", "+")
+    assert claimed.is_dir()
+    fake_sandbox.seed(f"squadra-test-fleet-increment-{_ITEM}", SandboxExited(exit_code=0))
+
+    assert run_tick(seams, config) == 0  # the exit: valid manifest, no bundle
 
     assert not fleet.resolves(quarantine_ref(_ITEM, 1))
+    assert "fleet:awaiting-pr-approval" not in fake_board.issues[_ITEM].tags
+
+
+class _BoardError(RuntimeError):
+    """A board error that ends the tick (not a refused state write)."""
+
+
+def test_a_re_import_after_the_workspace_is_gone_keeps_the_earlier_tip(
+    fleet: _Fleet,
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Review item 3: tick N imports and retries; the teardown fails, the workspace
+    # is removed, then the board's remove_tag raises and ends the tick. Tick N+1
+    # finds the item still ACTIVE, claimed and exited, with no workspace: its
+    # re-import must not destroy what tick N kept.
+    tip: str = fleet.commit()
+    fleet.hand_over()
+    _seed_exited_attempt(fleet, fleet_root, fake_sandbox, make_issue, make_status, exit_code=1)
+    fake_sandbox.fail_teardown.add(f"squadra-test-fleet-increment-{_ITEM}")
+    config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
+    seams: TickSeams = _tick_seams(fleet, fleet_root, make_seams)
+
+    def _raise(_item_id: int, _tag: str) -> None:
+        raise _BoardError("board unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_board, "remove_tag", _raise)
+        with pytest.raises(_BoardError):
+            run_tick(seams, config)  # tick N
+
+    assert not fleet.workspace.exists()
+    assert "fleet:claimed" in fake_board.issues[_ITEM].tags
+    assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == tip
+
+    assert run_tick(seams, config) == 0  # tick N+1: the re-import finds no bundle
+
+    assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == tip
+
+
+def test_a_stale_status_never_destroys_the_earlier_attempts_ref(
+    fleet: _Fleet,
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Review item 1: `<item>/1` was imported and the retry removed Attempt 1's
+    # workspace. Attempt 2 was claimed, and its runner exited 70 before writing a
+    # status, so the gather still reads status.attempt=1 and Attempt 1's branch.
+    tip: str = fleet.commit()
+    fleet.hand_over()
+    assert isinstance(fleet.import_commits(attempt=1), QuarantinedTip)
+    shutil.rmtree(fleet.workspace)
+    _seed_exited_attempt(fleet, fleet_root, fake_sandbox, make_issue, make_status, exit_code=70)
+    config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
+    capsys.readouterr()
+
+    assert run_tick(_tick_seams(fleet, fleet_root, make_seams), config) == 0
+
+    assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == tip
+    assert "no commits kept: no bundle handed over" in capsys.readouterr().out
     assert "fleet:awaiting-pr-approval" not in fake_board.issues[_ITEM].tags
 
 

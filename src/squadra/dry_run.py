@@ -3,7 +3,7 @@
 ``DryRunCleanup`` / ``DryRunWorkspace`` give :class:`squadra.cleanup.CleanupAccess`
 and :class:`squadra.workspace.WorkspaceAccess` the same ``ReadOnlyBoard`` treatment
 the board seam gets (ADR-0002 decision 8): every mutation on these seams
-(deleting quarantine refs, removing a workspace, tearing a project down,
+(deleting quarantine refs, at finalize or a claim, removing a workspace, tearing a project down,
 fetching the target remote, making a workspace, importing a bundle into a
 quarantine ref) is absorbed — it logs a ``[dry-run] WOULD …`` line and performs
 no side effect, returning the optimistic "it would have worked" result. The one
@@ -63,6 +63,11 @@ class DryRunCleanup:
     def delete_quarantine(self, item_id: int) -> bool:
         """Absorb the refs' deletion, logging the would-be ``git update-ref -d``."""
         _log(f"[dry-run] WOULD delete every quarantine ref under {quarantine_prefix(item_id)}")
+        return True
+
+    def retire_quarantine_ref(self, item_id: int, attempt: int) -> bool:
+        """Absorb the claim's retire of the Attempt's quarantine ref, logging it."""
+        _log(f"[dry-run] WOULD delete quarantine ref {quarantine_ref(item_id, attempt)}")
         return True
 
     def remove_workspace(self, workspace: Path) -> bool:

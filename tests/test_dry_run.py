@@ -26,6 +26,7 @@ def _assert_untouched(inner: FakeCleanup) -> None:
     assert inner.deleted_quarantines == []
     assert inner.removed_workspaces == []
     assert inner.composed_down == []
+    assert inner.retired == []
 
 
 def test_dry_run_cleanup_finalize_mutates_nothing(capsys: pytest.CaptureFixture[str]) -> None:
@@ -47,6 +48,7 @@ def test_dry_run_cleanup_finalize_mutates_nothing(capsys: pytest.CaptureFixture[
         ("delete_quarantine", (1,)),
         ("remove_workspace", (Path("/ws/x"),)),
         ("compose_down", ("x",)),
+        ("retire_quarantine_ref", (1, 2)),
     ],
 )
 def test_dry_run_cleanup_each_op_logs_and_returns_true(
@@ -57,6 +59,15 @@ def test_dry_run_cleanup_each_op_logs_and_returns_true(
     assert getattr(dry, op)(*args) is True
     _assert_untouched(inner)
     assert "[dry-run] WOULD" in capsys.readouterr().out
+
+
+def test_dry_run_cleanup_absorbs_the_claims_retire(capsys: pytest.CaptureFixture[str]) -> None:
+    inner = FakeCleanup()
+    assert DryRunCleanup(inner).retire_quarantine_ref(7, 1) is True
+    _assert_untouched(inner)
+    assert "[dry-run] WOULD delete quarantine ref refs/squadra/quarantine/7/1" in (
+        capsys.readouterr().out
+    )
 
 
 # --- DryRunWorkspace ------------------------------------------------------------

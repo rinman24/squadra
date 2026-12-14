@@ -273,6 +273,56 @@ def test_a_failed_fetch_records_no_base_and_does_not_claim(
     assert fake_sandbox.launches == []
 
 
+def test_the_claim_retires_the_attempts_quarantine_ref_after_the_fetch_before_the_base(
+    fake_cleanup: FakeCleanup,
+    fake_workspace: FakeWorkspace,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    # The claim, not the import, retires what an earlier claim left under the
+    # attempt number it uses (Juval, ledger N52).
+    make_issue(5, title="feat: x")
+    order: list[str] = []
+
+    def _record_base(_item_id: int, _root: Path, _sha: str) -> None:
+        order.append(
+            f"base-commit (fetched: {len(fake_workspace.fetched)}, "
+            f"retired: {list(fake_cleanup.retired)})"
+        )
+
+    assert run_tick(make_seams(write_base_commit=_record_base), make_config()) == 0
+
+    assert fake_cleanup.retired == [(5, 1)]
+    assert order == ["base-commit (fetched: 1, retired: [(5, 1)])"]
+
+
+def test_a_failed_retire_claims_nothing(
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    fake_cleanup: FakeCleanup,
+    fake_workspace: FakeWorkspace,
+    make_issue: Callable[..., FakeIssue],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    make_issue(5, title="feat: x")
+    fake_cleanup.fail_retires.add((5, 1))
+
+    assert run_tick(make_seams(), make_config()) == 0
+
+    # Nothing written, so nothing to undo: no base commit, no workspace, no claim.
+    assert not (fleet_root / "5").exists()
+    assert fake_workspace.created == []
+    assert fake_cleanup.removed_workspaces == []
+    assert fake_board.item_state(5) == Lifecycle.QUEUED
+    assert "fleet:claimed" not in fake_board.issues[5].tags
+    assert fake_sandbox.launches == []
+    assert "claim: retiring refs/squadra/quarantine/5/1 failed for #5" in capsys.readouterr().out
+
+
 def test_workspace_create_failure_does_not_claim(
     fake_board: FakeBoard,
     fake_sandbox: FakeSandbox,

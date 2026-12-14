@@ -18,7 +18,11 @@ there: that would fail every tick, or delete a human's branch of the same name.
 Finalize deletes every quarantine ref of the Increment instead, one ``update-ref
 -d`` per Attempt's ref under :func:`~squadra.workspace.quarantine_prefix`: the
 Increment's PR has merged, so no Attempt's kept commits are needed any more.
-Otherwise quarantine refs stay until a human deletes them (SQ7g0's ruling).
+Otherwise quarantine refs stay until a human deletes them (SQ7g0's ruling), with
+one exception: the claim retires the one ref an earlier claim left under the
+attempt number it is about to use (:meth:`CleanupAccess.retire_quarantine_ref`),
+since that ref would otherwise be read as the new Attempt's. The import never
+deletes one (Juval, ledger N52).
 
 The compose project is torn down through the one teardown verb,
 :meth:`squadra.sandbox.SandboxAccess.teardown` (``teardown(project)``), shared
@@ -40,7 +44,7 @@ import subprocess
 from typing import Protocol
 
 from squadra.git_host import host_git_argv
-from squadra.workspace import GitRun, quarantine_prefix, run_git
+from squadra.workspace import GitRun, quarantine_prefix, quarantine_ref, run_git
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +67,10 @@ class CleanupAccess(Protocol):
 
     def delete_quarantine(self, item_id: int) -> bool:
         """Delete every quarantine ref of the Increment in ``FLEET_HOME``; ``False`` on failure."""
+        ...
+
+    def retire_quarantine_ref(self, item_id: int, attempt: int) -> bool:
+        """Delete the one quarantine ref ``(item_id, attempt)`` at a claim; ``False`` on failure."""
         ...
 
     def remove_workspace(self, workspace: Path) -> bool:
@@ -155,6 +163,17 @@ class DeterministicCleanup:
             for ref in listed.stdout.split()
         ]
         return all(deleted)
+
+    def retire_quarantine_ref(self, item_id: int, attempt: int) -> bool:
+        """``update-ref -d`` the Attempt's quarantine ref before its claim (absent: a success).
+
+        The claim's, not the import's: an attempt number can be claimed more
+        than once, and the claim is the one moment the host knows which number
+        it uses, so a ref an earlier claim left under it is never read as the
+        new Attempt's, and a later tick's import never destroys a kept ref.
+        """
+        ref: str = quarantine_ref(item_id, attempt)
+        return self._run(host_git_argv("update-ref", "-d", ref, work_dir=self._fleet_home)) == 0
 
     def remove_workspace(self, workspace: Path) -> bool:
         """Remove the workspace directory, never following a symlink."""
