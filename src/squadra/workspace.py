@@ -264,13 +264,33 @@ def _copy_out(source: int, destination: Path) -> NoCommitsCause | None:
         return NoCommitsCause.IMPORT_FAILED
     try:
         while chunk := os.read(source, _COPY_CHUNK):
-            os.write(target, chunk)
+            if not _write_all(target, chunk):
+                os.close(target)
+                _unlink_quietly(destination)
+                return NoCommitsCause.IMPORT_FAILED
     except OSError:
         os.close(target)
         _unlink_quietly(destination)
         return NoCommitsCause.IMPORT_FAILED
     os.close(target)
     return None
+
+
+def _write_all(target: int, chunk: bytes) -> bool:
+    """Write all of ``chunk`` to ``target``, through short writes; ``False`` on a zero write.
+
+    ``os.write`` may write less than it was given (a nearly full disk), so the
+    rest is written on, advancing by what each call returned. A call that writes
+    nothing is a failure, never retried, so the loop can't spin. An ``OSError``
+    (a full disk) propagates to the caller.
+    """
+    rest: memoryview = memoryview(chunk)
+    while rest:
+        written: int = os.write(target, rest)
+        if written <= 0:
+            return False
+        rest = rest[written:]
+    return True
 
 
 def _unlink_quietly(path: Path) -> None:

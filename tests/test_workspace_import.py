@@ -21,6 +21,7 @@ import subprocess
 
 import pytest
 
+from squadra import workspace as workspace_module
 from squadra.cleanup import DeterministicCleanup
 from squadra.config import SquadraConfig, default_workspace_dir
 from squadra.domain import Lifecycle, SandboxExited
@@ -43,6 +44,7 @@ from squadra.workspace import (
     NoCommitsCause,
     NoCommitsKept,
     QuarantinedTip,
+    copy_bundle,
     import_scratch_ref,
     quarantine_ref,
 )
@@ -420,6 +422,51 @@ def test_the_import_logs_what_it_kept(fleet: _Fleet, capsys: pytest.CaptureFixtu
 def _untimed(line: str) -> str:
     """A log line without its leading ``[<timestamp>] ``."""
     return re.sub(r"^\[[^\]]+\] ", "", line)
+
+
+# --- the bundle copy survives short writes ------------------------------------------
+
+
+def _bundle_bytes(fleet: _Fleet, size: int) -> bytes:
+    """Write a ``size``-byte file where the bundle goes; return its contents."""
+    payload: bytes = bytes(range(256)) * (size // 256 + 1)
+    payload = payload[:size]
+    (fleet.workspace / ".squadra").mkdir()
+    (fleet.workspace / ".squadra" / "commits.bundle").write_bytes(payload)
+    return payload
+
+
+def test_a_short_write_still_copies_every_byte(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload: bytes = _bundle_bytes(fleet, 5000)
+    real_write: Callable[[int, bytes | memoryview], int] = os.write
+
+    def _few_bytes(fd: int, data: bytes | memoryview) -> int:
+        return real_write(fd, data[:7])
+
+    monkeypatch.setattr(workspace_module.os, "write", _few_bytes)
+    copy: Path = fleet.tmp / "copy" / "commits.bundle"
+
+    assert copy_bundle(fleet.workspace, copy) is None
+
+    assert copy.read_bytes() == payload
+
+
+def test_a_write_that_writes_nothing_fails_the_copy_and_leaves_nothing(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bundle_bytes(fleet, 5000)
+
+    def _nothing(_fd: int, _data: bytes | memoryview) -> int:
+        return 0
+
+    monkeypatch.setattr(workspace_module.os, "write", _nothing)
+    copy: Path = fleet.tmp / "copy" / "commits.bundle"
+
+    assert copy_bundle(fleet.workspace, copy) == NoCommitsCause.IMPORT_FAILED
+
+    assert not copy.exists()
 
 
 # --- through a real tick ------------------------------------------------------------
