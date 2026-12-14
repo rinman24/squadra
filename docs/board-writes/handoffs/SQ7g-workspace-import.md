@@ -1,8 +1,11 @@
 # Handoff: SQ7g · the Attempt's workspace, the commit import and `ResolvedRemote` (board-writes, part 7g, split SQ7g1–SQ7g5)
 
 Rich starts a fresh `claude` session in `~/Code/squadra` and gives it this file,
-once per unit. Each session builds the first of SQ7g1, SQ7g2, SQ7g3, SQ7g5
-whose ledger row isn't done. SQ7g4 floats and isn't started from this file without Rich asking.
+once per unit. Each session builds the first of SQ7g1, SQ7g2a, SQ7g2b, SQ7g3,
+SQ7g5 whose ledger row isn't done. SQ12 (N47's glossary and ADR-0007) runs
+between SQ7g2a and SQ7g2b, from its own handoff, not this file (N50). SQ7g3 and
+SQ7g5 need only SQ7g2a, so Rich may run them before SQ7g2b. SQ7g4 floats and
+isn't started from this file without Rich asking.
 Gate: the previous unit's PR (for SQ7g1, this handoff's PR) merged on squadra
 `main`, and no other board-writes unit in flight. Fetch first, then
 fast-forward the `feat/board-writes` worktree (`.claude/worktrees/board-writes`)
@@ -21,9 +24,10 @@ host and gets the ADO PAT sent to its host. Rich ruled N41 (Juval's proposal,
 options 3 + 2) and, on 2026-12-03, its transport: 2b, a bundle the agent
 writes, with 2a never built (N43). The rules this file builds:
 
-- Each Attempt gets a standalone repository, a **Workspace**: a host-side clone
-  of `FLEET_HOME` at the base commit, with no remotes, and that base recorded
-  on the host.
+- Each Attempt gets a standalone repository, a **Workspace**, made host-side
+  by `git init` plus a fetch of the one base commit from `FLEET_HOME` (no
+  tags, no `FETCH_HEAD`, no remote ever added; N45's second review, B), with
+  that base recorded on the host.
 - The agent's commits reach the host by one import, from a bundle the agent
   writes, into a quarantine ref in `FLEET_HOME`. They are verified there by a
   pure Engine and pushed from there. No host-side git op runs in the
@@ -43,9 +47,14 @@ dry-run approximation's polish moved to SQ7g4, which floats. The 2b ruling
 Read only these, in every unit:
 
 1. squadra `CLAUDE.md` (hard invariant: no silent broadening on the claim
-   path); `docs/board-writes/LEDGER.md` rows SQ7g–SQ7g5, SQ7f and SQ7h, notes
-   N41 (with Rich's rulings), N42 and N43, and the previous SQ7g unit's
-   session log row and note, if any.
+   path); `docs/board-writes/LEDGER.md` rows SQ7g–SQ7g5, SQ7f, SQ7h, SQ10,
+   SQ12, SQ14 and SQ20, notes N41 (with Rich's rulings), N42, N43, N44, N45
+   (with its second review), N47, N49 and N50, and the previous SQ7g unit's
+   session log row and note, if any. For SQ7g2a and SQ7g2b, also board-knowledge
+   `sessions/2026-12-14-juval-sq7g2-refresh-scope.md` and
+   `2026-12-14-eric-sq7g2-names-and-texts.md` in full, and Juval's
+   `2026-12-07-juval-parallel-hosts-claim-contract.md` (section 3) and
+   `2026-12-07-juval-escalated-charged-attempt-budget.md`.
 2. Juval's session, `~/Code/board-knowledge/sessions/2026-10-28-juval-sq7d-push-contract.md`
    (on board-knowledge `main` since its PR #7): Choice (item 5 holds the 2b
    ruling), and sections Decision, "Options, priced" (row 2b), "The contract
@@ -84,10 +93,36 @@ writing it in.
   verification when `main` hasn't moved. Commits are *pushed from*
   quarantine, never "released" or "promoted".
 - **`WorkspaceAccess.import_commits(attempt)`** returns a Whole Value,
-  `QuarantinedTip(attempt, ref, sha)`. "Import" is the contract and the
+  `QuarantinedTip(attempt, ref, sha)`, or, since N50, `NoCommitsKept(cause)`. "Import" is the contract and the
   bundle is 2b's transport. Write `import_commits` in full.
-- **Not yet named (2b, N43):** the bundle's filename beside `outcome.json` in
-  `.squadra/`. SQ7g2 asks Eric for it before writing it.
+- **Added by the SQ7g2 refresh** (Eric, `sessions/2026-12-14-eric-sq7g2-names-and-texts.md`,
+  confirmed as given by Rich, N50). Section numbers are his:
+  - The bundle: `.squadra/commits.bundle` (`BUNDLE_FILENAME`, `bundle_path(workspace)`
+    in `manifest.py`); the host's copy in `fleet_root/<item>/` keeps the name.
+  - The **pending exit**, never "marker" (the word already means four things
+    in this code): `fleet_root/<item>/pending-exit.json`,
+    `PENDING_EXIT_FILENAME`, `PendingExit`, seams `write_pending_exit` /
+    `read_pending_exit` / `delete_pending_exit`; the fact is `pending_exit`.
+  - The **manifest read** (the class is already `ManifestRead`):
+    `manifest-read-<n>.json` from `manifest_read_filename(attempt)`, seam
+    `write_manifest_read`. Whether it carries `commits_kept` and becomes the
+    exit record, `exit-<n>.json`, is SQ7g2b's question for Juval (Rich, N50).
+  - `CommitsKept = QuarantinedTip | NoCommitsKept(cause: NoCommitsCause)`; the
+    field on every ending record is `commits_kept`. `NoCommitsCause` is a
+    closed enum of host-written phrases: `NO_BUNDLE` "no bundle handed over"
+    (verbatim: it is N43's search string), `BUNDLE_REFUSED`, `IMPORT_REFUSED`,
+    `IMPORT_FAILED`. A closed set is a `cause`; `reason` means free text.
+  - `Ending` (N47's five), `_end_claim` (the one function that writes an
+    ending), `ExitStep` (`TEAR_DOWN`, `IMPORT_COMMITS`, `WRITE_MANIFEST_READ`,
+    `REMOVE_WORKSPACE`), `evidence_of(edge)` with `Reaped.edge: FailureEdge`.
+  - `_escalate_at_claim` → `_decline_claim`, writing N47's
+    `AttemptBudgetExhausted(charged, attempt_budget)`.
+  - Board texts: `fleet: <ending> — Attempt n <what happened>. <host facts>.
+    <commits clause>.`, n never n + 1; the full texts and `last_error` lines
+    are in his section 2. Relinquished says "sandbox torn down", not
+    "stopped".
+  - The Quarantine ref entry is his 2026-12-14 text (section 3), which drops
+    the clean-restart sentence; it replaces the 2026-10-29 entry.
 - **Added by SQ7g1** (Eric, `sessions/2026-12-04-eric-sq7g1-base-commit-record.md`,
   N44): the **base commit**, recorded host-side in `fleet_root/<item>/base-commit`
   (`BASE_COMMIT_FILENAME`, seam `write_base_commit`), read as a `BaseCommit(sha)`
@@ -103,9 +138,11 @@ writing it in.
   - **Quarantine ref** enters the glossary. Eric wrote the entry, plus the
     new Attempt and Relinquish entries, in
     `~/Code/board-knowledge/sessions/2026-10-29-eric-sq7g0-quarantine-ref-entries.md`.
-    Use them verbatim. Avoid "quarantine branch", bare "quarantine",
-    "release"/"promote" and "archive". The Reaped, Relinquished and
-    Escalated comment wordings come from the same session.
+    Avoid "quarantine branch", bare "quarantine", "release"/"promote" and
+    "archive". **Superseded in part (N50):** the Quarantine ref entry and the
+    Reaped, Relinquished and Escalated wordings are now Eric's 2026-12-14
+    ones (above); the Attempt and Relinquish entries go to SQ12, which merges
+    the 2026-10-29 Attempt text, N47's and "declined" into one entry.
   - `WORKSPACE_DIR_SUFFIX = ".workspaces"` and
     `default_workspace_dir(fleet_home: FleetHome) -> Path` (one function,
     in `config.py`).
@@ -119,6 +156,16 @@ writing it in.
     it."
 
 ## Facts found while writing this handoff (verify them, don't trust them)
+
+**Status at the SQ7g2 refresh (`2dba8a9`, N50).** Facts 1, 2, 5 and 8 are
+history: SQ7g1 and its follow-up acted on them. The workspace is no longer a
+clone (`git init` plus a one-commit fetch, `workspace.py:213–253`), so fact 1's
+`--no-hardlinks` and fact 5's "stripping `origin`" are moot; fact 5's rule
+stands (git runs in the workspace only inside `create`). `delete_branch` and
+`branch_deleted` are gone (fact 2); finalize deletes one Attempt's quarantine
+ref today. `ComposeSandbox` now passes `FLEET_WORKSPACE` at launch (fact 8).
+Facts 3, 4, 6, 7, 9 and 10 still hold. The facts the SQ7g2 halves rely on are
+restated in the SQ7g2 section.
 
 1. **A plain local clone shares object files with `FLEET_HOME`.** On git
    2.56.0, `git clone <path>` hardlinked 5 of 5 object files; `--no-hardlinks`
@@ -314,130 +361,262 @@ can't be cut. If the renames run long, the config-key rename and its refusal
 can go to SQ7g2's start; the module and type renames can't, since
 SQ7g2 builds on them.
 
-### SQ7g2 · the import, its verification and the Attempt's exit (~2.25 d after the 2b ruling, was ~2 d; Juval's C, A for §3)
+### SQ7g2 · split into SQ7g2a and SQ7g2b (refreshed 2026-12-14, N50)
 
-Gate addition: SQ7g0 done (N42's rulings recorded, 2026-10-29). Build SQ7g0's
-Q1 ruling as N43 re-ruled it: one exit sequence for every exit short of
-finalize that imports the Attempt's handed-over bundle, the quarantine ref's
-retention, and the glossary and board wording that follow. SQ7g1 built the
-location.
+**Refreshed 2026-12-14 (N50).** The SQ7g2 section was last edited 2026-12-05
+(N45) and predated N45's second review, N47 and N49. The refresh session
+(`handoffs/SQ7g2-pre-refresh.md`) consulted Juval (board-knowledge
+`sessions/2026-12-14-juval-sq7g2-refresh-scope.md`) and Eric
+(`sessions/2026-12-14-eric-sq7g2-names-and-texts.md`), and Rich ruled. Both
+sessions are binding for these units; read them in full. What changed and why:
 
-N45 additions (Juval, adopted 2026-12-05; PR #80's review): each exit step runs
-only after the previous one worked (teardown, import, persist the manifest,
-remove; a failed teardown leaves the workspace in place), and the exit is
-resumable: a pending-exit marker in `fleet_root/<item>/` stays until the
-removal works, and every tick re-runs pending exits. Juval's test: a fake
-sandbox whose teardown fails once (workspace and marker survive that tick; the
-next tick tears down and removes; the marker goes), then the same with
-`remove_workspace` failing once. Teardown is already the shared
-`teardown(project)` verb, reading no compose file (#80). Recompute this unit's
-estimate with the resumable exit before starting. Release gate: SQ7g2 merges
-before squadra's first live run on the fleet-host.
+- **Split.** The whole priced at ~3.4 d against the row's 2.25 d (the resumable
+  exit alone is ~0.9 d), so it no longer fits one session. SQ7g2a (the import,
+  ~1.55 d), then **SQ12** (N47's glossary and ADR-0007, its own unit, docs
+  only), then SQ7g2b (the resumable exit and the endings, ~1.85 d). Juval's
+  test: SQ12's "before any code" covers code that writes a word N47 defines.
+  SQ7g2a writes none; SQ7g2b writes several (Rich: "Between the halves").
+- **The exits mapped onto N47's endings.** Timeout is a failure edge, not an
+  ending; the at-claim escalation is a declined claim, not an ending. Every
+  ending names Attempt n, Escalated carries its cause, and the declined claim
+  gets its own record, all in SQ7g2b, not SQ14: the new texts name
+  `refs/squadra/quarantine/<item>/<n>`, so n + 1 would point at a ref that
+  doesn't exist.
+- **The resumable exit designed** (Juval): the pending exit stores the decided
+  ending, outranks every other decision, and the ending is written last.
+  "Gated on the workspace being present" is retired.
+- **Attempt numbers.** One source until SQ14, and no test assumes the number
+  advances (in the contained flow it is always 1).
+- **The review-response path is out** (new row SQ20). Rich ruled: a review
+  answer is a fresh Attempt; once its PR opens, a PR-stage Attempt is held by
+  the fleet with no host.
+- **Eric's names and texts are binding** (Names, above), confirmed as given.
+- **The release gate** now includes SQ7g5 and SQ10 (below).
 
-Code: `workspace.py`, `manifest.py` (the bundle's filename, beside
-`outcome.json`), `engines.py`, `supervisor.py` (`_build_facts`,
-`_read_commits_present`, `_retry`, `_escalate`, `_escalate_egress`, the timeout
-path, `_relinquish`, `_finalize`, `TickSeams`, `dry_run_seams`), `dry_run.py`,
-`cleanup.py`, `status.py` (the persisted manifest result), `board.py` (the
-Reaped, Relinquished and Escalated texts, both dialects); `GLOSSARY.md`,
-`GLOSSARY-SETTLED.md`.
+Corrections to the old text: the workspace is not a clone (facts 1 and 5);
+finalize today deletes only the current Attempt's ref (`cleanup.py:149`), not
+the Increment's; timeout has no code of its own (`engines.py:540–543` routes
+it through `_retry_or_escalate`); N41's test is
+`test_b_the_commit_count_still_reads_the_workspace_and_runs_nothing`
+(`tests/test_workspace_git_dir.py:457`).
 
-- First: `/ask-eric` by hand for the two unnamed names (the bundle's
-  filename, `increment.json`'s base field; see Names), and for the no-bundle
-  wording (N43): the Reaped, Relinquished and Escalated variants that say no
-  commits were kept, and the `last_error` text ("no bundle handed over" is
-  Juval's placeholder).
-- `BundleWorkspaceAccess.import_commits(attempt) -> QuarantinedTip | None`:
-  refuse as root. Read the Attempt's bundle from the workspace's `.squadra/`
-  without following symlinks, refusing anything but a regular file, and copy
-  it host-side (under `fleet_root/<item>/`) before git reads it, so the agent
-  can't swap it mid-import. Delete the Attempt's quarantine ref first (fact
-  3), then run `fetch <bundle copy> refs/heads/<branch>:<quarantine ref>` from
-  `FLEET_HOME` (`work_dir=FLEET_HOME`), read the tip there, and delete the
-  copy. Only that one ref is fetched, whatever else the bundle lists. No git
-  runs with the workspace as `work_dir` or as a repository argument. No
-  bundle: the ref is still deleted first (unconditionally, or a stale ref
-  from a reused Attempt number would verify), and the import returns `None`,
-  which the Engine reads as no commits (N43).
-- The verification Engine, pure, in `engines.py`: takes the recorded base and
-  the facts read in `FLEET_HOME` about the `QuarantinedTip` (is-ancestor,
-  `base..tip` count) and returns a verdict. `commits_present` is that verdict,
-  counted in `FLEET_HOME`; the workspace path leaves its signature.
+**Release gate (N45, N49, N50).** gswa-backend moves to GitHub `genshift`
+first (Rich, outside squadra). Its first live run means an agent completes an
+Increment (Rich, N50). Before it: SQ7g2a, SQ7g2b, SQ7g5, SQ10, SQ13, SQ7h's
+bind-guard allowlist, SQ17, SQ18 and Rich's CODEOWNERS for `/.squadra/` and
+`/squadra.toml` on gswa-backend's `main`; and the data disk at
+`/opt/squadra/fleets` if SQ10's measurement says headroom is tight.
+
+**Facts for both halves** (checked at `2dba8a9`):
+
+- **One source for the attempt number until SQ14:** `view.facts.attempt`
+  (`supervisor.py:650`). Pass it down as an argument into `import_commits`,
+  the pending exit, the ref name and the ending record. Nothing below the
+  Manager reads the status file for it. A resume uses the pending exit's n,
+  never a recomputed one. SQ14 then changes `_build_facts` and
+  `_next_attempt` and nothing in SQ7g2's seams.
+- **In the contained flow there is no `status.json`** (only
+  `runner-wrap.sh:114–115` writes it, and nothing runs it there). So every
+  Attempt is 1, each retry replaces `<item>/1` and only the last failed
+  Attempt's commits are kept, `last_error` is written nowhere (the board
+  comment is the only record until SQ10), and exhaustion can't fire: a failing
+  contained agent would be retried without limit until SQ10's claim record
+  feeds `_build_facts` and `_next_attempt` (SQ10, item 1). No SQ7g2 test may
+  assume the number advances.
+- **Fleet root may sit outside `FLEET_HOME`** (fleet-host:
+  `/opt/squadra/fleets/<name>.fleet-root`, N49). Only its default is inside;
+  nothing may assume it.
+- **The ADO texts are edited too.** While `ado` is registered, keeping its
+  texts true is upkeep under N49's freeze, not new ADO work. Don't skip it.
+
+### SQ7g2a · the import and its verification (~1.55 d; Juval's C, A for §3)
+
+Gate: SQ7g1 done (PR #80 and its follow-up), the refresh PR merged.
+
+Code: `workspace.py`, `manifest.py` (`BUNDLE_FILENAME`, `bundle_path`),
+`engines.py` (the verification Engine), `supervisor.py` (`_build_facts`,
+`_read_commits_present`, `_finalize`, `TickSeams` and its docstring,
+`dry_run_seams`, `build_seams`), `dry_run.py`, `cleanup.py`, ADR-0002 addendum
+§3, `GLOSSARY.md`, `GLOSSARY-SETTLED.md`; `tests/test_workspace_git_dir.py`,
+`tests/test_supervisor_dry_run.py` and the cleanup tests.
+
+- `BundleWorkspaceAccess.import_commits(attempt)` returns a `QuarantinedTip`
+  or a `NoCommitsKept(cause)` (Eric's `CommitsKept`), never `None`, so the
+  no-bundle case and each refusal carry their `NoCommitsCause`. In order:
+  refuse as root (`IMPORT_REFUSED`); delete the Attempt's quarantine ref,
+  unconditionally (fact 3; a stale ref under a reused number must never
+  verify); read `.squadra/commits.bundle` without following symlinks,
+  refusing anything but a regular file (`BUNDLE_REFUSED`; absent:
+  `NO_BUNDLE`); copy it to `fleet_root/<item>/commits.bundle` before git reads
+  it, so the agent can't swap it mid-import; run `fetch <copy>
+  refs/heads/<branch>:<quarantine ref>` from `FLEET_HOME`
+  (`work_dir=FLEET_HOME`), passing the copy as an **absolute path**, since
+  fleet root may be outside `FLEET_HOME` (a failed fetch: `IMPORT_FAILED`);
+  read the tip there and delete the copy. Only that one ref is fetched,
+  whatever else the bundle lists. No git runs with the workspace as `work_dir`
+  or as a repository argument. Adjust the cause list to the refusals the
+  import actually has (Eric), but never put agent-controlled text into one:
+  every cause reaches the board.
+- The verification Engine, pure, in `engines.py`: takes the recorded base
+  commit and the facts read in `FLEET_HOME` about the `QuarantinedTip`
+  (is-ancestor, `base..tip` count) and returns a verdict. `commits_present` is
+  that verdict, counted in `FLEET_HOME`; the workspace path leaves
+  `_read_commits_present`'s signature.
 - The import is a mutating seam (fact 4). `DryRunWorkspace.import_commits`
   makes the same no-follow copy, runs a read-only `git bundle list-heads` on
   it, logs `[dry-run] WOULD import`, and approximates commits as "the bundle
-  lists the branch and its tip ≠ base". Fix the `TickSeams` docstring's
-  read/write lists.
-- **The exit sequence (SQ7g0, Q1; Juval's option C).** One sequence for every
-  exit short of finalize: retry, escalate, egress-escalate (today
-  `_escalate_egress` only tears down and leaves the workspace in place),
-  timeout and relinquish. Each trigger stays in its own code, and all five
-  call the sequence after the container is stopped:
-  1. import the Attempt's handed-over bundle into its quarantine ref (N43
-     re-ruled Q1: a bundle, not whatever commits the workspace holds);
-  2. persist the manifest result (`read_manifest`'s data, not a copy of the
-     file) under `fleet_root/<item>/`, keyed by Attempt;
-  3. `remove_workspace`.
-
-  The sequence runs unconditionally whenever the workspace exists. That
-  includes relinquish and timeout, which the gather never imports, and
-  retry and escalate, where the import runs a second time; accept that. It
-  is gated on the workspace being present and runs in that order, so a
-  rerun after an interrupted exit skips the import and the ref survives.
-  An import refusal (root, a symlinked or non-regular bundle) goes in
-  `last_error`, and the workspace is removed anyway. An exit with no bundle
-  (Rich, 2026-12-04, N43) keeps no commits: no ref, `last_error` says no
-  bundle was handed over, the board comment says no commits were kept, and
-  the workspace is removed.
+  lists the branch and its tip ≠ base". Fix the read/write lists in the
+  `TickSeams` docstring and in `dry_run_seams` (both still list
+  `commits_present` as a read), add the seam to the hand-written exhaustiveness
+  test in `tests/test_supervisor_dry_run.py`, and fix `dry_run.py`'s "clone"
+  docstrings (lines 73, 100).
 - **Retention.** Finalize deletes every `refs/squadra/quarantine/<item>/*`
-  (`delete_quarantine` for the Increment). Otherwise refs stay until a human
-  deletes them. Build nothing finer.
-- **Words.** The Reaped, Relinquished and Escalated comments (ADO and GitHub)
-  take Eric's wording: workspace removed, commits kept in quarantine ref
-  `refs/squadra/quarantine/<item>/<n>`, or Eric's no-bundle variant when the
-  Attempt handed over no bundle (never the promise unconditionally); Escalated's clean restart says to
-  inspect or delete `refs/squadra/quarantine/<item>/*` in `FLEET_HOME` first.
-  The glossary takes Eric's Quarantine ref, Attempt and Relinquish entries
-  verbatim, plus GLOSSARY-SETTLED rows (Quarantine ref; rejected quarantine
-  branch, archive; sessions `2026-10-29-eric-sq7g0-quarantine-ref-entries`).
-- Juval's tests 1 and 2 (cross-user, alternates) and the fleet-host script
-  are retired by N43: the host never opens the workspace as a repository.
-  Their place is taken by the bundle tests below.
+  (today `cleanup.finalize` deletes only the current Attempt's). Otherwise
+  refs stay until a human deletes them. Build nothing finer.
+- **Between the halves**, the exits keep SQ7g1's behaviour (teardown, then
+  remove). Retry and escalate follow a gather that imported; relinquish,
+  timeout and egress-escalate keep no commits until SQ7g2b. Harmless: nothing
+  live has a contained agent (fact 7).
+- **Words.** `GLOSSARY.md` takes Eric's 2026-12-14 Quarantine ref entry
+  verbatim (his session, section 3), and `GLOSSARY-SETTLED.md` his row
+  (section 4; date 2026-12-14; sessions
+  `2026-10-29-eric-sq7g0-quarantine-ref-entries` and
+  `2026-12-14-eric-sq7g2-names-and-texts`). Not Attempt or Relinquish: those
+  are SQ12's. Until SQ12, Relinquish still says "archives the worktree" beside
+  an entry that says the workspace is removed; Rich's ordering accepts that.
 - ADR-0002 addendum, §3: the completion triple's commits are `base..tip` of
-  the Attempt's quarantine ref in `FLEET_HOME`.
-- Tests: N41's `test_b_the_commit_count_reads_the_agent_repo…` inverted (a
-  fake `refs/remotes/origin/main` and one commit in the workspace read as
-  nothing unless the branch imports and verifies). A stale ref from Attempt n
-  never passes Attempt n+1. The import refuses on root. Bundle tests: a
-  bundle that is a symlink (pointing at a host file) or not a regular file is
-  refused and its target never read; a bundle listing extra refs (another
+  the Attempt's quarantine ref in `FLEET_HOME`, imported from
+  `commits.bundle`.
+- Tests: N41's `test_b_the_commit_count_still_reads_the_workspace_and_runs_nothing`
+  inverted (a fake `refs/remotes/origin/main` and one commit in the workspace
+  read as nothing unless the branch imports and verifies). A stale ref from
+  Attempt n never passes Attempt n+1 (a test of the key; it holds under any
+  numbering). The same-key test plants `refs/squadra/quarantine/<item>/1`
+  directly (not a "clean restart"), runs Attempt 1 with no bundle and asserts
+  the ref was deleted and the run reads as no commits, even with a valid
+  manifest; this is today's normal case, not an edge. The import refuses on
+  root. Bundle tests, run with fleet root **outside** `FLEET_HOME`: a bundle
+  that is a symlink (pointing at a host file) or not a regular file is refused
+  and its target never read; a bundle listing extra refs (another
   `refs/heads/*`, a `refs/squadra/*`) lands only the Attempt's branch; a
   bundle whose prerequisite isn't in `FLEET_HOME`, or whose tip doesn't
-  descend from the recorded base, imports nothing that verifies; a missing
-  bundle reads as no commits; marker `core.fsmonitor`, `core.sshCommand`,
-  `uploadpack.packObjectsHook`, `core.pager` and `diff.external` in the
-  workspace's config never fire during the import. The dry-run decorator
-  writes no ref. Juval's exit test: plant a
-  marker as the workspace's `core.fsmonitor` and `core.pager` and a symlink
-  pointing out of it, then run each of the five exits plus one interrupted
-  and rerun exit. Assert the marker never fired, the ref resolves to the
-  Attempt's tip, the manifest result is persisted, the workspace is gone and
-  the symlink's target is intact. Finalize deletes all the Increment's refs.
-  Juval's two no-bundle tests (N43): a workspace holding commits but no
-  bundle ends each exit with no ref, a `last_error` and the workspace
-  removed; and the same-key test, where an old
-  `refs/squadra/quarantine/<item>/1` is present when a clean restart reuses
-  Attempt 1 and leaves no bundle, so the ref must be deleted and the run must
-  read as no commits, even with a valid manifest.
+  descend from the recorded base commit, imports nothing that verifies; a
+  missing bundle reads as no commits (`NO_BUNDLE`); marker `core.fsmonitor`,
+  `core.sshCommand`, `uploadpack.packObjectsHook`, `core.pager` and
+  `diff.external` in the workspace's config never fire during the import. The
+  dry-run decorator writes no ref. Finalize deletes all the Increment's refs.
+- Juval's tests 1 and 2 (cross-user, alternates) and the fleet-host script
+  stay retired (N43): the host never opens the workspace as a repository.
 
-Cut line: the import, the Engine, `commits_present` in `FLEET_HOME`, the
-dry-run seam, the exit sequence with its five callers and its test, and the
-bundle tests can't be cut. The board-comment wording can trail into SQ7g3's
-start.
+Cut line: nothing. If it runs long, the Quarantine ref glossary entry and its
+settled row trail into SQ7g2b.
 
-**No fleet-host step.** The cross-user check and Rich's fleet-host step
-existed to choose between 2a and 2b; the 2b ruling retired them (N43). The
-uid check (fact 9) moves to the in-container runner's wiring.
+### SQ7g2b · the resumable exit and the endings (~1.85 d; after SQ12)
+
+Gate: SQ7g2a and SQ12 merged.
+
+Code: `supervisor.py` (`_retry`, `_escalate`, `_escalate_egress`,
+`_relinquish`, `_escalate_at_claim` → `_decline_claim`, `_teardown`,
+`_remove_workspace`, `_build_facts`, `TickSeams`, `dry_run_seams`),
+`engines.py` (`_timeout`, `_retry_or_escalate`, `EscalateExhausted`, the
+classification's step 0, `SweepLeak`), `domain.py` (`Reaped`, `Relinquished`,
+`Escalated`, `AttemptBudgetExhausted`, `Ending`, `CommitsKept`,
+`NoCommitsCause`, `ExitStep`), `board.py` (both dialects), `status.py`,
+`dry_run.py`, `cleanup.py`, ADR-0002 addendum §2; the lifecycle, dry-run and
+board tests.
+
+- **First: `/ask-juval` by hand on the exit record** (Rich, N50): does the
+  persisted file carry `commits_kept` and become the Attempt's exit record,
+  `exit-<n>.json`, or stay the manifest read, `manifest-read-<n>.json`?
+  Record the answer and Rich's Choice before writing the file.
+- **The triggers onto N47's endings** (Juval's table):
+
+  | Trigger | Ending | Charged | SQ7g2b | Left for SQ14 |
+  |---|---|---|---|---|
+  | `_retry` | Reaped | yes | the exit; evidence from the edge | `end_claim(…, Reaped)`; charged count from the board |
+  | `_escalate` | Escalated, exhausted | yes | the exit; n, not n + 1; the cause | compare against the charged count |
+  | `_escalate_egress` | Escalated, egress-denied | yes | the exit, so it now removes the workspace; the cause | `end_claim` |
+  | timeout (an edge) | Reaped or Escalated, exhausted | yes | drop `StopContainer` from `_timeout`'s actions, so the exit's teardown is the only one; the edge reaches the evidence | — |
+  | `_relinquish` | Relinquished | no | the exit; `claimed` still removed last | holder check; `end_claim(…, Relinquished)` |
+  | rehost | Rehosted | no | nothing; the door stays open | calls the same exit on the source, after draining its pending exits |
+  | `_decline_claim` | none: `AttemptBudgetExhausted` | — | its own record, charged = `status.attempt` | charged count from the board |
+
+- **The exit, in four steps** (Juval). (1) Decide the ending. (2) Write the
+  pending exit. (3) Teardown → import → write the manifest read (or exit
+  record) → remove the workspace, each only after the previous one worked.
+  (4) Write the ending through `_end_claim` (today tags, state and comment;
+  SQ14 swaps its body for the adapter verb), then delete the pending exit.
+  Board writes come after removal, because the texts state what the steps
+  did. The stored ending is written as decided, even if the board changed
+  meanwhile; a refused write is reported per item (N25). While an exit is
+  pending, the item stays claimed and counts against the runner cap.
+- **The pending exit** (`pending-exit.json` in `fleet_root/<item>/`,
+  `PendingExit`) stores the ending (`Ending`), n, the edge, `attempt_budget`,
+  each completed `ExitStep` and the import's result. A resume starts at the
+  first incomplete step with the stored n. It holds no path: the path to
+  remove is recomputed from `workspace_dir` and the branch through
+  `workspace_record_refusal` (N45). An unreadable pending exit sets that one
+  Increment aside (`RefusedIncrement`) and never stops the tick. If writing it
+  fails, the exit doesn't start and the item stays claimed. The dry-run
+  decorator writes none ("WOULD write the pending exit of #<id>").
+- **The `pending_exit` fact** is checked above step 0, and its only action is
+  to resume the exit. It replaces `LifecycleFacts.teardown_failed` (hardwired
+  `False`, `supervisor.py:649`) and the never-wired `SweepLeak`
+  (`engines.py:386–390`). Without it, the tick after a failed timeout teardown
+  re-classifies (container gone, no status) and lands in PROVISIONING.
+- **The exit's signature** takes only (item, Attempt n, project, workspace),
+  nothing about failure, so handoff (SQ20) and Rehosted (SQ14) can call it
+  later.
+- **Records** (Eric's names). Every ending names Attempt n:
+  `EscalateExhausted(attempt + 1)` at `engines.py:558` goes. Escalated's cause
+  is derived from the edge (`IMMEDIATE_ESCALATION_EDGES`, `domain.py:434`),
+  not stored beside it. `Escalated.cap` → `attempt_budget` and
+  `domain.py:225`'s "retry budget" → "attempt budget" land here, not in SQ14
+  (SQ12 has merged). `Reaped.evidence: str` → `Reaped.edge: FailureEdge`,
+  worded by one `evidence_of(edge)` shared by both dialects and `last_error`.
+  Reaped, Relinquished and Escalated each require `commits_kept`, so a writer
+  with no Attempt has nothing to pass. `_escalate_at_claim` becomes
+  `_decline_claim` and writes `AttemptBudgetExhausted(charged,
+  attempt_budget)`, no ending.
+- **Texts.** Eric's, verbatim (his session, section 2): Reaped, Relinquished,
+  Escalated (exhausted and egress-denied) and the declined claim, in both
+  dialects, each with the commits clause ("commits kept in quarantine ref …"
+  or "no commits kept: <cause>"); the `last_error` lines wherever a status
+  file exists. Gone: n + 1, "retry cap", "triage via the status file" and the
+  clean-restart recipe. The egress text names no host.
+- **Retention of the manifest read:** as `status.json` beside it; nothing
+  deletes it.
+- ADR-0002 addendum §2: "every exit short of finalize removes the workspace"
+  becomes true (egress-escalate didn't); remove its SQ7g1-interim sentence.
+- Tests: Juval's exit test (plant a marker as the workspace's
+  `core.fsmonitor` and `core.pager` and a symlink pointing out of it; run each
+  of the five triggers plus one interrupted and rerun exit; the marker never
+  fired, the ref resolves to the Attempt's tip, the manifest read is
+  persisted, the workspace is gone, the symlink's target is intact). Juval's
+  fail-once tests: a fake sandbox whose teardown fails once (workspace and
+  pending exit survive that tick; the next tick resumes, tears down and
+  removes; the pending exit goes), then the same with `remove_workspace`
+  failing once. A resume after a failed timeout teardown writes the decided
+  ending, not a re-classification. The no-bundle exit test (a workspace with
+  commits but no bundle ends each exit with no ref, the no-commits text and
+  the workspace removed). Eric's render test: every ending, both dialects,
+  with a kept ref and without, after a real exit; the number after "Attempt"
+  equals the ref's n, the named ref resolves in `FLEET_HOME`, and "no commits
+  kept: " appears exactly when the ref doesn't exist. The dry-run
+  exhaustiveness test covers the pending-exit and manifest-read seams.
+
+Cut line: the pending exit carrying the decided ending, the `pending_exit`
+fact, the ordered exit with the ending last, the four callers plus timeout,
+and the fail-once and exit tests can't be cut. The ending records and their
+texts (n, the cause, the declined claim, the Reaped, Relinquished and
+Escalated texts) can trail into SQ7g3's start together, never in part:
+changing n without the texts makes ADO's "next attempt would be {attempt}"
+false.
+
+**No fleet-host step** in either half. The cross-user check and Rich's
+fleet-host step existed to choose between 2a and 2b; the 2b ruling retired
+them (N43). The uid check (fact 9) moves to the in-container runner's wiring
+(SQ10).
 
 ### SQ7g3 · `ResolvedRemote`, `FleetHome` and the push contract (~0.75 d; Juval's D, A for §1, the rest of E)
 
@@ -486,7 +665,7 @@ stop at a green commit and add an SQ7g3b row for what's left. Never cut the
 - The dry-run approximation's polish (e.g. reporting the would-be commit count
   from `bundle list-heads` plus the recorded base instead of "tip ≠ base").
 
-### SQ7g5 · the agent's side of the bundle (~0.5 d; N43; after SQ7g2, which fixes the bundle contract)
+### SQ7g5 · the agent's side of the bundle (~0.5 d; N43; after SQ7g2a, which fixes the bundle contract)
 
 Code: `domain.py` (`IncrementContext`), `manifest.py` (`write_increment_context`),
 `supervisor.py` (where `increment.json` is written), `_templates/runner-skill.md`,
@@ -494,11 +673,11 @@ README (the upgrade line); the manifest and scaffold tests. Not
 `runner-wrap.sh` (N43).
 
 - `increment.json` gains the recorded base (SQ7g1 records it host-side),
-  under the name Eric gave in SQ7g2. The host writes it before launch, as
+  as `base_commit` (Eric, N44). The host writes it before launch, as
   today's fields.
 - The runner-skill template's final act becomes two writes: the bundle of the
   Attempt's branch from that base (`git bundle create`, run by the agent in
-  its own workspace) into the filename SQ7g2 fixed, then `outcome.json`
+  its own workspace) into `.squadra/commits.bundle` (Eric, N50), then `outcome.json`
   last, so a valid manifest still implies a completed run. Its contract text
   says the bundle is how commits reach the host, and that the host reads
   nothing else of the repository.
@@ -521,6 +700,9 @@ Cut line: the base field and the template's bundle step can't be cut.
 
 - Wiring the push (G2), the PR create, or the in-container runner (the
   command override).
+- The review-response path (SQ20, N50): a review answer is a fresh Attempt
+  (Rich, N50), and nothing is built for it here.
+- SQ12's glossary and ADR-0007 (its own unit) and SQ14's claim contract.
 - SQ7f (the shared supported-remote check) and SQ7h (the compose-boundary
   guard and host-held compose copy). SQ7h's host-held copy changes what
   app-backend's `..` resolves to, so it needs app-backend's `FLEET_WORKSPACE`
