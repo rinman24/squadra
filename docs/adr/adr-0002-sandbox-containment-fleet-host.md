@@ -247,15 +247,22 @@ The agent hands its commits over as a git bundle of its branch from the base
 commit, `.squadra/commits.bundle` in its workspace (2b, ledger N43). Once the
 Attempt's container has exited, the supervisor imports it during fact-gathering
 (`WorkspaceAccess.import_commits`, a write that the dry-run decorator absorbs), in
-this order: it refuses to run as root; it deletes the Attempt's quarantine ref,
-`refs/squadra/quarantine/<item>/<attempt>`, unconditionally, because an attempt
-number can be claimed more than once and a ref left under it must never verify as
-the new Attempt's; it copies the bundle to `fleet_root/<item>/commits.bundle`
-without following a symlink at the workspace, `.squadra` or the bundle, refusing
-anything but a regular file, so the agent can't point the host at a host file or
-change the bundle while git reads it; and it fetches only `refs/heads/<branch>`
-from that copy, by absolute path, into the quarantine ref, in `FLEET_HOME` (no
-tags, no `FETCH_HEAD`), whatever else the bundle lists. No git runs with the
+this order: it refuses to run as root; it copies the bundle to
+`fleet_root/<item>/commits.bundle` without following a symlink at the workspace,
+`.squadra` or the bundle, refusing anything but a regular file, so the agent can't
+point the host at a host file or change the bundle while git reads it; it fetches
+only `refs/heads/<branch>` from that copy, by absolute path, into a scratch ref,
+`refs/squadra/import/<item>/<attempt>`, in `FLEET_HOME` (no tags, no
+`FETCH_HEAD`), whatever else the bundle lists; and only once that resolves to a
+commit does it point the Attempt's quarantine ref,
+`refs/squadra/quarantine/<item>/<attempt>`, at it. The import never deletes a
+quarantine ref, so a later tick's re-import can't destroy one an earlier tick
+kept. An attempt number can be claimed more than once, and a ref left under it
+must never verify as the new Attempt's, so the **claim** retires it: after the
+claim's fetch and before the base commit is recorded,
+`CleanupAccess.retire_quarantine_ref(item, attempt)` deletes it, and a failed
+retire claims nothing (Juval, ledger N52; this replaces the import's delete-first
+step). No git runs with the
 workspace as its working directory or as a repository argument: the host reads
 the bundle as a file, so the workspace's config, hooks and alternates never come
 into play. The result is `CommitsKept`: the `QuarantinedTip`, or `NoCommitsKept`
