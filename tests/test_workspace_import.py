@@ -15,6 +15,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -32,6 +33,7 @@ from squadra.status import FleetStatus, write
 from squadra.supervisor import (
     TickSeams,
     _read_commits_present,  # pyright: ignore[reportPrivateUsage]
+    dry_run_seams,
     run_tick,
 )
 from squadra.workspace import (
@@ -399,6 +401,27 @@ def test_a_tip_that_is_not_a_commit_never_reaches_the_quarantine_ref(fleet: _Fle
     assert not any(ref.startswith("refs/squadra/") for ref in fleet.refs())
 
 
+def test_the_import_logs_what_it_kept(fleet: _Fleet, capsys: pytest.CaptureFixture[str]) -> None:
+    # The only record of a no-bundle exit until SQ7g2b's board texts: the access
+    # that knows whether the ref is real states it, in the same words as before.
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.NO_BUNDLE)
+    fleet.commit()
+    fleet.hand_over()
+    assert isinstance(fleet.import_commits(), QuarantinedTip)
+
+    lines: list[str] = capsys.readouterr().out.splitlines()
+    assert [_untimed(line) for line in lines] == [
+        f"supervisor: import: #{_ITEM} Attempt 1: no commits kept: no bundle handed over",
+        f"supervisor: import: #{_ITEM} Attempt 1: commits kept in quarantine ref "
+        f"{quarantine_ref(_ITEM, 1)}",
+    ]
+
+
+def _untimed(line: str) -> str:
+    """A log line without its leading ``[<timestamp>] ``."""
+    return re.sub(r"^\[[^\]]+\] ", "", line)
+
+
 # --- through a real tick ------------------------------------------------------------
 
 
@@ -548,6 +571,39 @@ def test_a_stale_status_never_destroys_the_earlier_attempts_ref(
     assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == tip
     assert "no commits kept: no bundle handed over" in capsys.readouterr().out
     assert "fleet:awaiting-pr-approval" not in fake_board.issues[_ITEM].tags
+
+
+def test_under_dry_run_no_unprefixed_line_names_a_quarantine_ref(
+    fleet: _Fleet,
+    fleet_root: Path,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Review nit 6: a dry run writes no ref, so no line may claim one as kept. The
+    # tick names no ref itself; the dry-run access says WOULD.
+    fleet.commit()
+    fleet.hand_over()
+    _seed_exited_attempt(fleet, fleet_root, fake_sandbox, make_issue, make_status, exit_code=0)
+    make_issue(8, title="y")  # a claim too, so the dry-run retire is planned
+    config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
+    before: list[str] = fleet.refs()
+    capsys.readouterr()
+
+    seams: TickSeams = dry_run_seams(
+        _tick_seams(fleet, fleet_root, make_seams, read_manifest=_valid_manifest)
+    )
+    assert run_tick(seams, config) == 0
+
+    lines: list[str] = capsys.readouterr().out.splitlines()
+    naming: list[str] = [line for line in lines if "refs/squadra/quarantine/" in line]
+    assert any(f"WOULD import refs/heads/{_BRANCH}" in line for line in naming)
+    assert any("WOULD delete quarantine ref refs/squadra/quarantine/8/1" in line for line in naming)
+    assert [line for line in naming if "[dry-run]" not in line] == []
+    assert fleet.refs() == before
 
 
 def _valid_manifest(_workspace: Path) -> ManifestRead:

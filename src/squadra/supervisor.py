@@ -136,7 +136,6 @@ from squadra.workspace import (
     BaseCommit,
     BundleWorkspaceAccess,
     CommitsKept,
-    NoCommitsKept,
     QuarantinedTip,
     WorkspaceAccess,
     quarantine_ref,
@@ -696,24 +695,18 @@ def _import_and_verify(
     """Import an exited Attempt's bundle into its quarantine ref, then verify it.
 
     The import only adds to the quarantine ref; the claim retired whatever an
-    earlier claim left under this number (Juval, ledger N52). With no recorded
-    base commit nothing verifies (fail closed): the commits are never counted
-    against anything else.
+    earlier claim left under this number (Juval, ledger N52). The import logs
+    what it kept itself: only the access knows whether a ref was written, so
+    the tick states nothing about it (and so needs no dry-run case). With no
+    recorded base commit nothing verifies (fail closed): the commits are never
+    counted against anything else.
     """
     workspace: Path = _workspace_for(branch, config)
     kept: CommitsKept = seams.workspace.import_commits(item_id, attempt, branch, workspace)
-    _log(f"import: #{item_id} Attempt {attempt}: {_commits_clause(kept)}")
     base: BaseCommit | None = _read_base_commit(item_id, config.fleet_root)
     if base is None:
         return False
     return seams.commits_present(FleetHome(config.fleet_home), base, kept)
-
-
-def _commits_clause(kept: CommitsKept) -> str:
-    """Word what an import kept, as the log line states it."""
-    if isinstance(kept, NoCommitsKept):
-        return f"no commits kept: {kept.cause}"
-    return f"commits kept in quarantine ref {kept.ref}"
 
 
 def _absent_manifest() -> ManifestRead:

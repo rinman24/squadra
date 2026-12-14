@@ -45,6 +45,7 @@ tick kept.
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 import os
 from pathlib import Path
@@ -472,11 +473,16 @@ class BundleWorkspaceAccess:
         re-import on a later tick, with the bundle gone, leaves an earlier
         tick's tip kept (Juval, ledger N52).
 
-        No git runs with the workspace as its working directory or as a
-        repository argument: the bundle is read as a file, so the workspace's
-        config, hooks and alternates never come into play. Never raises.
+        Logs one line naming what was kept (the only record of a no-bundle exit
+        until SQ7g2b's board texts): this access knows whether the ref is real,
+        so the claim is made here, not by the tick. No git runs with the
+        workspace as its working directory or as a repository argument: the
+        bundle is read as a file, so the workspace's config, hooks and
+        alternates never come into play. Never raises.
         """
-        return self._import(item_id, attempt, branch, workspace)
+        kept: CommitsKept = self._import(item_id, attempt, branch, workspace)
+        _log(f"import: #{item_id} Attempt {attempt}: {commits_clause(kept)}")
+        return kept
 
     def _import(self, item_id: int, attempt: int, branch: str, workspace: Path) -> CommitsKept:
         """Run the import's steps; see :meth:`import_commits`."""
@@ -538,3 +544,16 @@ class BundleWorkspaceAccess:
         if kept.returncode != 0:
             return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
         return QuarantinedTip(attempt=attempt, ref=ref, sha=sha)
+
+
+def commits_clause(kept: CommitsKept) -> str:
+    """Word what an import kept, as the import's log line states it."""
+    if isinstance(kept, NoCommitsKept):
+        return f"no commits kept: {kept.cause}"
+    return f"commits kept in quarantine ref {kept.ref}"
+
+
+def _log(message: str) -> None:
+    """Emit one timestamped log line (matches ``supervisor._log``, whose tick it runs in)."""
+    stamp: str = datetime.now(UTC).isoformat(timespec="seconds")
+    print(f"[{stamp}] supervisor: {message}")
