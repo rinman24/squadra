@@ -237,12 +237,37 @@ path (a symlinked `FLEET_HOME` puts them beside its target, on its volume), and 
 absolute `[pipeline] workspace_dir` may move them, never overlapping `FLEET_HOME`
 or `fleet_root`. Every exit short of finalize removes the workspace (without
 following symlinks); nothing is archived. Realized by `WorkspaceAccess`
-(`BundleWorkspaceAccess`) and `CleanupAccess.remove_workspace`. Interim, SQ7g1
-only: `commits_present` still counts `<base commit>..HEAD` in the workspace, so
-until SQ7g2 that answer is the agent's.
+(`BundleWorkspaceAccess`) and `CleanupAccess.remove_workspace`. Interim, until
+SQ7g2b: egress-escalate still leaves the workspace in place, and the other exits
+tear down and remove without the resumable exit sequence.
 
-**§3 (SQ7g2):** the completion triple's commits are `base..tip` of the Attempt's
-quarantine ref in `FLEET_HOME`, imported from the agent's bundle.
+**§3, restated: the completion triple's commits are `base..tip` of the Attempt's
+quarantine ref in `FLEET_HOME`, imported from the bundle its agent handed over.**
+The agent hands its commits over as a git bundle of its branch from the base
+commit, `.squadra/commits.bundle` in its workspace (2b, ledger N43). Once the
+Attempt's container has exited, the supervisor imports it during fact-gathering
+(`WorkspaceAccess.import_commits`, a write that the dry-run decorator absorbs), in
+this order: it refuses to run as root; it deletes the Attempt's quarantine ref,
+`refs/squadra/quarantine/<item>/<attempt>`, unconditionally, because an attempt
+number can be claimed more than once and a ref left under it must never verify as
+the new Attempt's; it copies the bundle to `fleet_root/<item>/commits.bundle`
+without following a symlink at the workspace, `.squadra` or the bundle, refusing
+anything but a regular file, so the agent can't point the host at a host file or
+change the bundle while git reads it; and it fetches only `refs/heads/<branch>`
+from that copy, by absolute path, into the quarantine ref, in `FLEET_HOME` (no
+tags, no `FETCH_HEAD`), whatever else the bundle lists. No git runs with the
+workspace as its working directory or as a repository argument: the host reads
+the bundle as a file, so the workspace's config, hooks and alternates never come
+into play. The result is `CommitsKept`: the `QuarantinedTip`, or `NoCommitsKept`
+with a closed, host-written cause (no bundle handed over, bundle refused, import
+refused, import failed). The commits are then counted in `FLEET_HOME` against the
+recorded base commit, never against the base ref: the tip must descend from the
+base commit and `base_commit..tip` must be non-empty (a pure Engine,
+`verify_quarantined_tip`). No bundle, a refusal, a failed import or no recorded
+base commit all read as no commits. A dry run copies the bundle into a temporary
+directory, lists its heads read-only and approximates the verdict as "the bundle
+lists the branch and its tip is not the base commit". Finalize deletes every
+quarantine ref of the Increment; otherwise they stay until a human deletes them.
 
 **§1 (SQ7g3):** the push runs from `FLEET_HOME` to the `ResolvedRemote`, from the
 verified quarantine ref, under the tick lock.
