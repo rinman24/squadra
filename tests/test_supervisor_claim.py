@@ -384,7 +384,7 @@ def test_cap_zero_suppresses_claims_only(
 
     assert fake_sandbox.launches == []  # no claim
     assert fake_board.item_state(5) == Lifecycle.QUEUED
-    assert fake_cleanup.deleted_quarantines == [(40, 1)]  # finalize still ran
+    assert fake_cleanup.deleted_quarantines == [40]  # finalize still ran
 
 
 def test_parent_scope_filter_limits_claims(

@@ -16,27 +16,42 @@ makes the workspace at it. So a workspace exists only if its Attempt's base
 commit was recorded first. Removing a workspace is cleanup's
 (:meth:`squadra.cleanup.CleanupAccess.remove_workspace`).
 
-``BundleWorkspaceAccess`` is the concrete adapter, named for 2b's transport (the
-agent hands its commits over as a bundle, ledger N43); the import itself arrives
-with SQ7g2. Its git runner is injected (mirroring ``AzCliAdo.run``) so unit and
-contract tests drive it against fakes. Its fetch authenticates through
-:mod:`squadra.remote_auth` with the credential the supervisor's preflight probes
-(:class:`squadra.repo.TargetRemote`). The dry-run wrapper lives in
-:mod:`squadra.dry_run`.
+Once the Attempt's container has exited, :meth:`~WorkspaceAccess.import_commits`
+brings its commits to the host: the agent hands them over as a bundle,
+``.squadra/commits.bundle`` (:func:`squadra.manifest.bundle_path`), and the host
+imports that bundle's one branch into the Attempt's **quarantine ref** in
+``FLEET_HOME``. The host reads the bundle as a file, without following symlinks,
+and never opens the workspace as a repository: no git runs with the workspace as
+its working directory or as a repository argument after launch (ADR-0002 §3,
+SQ7g addendum). The result is a :data:`CommitsKept`: a :class:`QuarantinedTip`,
+or :class:`NoCommitsKept` with its :class:`NoCommitsCause`. Whether the kept
+commits count is decided in ``FLEET_HOME`` from the recorded base commit
+(:func:`squadra.engines.verify_quarantined_tip`).
 
-The **quarantine ref** that will hold an Attempt's imported commits in
-``FLEET_HOME`` is built by one function, :func:`quarantine_ref`.
+``BundleWorkspaceAccess`` is the concrete adapter, named for 2b's transport (the
+agent hands its commits over as a bundle, ledger N43). Its git runner is injected
+(mirroring ``AzCliAdo.run``) so unit and contract tests drive it against fakes.
+Its fetch authenticates through :mod:`squadra.remote_auth` with the credential
+the supervisor's preflight probes (:class:`squadra.repo.TargetRemote`). The
+dry-run wrapper lives in :mod:`squadra.dry_run`.
+
+The quarantine ref is built by one function, :func:`quarantine_ref`, and the
+Increment's refs are found under :func:`quarantine_prefix`.
 """
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 from typing import Final, Protocol
 
 from squadra.git_host import host_git_argv
+from squadra.manifest import BUNDLE_FILENAME
 from squadra.remote_auth import RemoteCredential, remote_git_argv
 
 # A full object name: SHA-1 (40 hex) or SHA-256 (64 hex), lowercase as git prints it.
@@ -63,6 +78,15 @@ class BaseCommit:
             raise ValueError(f"a base commit is a full object name, got {self.sha!r}")
 
 
+def quarantine_prefix(item_id: int) -> str:
+    """Return the prefix every quarantine ref of the Increment ``item_id`` sits under.
+
+    ``refs/squadra/quarantine/<item>/``, with the trailing slash, so item 7's
+    prefix never matches item 70's refs. Finalize deletes everything under it.
+    """
+    return f"refs/squadra/quarantine/{item_id}/"
+
+
 def quarantine_ref(item_id: int, attempt: int) -> str:
     """Return the Attempt's quarantine ref in ``FLEET_HOME``.
 
@@ -70,7 +94,54 @@ def quarantine_ref(item_id: int, attempt: int) -> str:
     Increment, so a stale ref from Attempt n can't pass Attempt n+1's
     verification. Commits are pushed from it, never "released" or "promoted".
     """
-    return f"refs/squadra/quarantine/{item_id}/{attempt}"
+    return f"{quarantine_prefix(item_id)}{attempt}"
+
+
+@dataclass(frozen=True, slots=True)
+class QuarantinedTip:
+    """An Attempt's commits, kept: the tip its import wrote to its quarantine ref.
+
+    A Whole Value: ``attempt`` is the Attempt's number, ``ref`` its quarantine ref
+    in ``FLEET_HOME`` (built by :func:`quarantine_ref`, never by hand) and ``sha``
+    the full object name the ref held when the import read it back. Kept is not
+    verified: whether these are the Attempt's commits is decided from the
+    recorded base commit (:func:`squadra.engines.verify_quarantined_tip`).
+    """
+
+    attempt: int
+    ref: str
+    sha: str
+
+    def __post_init__(self) -> None:
+        """Refuse anything but a full, lowercase object name."""
+        if _FULL_SHA.fullmatch(self.sha) is None:
+            raise ValueError(f"a quarantined tip is a full object name, got {self.sha!r}")
+
+
+class NoCommitsCause(StrEnum):
+    """Why an Attempt kept no commits: a closed set of host-written phrases.
+
+    A ``cause``, not a ``reason``: each value is fixed text the host writes, so
+    nothing the agent controls ever reaches the board through it (Eric, N50).
+    ``NO_BUNDLE``'s phrase is N43's search string for the in-run checkpoint's
+    trigger; it is never reworded.
+    """
+
+    NO_BUNDLE = "no bundle handed over"
+    BUNDLE_REFUSED = "bundle refused: not a regular file"
+    IMPORT_REFUSED = "import refused: running as root"
+    IMPORT_FAILED = "import failed: the bundle could not be fetched"
+
+
+@dataclass(frozen=True, slots=True)
+class NoCommitsKept:
+    """An Attempt's import kept no commits, for a ``cause`` the host names."""
+
+    cause: NoCommitsCause
+
+
+# What an Attempt's import kept: the quarantined tip, or no commits and why.
+CommitsKept = QuarantinedTip | NoCommitsKept
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,13 +172,96 @@ class WorkspaceAccess(Protocol):
         """Make the Attempt's workspace at ``workspace``, on ``branch`` at ``base``."""
         ...
 
+    def import_commits(
+        self, item_id: int, attempt: int, branch: str, workspace: Path
+    ) -> CommitsKept:
+        """Import the Attempt's handed-over bundle into its quarantine ref (a write)."""
+        ...
+
 
 GitRun = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 
 
-def _run_git(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+def run_git(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
     """Run a git argv, capturing output; never raises on a non-zero exit."""
     return subprocess.run(list(args), capture_output=True, text=True, check=False)
+
+
+_DIR_FLAGS: Final[int] = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# O_NONBLOCK: opening a FIFO the agent planted must never block the tick.
+_FILE_FLAGS: Final[int] = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_COPY_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+_COPY_CHUNK: Final[int] = 1 << 20
+
+
+def copy_bundle(workspace: Path, destination: Path) -> NoCommitsCause | None:
+    """Copy the workspace's ``.squadra/commits.bundle`` to ``destination``, following no link.
+
+    Returns ``None`` once ``destination`` holds a byte-for-byte copy, else the
+    cause. Every component under the host-made ``workspace`` (the workspace
+    itself, ``.squadra``, the bundle) is opened relative to its parent with
+    ``O_NOFOLLOW``, so a symlink the agent planted at any of them is refused and
+    its target never opened. The bundle must be a regular file, checked before
+    it is opened and again on the open descriptor (the same inode both times),
+    so a FIFO, a device or a swapped file is refused too. Absent anywhere along
+    the path: :attr:`NoCommitsCause.NO_BUNDLE`. Anything refused:
+    :attr:`~NoCommitsCause.BUNDLE_REFUSED`. A failed copy (the host's own
+    disk): :attr:`~NoCommitsCause.IMPORT_FAILED`, with nothing left behind.
+
+    ``destination`` is replaced: an earlier copy there is unlinked first, then
+    the copy is created exclusively. The copy is what git reads, so the agent
+    can't change the bundle between the check and the fetch.
+    """
+    opened: list[int] = []
+    try:
+        try:
+            opened.append(os.open(workspace, _DIR_FLAGS))
+            opened.append(os.open(".squadra", _DIR_FLAGS, dir_fd=opened[-1]))
+            seen: os.stat_result = os.stat(
+                BUNDLE_FILENAME, dir_fd=opened[-1], follow_symlinks=False
+            )
+            if not stat.S_ISREG(seen.st_mode):
+                return NoCommitsCause.BUNDLE_REFUSED
+            opened.append(os.open(BUNDLE_FILENAME, _FILE_FLAGS, dir_fd=opened[-1]))
+        except FileNotFoundError:
+            return NoCommitsCause.NO_BUNDLE
+        except OSError:
+            return NoCommitsCause.BUNDLE_REFUSED
+        held: os.stat_result = os.fstat(opened[-1])
+        same: bool = (held.st_dev, held.st_ino) == (seen.st_dev, seen.st_ino)
+        if not (stat.S_ISREG(held.st_mode) and same):
+            return NoCommitsCause.BUNDLE_REFUSED
+        return _copy_out(opened[-1], destination)
+    finally:
+        for descriptor in reversed(opened):
+            os.close(descriptor)
+
+
+def _copy_out(source: int, destination: Path) -> NoCommitsCause | None:
+    """Write everything readable from ``source`` to a fresh ``destination``."""
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.unlink(missing_ok=True)
+        target: int = os.open(destination, _COPY_FLAGS, 0o600)
+    except OSError:
+        return NoCommitsCause.IMPORT_FAILED
+    try:
+        while chunk := os.read(source, _COPY_CHUNK):
+            os.write(target, chunk)
+    except OSError:
+        os.close(target)
+        _unlink_quietly(destination)
+        return NoCommitsCause.IMPORT_FAILED
+    os.close(target)
+    return None
+
+
+def _unlink_quietly(path: Path) -> None:
+    """Remove a host-side copy; a failure is left for the next import's unlink."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return
 
 
 def _remove_partial(workspace: Path) -> None:
@@ -132,20 +286,27 @@ class BundleWorkspaceAccess:
     ``fleet_home`` is the repo squadra operates on. ``credential`` resolves the
     credential for its target remote at fetch time (in production
     :meth:`squadra.repo.TargetRemote.credential`); it is required, so no fetch
-    can fall back to ambient credentials. ``run`` is the git runner (the test seam).
+    can fall back to ambient credentials. ``fleet_root`` is where the import
+    copies a bundle before git reads it (``fleet_root/<item>/commits.bundle``);
+    it is required too, since it may sit outside ``FLEET_HOME`` (N49). ``run``
+    is the git runner and ``geteuid`` the effective uid (the test seams).
     """
 
     def __init__(
         self,
         fleet_home: str | Path,
-        run: GitRun = _run_git,
+        run: GitRun = run_git,
         *,
         credential: Callable[[], RemoteCredential | None],
+        fleet_root: Path,
+        geteuid: Callable[[], int] = os.geteuid,
     ) -> None:
-        """Bind the access to its repo root, a git runner and a credential."""
+        """Bind the access to its repo root, a git runner, a credential and a fleet root."""
         self._fleet_home = Path(fleet_home)
         self._run = run
         self._credential = credential
+        self._fleet_root = fleet_root
+        self._geteuid = geteuid
 
     def read_base(self, base_branch: str) -> BaseCommit | None:
         """``rev-parse`` ``origin/<base_branch>`` to a commit in ``FLEET_HOME``; ``None`` on failure."""
@@ -265,3 +426,78 @@ class BundleWorkspaceAccess:
         if listed.returncode != 0:
             return None
         return tuple(name for name in listed.stdout.split() if name)
+
+    def import_commits(
+        self, item_id: int, attempt: int, branch: str, workspace: Path
+    ) -> CommitsKept:
+        """Import the Attempt's handed-over bundle into its quarantine ref in ``FLEET_HOME``.
+
+        In order, each step only after the last one worked:
+
+        1. Refuse to run as root (:attr:`NoCommitsCause.IMPORT_REFUSED`), so
+           squadra never writes ``FLEET_HOME`` as root.
+        2. Delete the Attempt's quarantine ref, unconditionally: an attempt
+           number can be claimed more than once, so a ref an earlier Attempt
+           left under this number is never read as this one's.
+        3. Copy ``.squadra/commits.bundle`` to ``fleet_root/<item>/commits.bundle``
+           without following symlinks (:func:`copy_bundle`; absent:
+           ``NO_BUNDLE``, not a regular file: ``BUNDLE_REFUSED``).
+        4. Fetch only ``refs/heads/<branch>`` from that copy into the quarantine
+           ref, in ``FLEET_HOME`` (no tags, no ``FETCH_HEAD``), whatever else the
+           bundle lists. The copy is passed as an absolute path, since fleet
+           root may sit outside ``FLEET_HOME``. A missing branch, a prerequisite
+           ``FLEET_HOME`` lacks or a ref that isn't a commit: ``IMPORT_FAILED``,
+           and no ref is left behind.
+        5. Read the tip back, then delete the copy (whatever happened).
+
+        No git runs with the workspace as its working directory or as a
+        repository argument: the bundle is read as a file, so the workspace's
+        config, hooks and alternates never come into play. Never raises.
+        """
+        if self._geteuid() == 0:
+            return NoCommitsKept(NoCommitsCause.IMPORT_REFUSED)
+        ref: str = quarantine_ref(item_id, attempt)
+        if not self._delete_ref(ref):
+            return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+        copy: Path = (self._fleet_root / str(item_id) / BUNDLE_FILENAME).absolute()
+        try:
+            refused: NoCommitsCause | None = copy_bundle(workspace, copy)
+            if refused is not None:
+                return NoCommitsKept(refused)
+            return self._fetch(attempt, branch, ref, copy)
+        finally:
+            _unlink_quietly(copy)
+
+    def _delete_ref(self, ref: str) -> bool:
+        """``update-ref -d`` the ref in ``FLEET_HOME`` (an absent ref exits 0)."""
+        deleted = self._run(host_git_argv("update-ref", "-d", ref, work_dir=self._fleet_home))
+        return deleted.returncode == 0
+
+    def _fetch(self, attempt: int, branch: str, ref: str, copy: Path) -> CommitsKept:
+        """Fetch the one branch from the bundle copy into ``ref``; read its tip back."""
+        fetched = self._run(
+            host_git_argv(
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--",
+                str(copy),
+                f"refs/heads/{branch}:{ref}",
+                work_dir=self._fleet_home,
+            )
+        )
+        if fetched.returncode != 0:
+            self._delete_ref(ref)
+            return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+        tip = self._run(
+            host_git_argv(
+                "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", work_dir=self._fleet_home
+            )
+        )
+        sha: str = tip.stdout.strip()
+        if tip.returncode != 0 or _FULL_SHA.fullmatch(sha) is None:
+            self._delete_ref(ref)
+            return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+        return QuarantinedTip(attempt=attempt, ref=ref, sha=sha)

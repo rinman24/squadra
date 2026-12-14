@@ -11,21 +11,34 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import subprocess
 
-from squadra.workspace import BaseCommit, WorkspaceCreateResult
+from squadra.workspace import (
+    BaseCommit,
+    CommitsKept,
+    NoCommitsCause,
+    NoCommitsKept,
+    WorkspaceCreateResult,
+)
 
 FAKE_BASE: BaseCommit = BaseCommit("b" * 40)
 
 
 @dataclass
 class FakeWorkspace:
-    """``WorkspaceAccess`` fake: records operations, seedable failures."""
+    """``WorkspaceAccess`` fake: records operations, seedable failures.
+
+    ``kept`` is what every import returns (default: no bundle handed over).
+    """
 
     base: BaseCommit | None = FAKE_BASE
     fail_branches: set[str] = field(default_factory=set[str])
+    kept: CommitsKept = NoCommitsKept(NoCommitsCause.NO_BUNDLE)
 
     fetched: list[str] = field(default_factory=list[str])
     created: list[tuple[str, Path, BaseCommit]] = field(
         default_factory=list[tuple[str, Path, BaseCommit]]
+    )
+    imported: list[tuple[int, int, str, Path]] = field(
+        default_factory=list[tuple[int, int, str, Path]]
     )
 
     def read_base(self, base_branch: str) -> BaseCommit | None:
@@ -41,6 +54,13 @@ class FakeWorkspace:
         """Record the create; honor a seeded branch failure."""
         self.created.append((branch, workspace, base))
         return WorkspaceCreateResult(created=branch not in self.fail_branches, branch=branch)
+
+    def import_commits(
+        self, item_id: int, attempt: int, branch: str, workspace: Path
+    ) -> CommitsKept:
+        """Record the import; return the seeded result."""
+        self.imported.append((item_id, attempt, branch, workspace))
+        return self.kept
 
 
 def _verb(argv: Sequence[str]) -> tuple[str, ...]:

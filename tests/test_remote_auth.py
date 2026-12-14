@@ -164,7 +164,9 @@ def test_probe_and_claim_fetch_present_the_same_credential(
     probe_git = _Recorder()
     remote = TargetRemote(tmp_path, run=_Origin(url), probe_run=probe_git, environ={})
     fetch_git = _Recorder()
-    workspace = BundleWorkspaceAccess(tmp_path, run=fetch_git, credential=remote.credential)
+    workspace = BundleWorkspaceAccess(
+        tmp_path, run=fetch_git, credential=remote.credential, fleet_root=tmp_path / "fleet-root"
+    )
 
     probe: RemoteAuthProbe = remote.probe()
     workspace.fetch_base("main")
@@ -186,7 +188,9 @@ def test_unknown_host_fails_closed_for_probe_and_fetch(tmp_path: Path) -> None:
         environ={},
     )
     fetch_git = _Recorder()
-    workspace = BundleWorkspaceAccess(tmp_path, run=fetch_git, credential=remote.credential)
+    workspace = BundleWorkspaceAccess(
+        tmp_path, run=fetch_git, credential=remote.credential, fleet_root=tmp_path / "fleet-root"
+    )
 
     assert remote.probe() == RemoteAuthProbe(ok=False, host="gitlab.example.com")
     assert workspace.fetch_base("main") is None

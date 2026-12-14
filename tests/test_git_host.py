@@ -138,7 +138,9 @@ def test_workspace_create_does_not_fire_a_planted_hook(tmp_path: Path) -> None:
     # The origin is a local bare repo, which has no remote credential: stand in an
     # SSH-shaped one (no ``-c`` overrides) so the real fetch runs against it.
     local = RemoteCredential(CredentialKind.SSH, "localhost", ())
-    access = BundleWorkspaceAccess(fleet_home=repo, credential=lambda: local)
+    access = BundleWorkspaceAccess(
+        fleet_home=repo, credential=lambda: local, fleet_root=tmp_path / "fleet-root"
+    )
     base = access.fetch_base(branch)
     assert base is not None
     result = access.create("feat/increment-x-a1", tmp_path / "ws-x", base)
@@ -156,7 +158,7 @@ def test_quarantine_delete_does_not_fire_a_planted_hook(tmp_path: Path) -> None:
 
     cleanup = DeterministicCleanup(fleet_home=repo, run=_run_quiet, teardown=lambda _p: True)
     # update-ref -d deletes a ref -> would fire reference-transaction.
-    assert cleanup.delete_quarantine(9, 1) is True
+    assert cleanup.delete_quarantine(9) is True
     assert not marker.exists(), "host-side quarantine delete must NOT run a planted hook"
     assert (
         subprocess.run(

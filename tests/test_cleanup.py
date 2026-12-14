@@ -14,6 +14,7 @@ The compose teardown is the shared ``teardown(project)`` verb, injected here.
 
 from collections.abc import Sequence
 from pathlib import Path
+import subprocess
 
 from squadra.cleanup import CleanupResult, DeterministicCleanup, remove_tree_no_follow
 
@@ -68,31 +69,89 @@ class _RecordingTeardown:
         return project not in self.fail
 
 
+class _Listing:
+    """The injected ``list_refs`` runner: answers ``for-each-ref`` with ``refs``."""
+
+    def __init__(self, refs: tuple[str, ...] = (), returncode: int = 0) -> None:
+        self.refs: tuple[str, ...] = refs
+        self.returncode: int = returncode
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+        argv: list[str] = list(args)
+        self.calls.append(argv)
+        stdout: str = "".join(f"{ref}\n" for ref in self.refs)
+        return subprocess.CompletedProcess(argv, self.returncode, stdout, "")
+
+
 def _no_disk(_path: Path) -> bool:
     """A disk remover that touches nothing and succeeds."""
     return True
 
 
-def test_delete_quarantine_runs_update_ref_delete_on_the_attempt_ref() -> None:
+def test_delete_quarantine_deletes_every_ref_of_the_increment() -> None:
+    # Retention (SQ7g2a): once the PR merges, every Attempt's quarantine ref goes.
     runner = _RecordingRunner()
+    listing = _Listing(refs=("refs/squadra/quarantine/9/1", "refs/squadra/quarantine/9/2"))
     cleanup = DeterministicCleanup(
-        fleet_home=_REPO, run=runner, remove_tree=_no_disk, teardown=_RecordingTeardown()
+        fleet_home=_REPO,
+        run=runner,
+        remove_tree=_no_disk,
+        teardown=_RecordingTeardown(),
+        list_refs=listing,
     )
-    assert cleanup.delete_quarantine(9, 2) is True
-    assert _is_guarded_git(runner.calls[-1])
-    assert _git_subcommand(runner.calls[-1]) == [
-        "update-ref",
-        "-d",
-        "refs/squadra/quarantine/9/2",
+    assert cleanup.delete_quarantine(9) is True
+    assert _is_guarded_git(listing.calls[0])
+    assert _git_subcommand(listing.calls[0]) == [
+        "for-each-ref",
+        "--format=%(refname)",
+        "refs/squadra/quarantine/9/",
+    ]
+    assert all(_is_guarded_git(call) for call in runner.calls)
+    assert [_git_subcommand(call) for call in runner.calls] == [
+        ["update-ref", "-d", "refs/squadra/quarantine/9/1"],
+        ["update-ref", "-d", "refs/squadra/quarantine/9/2"],
     ]
 
 
-def test_delete_quarantine_reports_failure_on_nonzero_exit() -> None:
-    runner = _RecordingRunner(fail_on=(("refs/squadra/quarantine/9/2",),))
+def test_delete_quarantine_with_no_refs_succeeds_and_deletes_nothing() -> None:
+    runner = _RecordingRunner()
     cleanup = DeterministicCleanup(
-        fleet_home=_REPO, run=runner, remove_tree=_no_disk, teardown=_RecordingTeardown()
+        fleet_home=_REPO,
+        run=runner,
+        remove_tree=_no_disk,
+        teardown=_RecordingTeardown(),
+        list_refs=_Listing(),
     )
-    assert cleanup.delete_quarantine(9, 2) is False
+    assert cleanup.delete_quarantine(9) is True
+    assert runner.calls == []
+
+
+def test_delete_quarantine_reports_failure_on_nonzero_exit() -> None:
+    # One delete fails: the result is False, and the other ref is still tried.
+    runner = _RecordingRunner(fail_on=(("refs/squadra/quarantine/9/1",),))
+    cleanup = DeterministicCleanup(
+        fleet_home=_REPO,
+        run=runner,
+        remove_tree=_no_disk,
+        teardown=_RecordingTeardown(),
+        list_refs=_Listing(refs=("refs/squadra/quarantine/9/1", "refs/squadra/quarantine/9/2")),
+    )
+    assert cleanup.delete_quarantine(9) is False
+    assert len(runner.calls) == 2
+
+
+def test_delete_quarantine_reports_failure_when_the_listing_fails() -> None:
+    runner = _RecordingRunner()
+    cleanup = DeterministicCleanup(
+        fleet_home=_REPO,
+        run=runner,
+        remove_tree=_no_disk,
+        teardown=_RecordingTeardown(),
+        list_refs=_Listing(returncode=128),
+    )
+    assert cleanup.delete_quarantine(9) is False
+    assert runner.calls == []
 
 
 def test_cleanup_never_deletes_a_branch_in_fleet_home() -> None:
@@ -102,7 +161,7 @@ def test_cleanup_never_deletes_a_branch_in_fleet_home() -> None:
     cleanup = DeterministicCleanup(
         fleet_home=_REPO, run=runner, remove_tree=_no_disk, teardown=_RecordingTeardown()
     )
-    cleanup.finalize(9, 1, Path("/ws/increment-9"), "increment-9")
+    cleanup.finalize(9, Path("/ws/increment-9"), "increment-9")
     assert not any("branch" in call for call in runner.calls)
     assert not any("worktree" in call for call in runner.calls)
 
@@ -180,9 +239,13 @@ def test_finalize_runs_quarantine_then_workspace_then_compose_in_order() -> None
 
     teardown = _RecordingTeardown()
     cleanup = DeterministicCleanup(
-        fleet_home=_REPO, run=runner, remove_tree=remove, teardown=teardown
+        fleet_home=_REPO,
+        run=runner,
+        remove_tree=remove,
+        teardown=teardown,
+        list_refs=_Listing(refs=("refs/squadra/quarantine/9/2",)),
     )
-    result: CleanupResult = cleanup.finalize(9, 2, Path("/ws/increment-9"), "increment-9")
+    result: CleanupResult = cleanup.finalize(9, Path("/ws/increment-9"), "increment-9")
     assert result == CleanupResult(
         quarantine_deleted=True, workspace_removed=True, compose_down=True
     )
@@ -197,9 +260,13 @@ def test_finalize_reports_per_step_failure_without_aborting_the_sequence() -> No
     # deterministic): a leftover workspace must not block tearing the project down.
     runner = _RecordingRunner()
     cleanup = DeterministicCleanup(
-        fleet_home=_REPO, run=runner, remove_tree=lambda _p: False, teardown=_RecordingTeardown()
+        fleet_home=_REPO,
+        run=runner,
+        remove_tree=lambda _p: False,
+        teardown=_RecordingTeardown(),
+        list_refs=_Listing(refs=("refs/squadra/quarantine/9/1",)),
     )
-    result: CleanupResult = cleanup.finalize(9, 1, Path("/ws/increment-9"), "increment-9")
+    result: CleanupResult = cleanup.finalize(9, Path("/ws/increment-9"), "increment-9")
     assert result == CleanupResult(
         quarantine_deleted=True, workspace_removed=False, compose_down=True
     )
@@ -213,6 +280,6 @@ def test_finalize_makes_no_llm_call() -> None:
     cleanup = DeterministicCleanup(
         fleet_home=_REPO, run=runner, remove_tree=_no_disk, teardown=_RecordingTeardown()
     )
-    cleanup.finalize(1, 1, Path("/ws/x"), "x")
+    cleanup.finalize(1, Path("/ws/x"), "x")
     assert all(call[0] in ("git", "docker") for call in runner.calls)
     assert not any("claude" in token for call in runner.calls for token in call)

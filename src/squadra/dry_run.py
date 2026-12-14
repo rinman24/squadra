@@ -3,20 +3,39 @@
 ``DryRunCleanup`` / ``DryRunWorkspace`` give :class:`squadra.cleanup.CleanupAccess`
 and :class:`squadra.workspace.WorkspaceAccess` the same ``ReadOnlyBoard`` treatment
 the board seam gets (ADR-0002 decision 8): every mutation on these seams
-(deleting a quarantine ref, removing a workspace, tearing a project down,
-fetching the target remote, making a workspace) is absorbed — it logs a
-``[dry-run] WOULD …`` line and performs no side effect, returning the optimistic
-"it would have worked" result. The one read, ``WorkspaceAccess.read_base``,
-passes through, so a dry-run claim reports the base commit ``FLEET_HOME`` holds
-now (without the fetch a real claim runs first). A dry-run tick therefore
-physically cannot mutate git, docker, or the filesystem through these seams.
+(deleting quarantine refs, removing a workspace, tearing a project down,
+fetching the target remote, making a workspace, importing a bundle into a
+quarantine ref) is absorbed — it logs a ``[dry-run] WOULD …`` line and performs
+no side effect, returning the optimistic "it would have worked" result. The one
+read, ``WorkspaceAccess.read_base``, passes through, so a dry-run claim reports
+the base commit ``FLEET_HOME`` holds now (without the fetch a real claim runs
+first). The dry-run import reads the bundle as the real one does (a no-follow
+copy, here into a temporary directory that is removed at once, never into
+``fleet_root``) and lists its heads read-only. A dry-run tick therefore
+physically cannot mutate git, docker, or the fleet's state through these seams.
 """
 
 from datetime import UTC, datetime
 from pathlib import Path
+import tempfile
 
 from squadra.cleanup import CleanupAccess, CleanupResult
-from squadra.workspace import BaseCommit, WorkspaceAccess, WorkspaceCreateResult, quarantine_ref
+from squadra.git_host import host_git_argv
+from squadra.manifest import BUNDLE_FILENAME
+from squadra.workspace import (
+    BaseCommit,
+    CommitsKept,
+    GitRun,
+    NoCommitsCause,
+    NoCommitsKept,
+    QuarantinedTip,
+    WorkspaceAccess,
+    WorkspaceCreateResult,
+    copy_bundle,
+    quarantine_prefix,
+    quarantine_ref,
+    run_git,
+)
 
 # git's null object id: a dry run's stand-in base when nothing was fetched yet.
 _NULL_BASE: BaseCommit = BaseCommit("0" * 40)
@@ -41,9 +60,9 @@ class DryRunCleanup:
         """Wrap ``inner``, absorbing every cleanup mutation."""
         self._inner = inner
 
-    def delete_quarantine(self, item_id: int, attempt: int) -> bool:
-        """Absorb the ref deletion, logging the would-be ``git update-ref -d``."""
-        _log(f"[dry-run] WOULD delete quarantine ref {quarantine_ref(item_id, attempt)}")
+    def delete_quarantine(self, item_id: int) -> bool:
+        """Absorb the refs' deletion, logging the would-be ``git update-ref -d``."""
+        _log(f"[dry-run] WOULD delete every quarantine ref under {quarantine_prefix(item_id)}")
         return True
 
     def remove_workspace(self, workspace: Path) -> bool:
@@ -56,10 +75,10 @@ class DryRunCleanup:
         _log(f"[dry-run] WOULD compose down -v project '{project}'")
         return True
 
-    def finalize(self, item_id: int, attempt: int, workspace: Path, project: str) -> CleanupResult:
+    def finalize(self, item_id: int, workspace: Path, project: str) -> CleanupResult:
         """Absorb the full cleanup sequence, logging each would-be step."""
         return CleanupResult(
-            quarantine_deleted=self.delete_quarantine(item_id, attempt),
+            quarantine_deleted=self.delete_quarantine(item_id),
             workspace_removed=self.remove_workspace(workspace),
             compose_down=self.compose_down(project),
         )
@@ -70,12 +89,14 @@ class DryRunWorkspace:
 
     ``read_base`` passes through (a ``rev-parse`` in ``FLEET_HOME``); ``fetch_base``
     logs the would-be fetch and answers with that read; ``create`` logs the
-    would-be clone and makes nothing.
+    would-be workspace and makes nothing; ``import_commits`` reads the bundle
+    and writes no ref. ``run`` is the git runner for ``bundle list-heads``.
     """
 
-    def __init__(self, inner: WorkspaceAccess) -> None:
+    def __init__(self, inner: WorkspaceAccess, run: GitRun = run_git) -> None:
         """Wrap ``inner``, passing its read through and absorbing its mutations."""
         self._inner = inner
+        self._run = run
 
     def read_base(self, base_branch: str) -> BaseCommit | None:
         """Pass the read through to the wrapped adapter."""
@@ -97,6 +118,47 @@ class DryRunWorkspace:
         return base
 
     def create(self, branch: str, workspace: Path, base: BaseCommit) -> WorkspaceCreateResult:
-        """Absorb the create, logging the would-be clone."""
+        """Absorb the create, logging the would-be workspace."""
         _log(f"[dry-run] WOULD create workspace {workspace} on branch '{branch}' at {base.sha}")
         return WorkspaceCreateResult(created=True, branch=branch)
+
+    def import_commits(
+        self, item_id: int, attempt: int, branch: str, workspace: Path
+    ) -> CommitsKept:
+        """Absorb the import: read the bundle as the real import does, write no ref.
+
+        Makes the same no-follow copy (:func:`~squadra.workspace.copy_bundle`),
+        into a temporary directory removed on return, and lists its heads with
+        a read-only ``git bundle list-heads``. The branch's listed tip stands in
+        for the quarantined tip, so the plan reports the would-be import; the
+        commits verdict is approximated from it (the tip is not the base
+        commit). Nothing is written to ``FLEET_HOME`` or ``fleet_root``, and the
+        root refusal is not applied: the plan shows what the bundle holds.
+        """
+        ref: str = quarantine_ref(item_id, attempt)
+        with tempfile.TemporaryDirectory(prefix="squadra-dry-run-") as scratch:
+            copy: Path = Path(scratch) / BUNDLE_FILENAME
+            refused: NoCommitsCause | None = copy_bundle(workspace, copy)
+            if refused is not None:
+                _log(f"[dry-run] WOULD import nothing for #{item_id}: {refused}")
+                return NoCommitsKept(refused)
+            listed = self._run(host_git_argv("bundle", "list-heads", str(copy)))
+        tip: str | None = _listed_tip(listed.stdout, branch) if listed.returncode == 0 else None
+        if tip is None:
+            _log(f"[dry-run] WOULD import nothing for #{item_id}: refs/heads/{branch} not listed")
+            return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+        _log(f"[dry-run] WOULD import refs/heads/{branch} of #{item_id} into {ref} at {tip}")
+        try:
+            return QuarantinedTip(attempt=attempt, ref=ref, sha=tip)
+        except ValueError:
+            return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+
+
+def _listed_tip(listing: str, branch: str) -> str | None:
+    """Return the object name ``bundle list-heads`` gives ``refs/heads/<branch>``, if any."""
+    wanted: str = f"refs/heads/{branch}"
+    for line in listing.splitlines():
+        sha, _, name = line.partition(" ")
+        if name.strip() == wanted:
+            return sha
+    return None

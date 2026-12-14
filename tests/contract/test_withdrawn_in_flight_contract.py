@@ -218,7 +218,7 @@ def test_closed_as_completed_between_ticks_awaits_its_pr_with_the_sandbox_stoppe
     )
     assert fleet.tick(shape.board) == 0
     assert _states(capsys.readouterr().out) == f"{{{ITEM}: 'finalizing'}}"
-    assert fleet.cleanup.deleted_quarantines == [(ITEM, ATTEMPT)]
+    assert fleet.cleanup.deleted_quarantines == [ITEM]
     assert fleet.cleanup.removed_workspaces == [_workspace(fleet.config)]
     assert TAGS.claimed not in shape.labels()
     assert len(shape.comments()) == 1 and "finalized" in shape.comments()[0]

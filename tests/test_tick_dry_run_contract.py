@@ -155,7 +155,7 @@ def test_tick_dry_run_claims_exactly_the_in_scope_unblocked_items(
     assert states[9] == "predecessor-withdrawn"
     # The reparented in-flight items are still driven: #40 finalizes, #41 is reaped.
     assert states[40] == "finalizing"
-    assert "WOULD delete quarantine ref refs/squadra/quarantine/40/1" in out
+    assert "WOULD delete every quarantine ref under refs/squadra/quarantine/40/" in out
     assert "WOULD remove tag 'fleet:claimed' from #40" in out
     assert states[41] == "agent-failed"
     assert "WOULD remove workspace" in out

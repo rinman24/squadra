@@ -11,6 +11,11 @@ host↔agent exchange the credential-free agent cannot perform over the board:
   *intent* half of the ``(container_exit, manifest_valid, commits)`` completion
   triple the :class:`~squadra.engines.LifecycleEngine` keys on.
 
+A third file, the **bundle** (``commits.bundle``, :func:`bundle_path`), is how the
+agent hands its commits over (2b, ledger N43): the host never reads it here, only
+copies it without following symlinks and imports it into the Attempt's quarantine
+ref (:meth:`squadra.workspace.BundleWorkspaceAccess.import_commits`).
+
 This module owns only the file I/O + schema validation; the orchestration that
 turns a :class:`ManifestRead` into engine facts (F4 ``run_tick``) lives in
 :mod:`squadra.supervisor`. Reads never raise — a missing, malformed, or
@@ -28,6 +33,10 @@ from squadra.domain import IncrementContext, OutcomeManifest
 
 MANIFEST_FILENAME: Final[str] = "outcome.json"
 INCREMENT_CONTEXT_FILENAME: Final[str] = "increment.json"
+# ``.squadra/commits.bundle``: the agent's git bundle of the Attempt's branch from
+# its base commit, the only way its commits reach the host (2b, ledger N43; name
+# by Eric, N50). The host's copy in ``fleet_root/<item>/`` keeps the same name.
+BUNDLE_FILENAME: Final[str] = "commits.bundle"
 _SQUADRA_DIR: Final[str] = ".squadra"
 
 # The parked states a valid manifest may declare; ``needs-decision`` is the one
@@ -68,6 +77,11 @@ def manifest_path(workspace: Path) -> Path:
 def increment_context_path(workspace: Path) -> Path:
     """Return the Attempt's workspace's ``.squadra/increment.json`` path."""
     return workspace / _SQUADRA_DIR / INCREMENT_CONTEXT_FILENAME
+
+
+def bundle_path(workspace: Path) -> Path:
+    """Return the Attempt's workspace's ``.squadra/commits.bundle`` path."""
+    return workspace / _SQUADRA_DIR / BUNDLE_FILENAME
 
 
 def write_increment_context(workspace: Path, context: IncrementContext) -> Path:

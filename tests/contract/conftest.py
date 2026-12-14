@@ -20,6 +20,7 @@ infer parametrized-fixture return types.
 
 from collections.abc import Sequence
 from pathlib import Path
+import subprocess
 
 import pytest
 
@@ -229,6 +230,12 @@ def _all_succeed(_args: Sequence[str]) -> int:
     return 0
 
 
+def _one_quarantine_ref(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+    """A ``list_refs`` runner listing one quarantine ref under the asked-for prefix."""
+    prefix: str = args[-1]
+    return subprocess.CompletedProcess(list(args), 0, f"{prefix}1\n", "")
+
+
 @pytest.fixture(params=["real", "fake"])
 def cleanup(request: pytest.FixtureRequest) -> CleanupAccess:
     """A conforming ``CleanupAccess`` of each shape (real adapter + in-memory fake)."""
@@ -239,6 +246,7 @@ def cleanup(request: pytest.FixtureRequest) -> CleanupAccess:
             run=_all_succeed,
             remove_tree=lambda _path: True,
             teardown=lambda _project: True,
+            list_refs=_one_quarantine_ref,
         )
     return FakeCleanup()
 
@@ -252,6 +260,7 @@ def workspace(request: pytest.FixtureRequest, tmp_path: Path) -> WorkspaceAccess
             fleet_home=tmp_path / "home",
             run=ScriptedGit(),
             credential=lambda: credential_for("git@github.com:owner/app.git"),
+            fleet_root=tmp_path / "fleet-root",
         )
     return FakeWorkspace()
 

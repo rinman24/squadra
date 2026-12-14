@@ -47,7 +47,9 @@ def _guarded_at(argv: Sequence[str], repo: Path) -> bool:
 
 
 def _access(home: Path, git: ScriptedGit) -> BundleWorkspaceAccess:
-    return BundleWorkspaceAccess(fleet_home=home, run=git, credential=_ssh_credential)
+    return BundleWorkspaceAccess(
+        fleet_home=home, run=git, credential=_ssh_credential, fleet_root=home / "fleet-root"
+    )
 
 
 def test_base_commit_refuses_a_ref_name() -> None:
@@ -73,7 +75,9 @@ def test_fetch_base_fetches_then_reads_origin_base_in_fleet_home(tmp_path: Path)
 
 def test_fetch_base_fails_closed_without_a_credential(tmp_path: Path) -> None:
     git = ScriptedGit()
-    access = BundleWorkspaceAccess(fleet_home=tmp_path, run=git, credential=lambda: None)
+    access = BundleWorkspaceAccess(
+        fleet_home=tmp_path, run=git, credential=lambda: None, fleet_root=tmp_path / "fleet-root"
+    )
     assert access.fetch_base("main") is None
     assert git.calls == []
 
@@ -137,7 +141,10 @@ def test_create_fails_closed_on_any_remote_or_ref_but_the_branch(
         return completed
 
     access = BundleWorkspaceAccess(
-        fleet_home=tmp_path, run=run_and_make, credential=_ssh_credential
+        fleet_home=tmp_path,
+        run=run_and_make,
+        credential=_ssh_credential,
+        fleet_root=tmp_path / "fleet-root",
     )
     assert access.create(_BRANCH, workspace, FAKE_BASE).created is False
     assert not workspace.exists()
@@ -190,7 +197,10 @@ def test_a_failed_step_creates_nothing(tmp_path: Path, verb: str) -> None:
         return completed
 
     access = BundleWorkspaceAccess(
-        fleet_home=tmp_path, run=run_and_make, credential=_ssh_credential
+        fleet_home=tmp_path,
+        run=run_and_make,
+        credential=_ssh_credential,
+        fleet_root=tmp_path / "fleet-root",
     )
     assert access.create(_BRANCH, workspace, FAKE_BASE).created is False
     assert not workspace.exists()

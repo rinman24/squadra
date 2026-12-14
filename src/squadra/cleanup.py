@@ -15,8 +15,10 @@ symlinks, so a link the agent planted pointing out of the workspace removes the
 link, never its target. The Attempt's branch never exists in ``FLEET_HOME`` (the
 workspace is a standalone repository), so cleanup never runs ``git branch -D``
 there: that would fail every tick, or delete a human's branch of the same name.
-It deletes the Attempt's quarantine ref instead (``update-ref -d``, which exits
-0 on an absent ref).
+Finalize deletes every quarantine ref of the Increment instead, one ``update-ref
+-d`` per Attempt's ref under :func:`~squadra.workspace.quarantine_prefix`: the
+Increment's PR has merged, so no Attempt's kept commits are needed any more.
+Otherwise quarantine refs stay until a human deletes them (SQ7g0's ruling).
 
 The compose project is torn down through the one teardown verb,
 :meth:`squadra.sandbox.SandboxAccess.teardown` (``teardown(project)``), shared
@@ -38,7 +40,7 @@ import subprocess
 from typing import Protocol
 
 from squadra.git_host import host_git_argv
-from squadra.workspace import quarantine_ref
+from squadra.workspace import GitRun, quarantine_prefix, run_git
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,10 +59,10 @@ class CleanupResult:
 
 
 class CleanupAccess(Protocol):
-    """Deterministic retirement of an Attempt's quarantine ref / workspace / sandbox."""
+    """Deterministic retirement of an Increment's quarantine refs / workspace / sandbox."""
 
-    def delete_quarantine(self, item_id: int, attempt: int) -> bool:
-        """Delete the Attempt's quarantine ref in ``FLEET_HOME``; ``False`` on failure."""
+    def delete_quarantine(self, item_id: int) -> bool:
+        """Delete every quarantine ref of the Increment in ``FLEET_HOME``; ``False`` on failure."""
         ...
 
     def remove_workspace(self, workspace: Path) -> bool:
@@ -71,7 +73,7 @@ class CleanupAccess(Protocol):
         """``docker compose down -v`` the leftover project; ``False`` on failure."""
         ...
 
-    def finalize(self, item_id: int, attempt: int, workspace: Path, project: str) -> CleanupResult:
+    def finalize(self, item_id: int, workspace: Path, project: str) -> CleanupResult:
         """Run the full deterministic cleanup sequence, returning per-step outcomes."""
         ...
 
@@ -105,8 +107,10 @@ class DeterministicCleanup:
     """``CleanupAccess`` backed by git + ``docker compose`` + the disk, no LLM.
 
     The command runner is injected so tests drive a fake; in production it is
-    :func:`_run_quiet`. ``fleet_home`` is the repo squadra operates on (the
-    ``git -C`` target for the quarantine ref). ``remove_tree`` is the disk seam.
+    :func:`_run_quiet`. ``list_refs`` is the git runner whose output is read
+    (listing the Increment's quarantine refs). ``fleet_home`` is the repo
+    squadra operates on (the ``git -C`` target for the quarantine refs).
+    ``remove_tree`` is the disk seam.
     ``teardown`` is the shared project teardown verb, required so no default
     can drift from it: in production the tick's
     :class:`~squadra.sandbox.ComposeSandbox`'s ``teardown``.
@@ -119,17 +123,38 @@ class DeterministicCleanup:
         remove_tree: Callable[[Path], bool] = remove_tree_no_follow,
         *,
         teardown: Callable[[str], bool],
+        list_refs: GitRun = run_git,
     ) -> None:
-        """Bind the cleaner to its repo root, a command runner, a disk remover and a teardown."""
+        """Bind the cleaner to its repo root, command runners, a disk remover and a teardown."""
         self._fleet_home = str(fleet_home)
         self._run = run
         self._remove_tree = remove_tree
         self._teardown: Callable[[str], bool] = teardown
+        self._list_refs = list_refs
 
-    def delete_quarantine(self, item_id: int, attempt: int) -> bool:
-        """Delete the Attempt's quarantine ref with ``git update-ref -d`` (absent: exit 0)."""
-        ref: str = quarantine_ref(item_id, attempt)
-        return self._run(host_git_argv("update-ref", "-d", ref, work_dir=self._fleet_home)) == 0
+    def delete_quarantine(self, item_id: int) -> bool:
+        """Delete every ``refs/squadra/quarantine/<item>/*`` with ``git update-ref -d``.
+
+        Lists the refs under the Increment's prefix (the trailing slash keeps
+        item 70's refs out of item 7's), then deletes each. None at all is a
+        success; a failed listing or any failed delete is ``False``, and every
+        ref is still tried.
+        """
+        listed = self._list_refs(
+            host_git_argv(
+                "for-each-ref",
+                "--format=%(refname)",
+                quarantine_prefix(item_id),
+                work_dir=self._fleet_home,
+            )
+        )
+        if listed.returncode != 0:
+            return False
+        deleted: list[bool] = [
+            self._run(host_git_argv("update-ref", "-d", ref, work_dir=self._fleet_home)) == 0
+            for ref in listed.stdout.split()
+        ]
+        return all(deleted)
 
     def remove_workspace(self, workspace: Path) -> bool:
         """Remove the workspace directory, never following a symlink."""
@@ -139,14 +164,14 @@ class DeterministicCleanup:
         """Tear the leftover compose project down with volumes, through the shared verb."""
         return self._teardown(project)
 
-    def finalize(self, item_id: int, attempt: int, workspace: Path, project: str) -> CleanupResult:
+    def finalize(self, item_id: int, workspace: Path, project: str) -> CleanupResult:
         """Run delete-quarantine → remove-workspace → compose-down, best-effort.
 
         The steps run unconditionally and independently (a failure in one does
         not abort the rest) so a single stuck artifact cannot strand the others;
         the per-step booleans let the orchestrator retry only what failed.
         """
-        quarantine_deleted: bool = self.delete_quarantine(item_id, attempt)
+        quarantine_deleted: bool = self.delete_quarantine(item_id)
         workspace_removed: bool = self.remove_workspace(workspace)
         compose_down: bool = self.compose_down(project)
         return CleanupResult(

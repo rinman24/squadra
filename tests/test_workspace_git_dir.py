@@ -23,6 +23,10 @@ local bare repos and a loopback listener only; no network, no container.
     and :mod:`squadra.git_host` specify (``remote_git_argv(credential, "push",
     "origin", branch, work_dir=worktree)``) is unwired (G2) and SQ7g3 rewrites it to
     push from ``FLEET_HOME``; until then these tests pin the contract as specified.
+    The commit count no longer runs in the workspace (SQ7g2a): it is counted in
+    ``FLEET_HOME`` from the Attempt's quarantine ref, imported from the bundle the
+    agent hands over, so N41's commit-count test is inverted here. The import's
+    own tests are in ``tests/test_workspace_import.py``.
 """
 
 from collections.abc import Iterator, Sequence
@@ -45,7 +49,14 @@ from squadra.remote_auth import (
 )
 from squadra.repo import target_remote_url
 from squadra.supervisor import _read_commits_present  # pyright: ignore[reportPrivateUsage]
-from squadra.workspace import BaseCommit, BundleWorkspaceAccess, quarantine_ref
+from squadra.workspace import (
+    BaseCommit,
+    BundleWorkspaceAccess,
+    CommitsKept,
+    NoCommitsCause,
+    NoCommitsKept,
+    quarantine_ref,
+)
 
 _BRANCH: str = "feat/increment-7-x-a1"
 _ADO_ORIGIN: str = "https://dev.azure.com/org/proj/_git/repo"
@@ -89,6 +100,27 @@ def _has_branch(bare: Path, branch: str) -> bool:
 _LOCAL = RemoteCredential(CredentialKind.SSH, "localhost", ())
 
 
+def _access(home: Path) -> BundleWorkspaceAccess:
+    """The claim's adapter over ``home``, its fleet root a sibling outside ``FLEET_HOME``."""
+    return BundleWorkspaceAccess(
+        home, credential=lambda: _LOCAL, fleet_root=home.parent / "fleet-root", geteuid=lambda: 1000
+    )
+
+
+def _hand_over(workspace: Path, base: BaseCommit) -> None:
+    """As the agent: bundle the Attempt's branch from its base commit into ``.squadra/``."""
+    (workspace / ".squadra").mkdir(exist_ok=True)
+    bundled = _git(
+        "bundle", "create", ".squadra/commits.bundle", f"{base.sha}..{_BRANCH}", cwd=workspace
+    )
+    assert bundled.returncode == 0, bundled.stderr
+
+
+def _import(home: Path, workspace: Path, attempt: int = 1) -> CommitsKept:
+    """As the supervisor: import the exited Attempt's bundle (item 7)."""
+    return _access(home).import_commits(7, attempt, _BRANCH, workspace)
+
+
 def _fleet(tmp_path: Path) -> tuple[Path, Path, Path, BaseCommit]:
     """Build ``FLEET_HOME`` (origin = a local bare repo) and an Attempt's workspace.
 
@@ -107,7 +139,7 @@ def _fleet(tmp_path: Path) -> tuple[Path, Path, Path, BaseCommit]:
     _git("-C", str(home), "remote", "add", "origin", str(origin))
     _git("-C", str(home), "push", "-q", "origin", "main")
     workspace: Path = default_workspace_dir(FleetHome(home)) / _BRANCH.replace("/", "+")
-    access = BundleWorkspaceAccess(home, credential=lambda: _LOCAL)
+    access = _access(home)
     base: BaseCommit | None = access.fetch_base("main")
     assert base is not None
     assert access.create(_BRANCH, workspace, base).created
@@ -137,7 +169,7 @@ def test_the_workspace_is_made_at_origin_base_not_a_lagging_local_main(tmp_path:
     _git("clone", "-q", str(origin), str(other))
     _git("-C", str(other), "commit", "-q", "--allow-empty", "-m", "upstream")
     _git("-C", str(other), "push", "-q", "origin", "main")
-    access = BundleWorkspaceAccess(home, credential=lambda: _LOCAL)
+    access = _access(home)
     base = access.fetch_base("main")
     assert base is not None
     assert base.sha == _out("-C", str(other), "rev-parse", "HEAD")
@@ -193,7 +225,7 @@ def test_nothing_of_fleet_home_but_the_base_reaches_the_workspace(tmp_path: Path
     _git("-C", str(home), "add", "unpushed.txt")
     _git("-C", str(home), "commit", "-q", "-m", "unpushed")
     ahead: str = _out("-C", str(home), "rev-parse", "HEAD")
-    access = BundleWorkspaceAccess(home, credential=lambda: _LOCAL)
+    access = _access(home)
     base: BaseCommit | None = access.fetch_base("main")
     assert base is not None and base.sha != ahead
     workspace: Path = default_workspace_dir(FleetHome(home)) / _BRANCH.replace("/", "+")
@@ -262,7 +294,7 @@ def test_a_nothing_the_agent_configures_reaches_fleet_home(tmp_path: Path) -> No
 
 def test_a_the_commit_count_runs_from_the_base_commit_not_the_base_ref(tmp_path: Path) -> None:
     # Eric's test: origin/main advances after the claim records the base commit.
-    # Counted from the base commit, the Attempt's one commit is seen.
+    # Counted in FLEET_HOME from the base commit, the Attempt's one commit is seen.
     home, origin, workspace, base = _fleet(tmp_path)
     other: Path = tmp_path / "other"
     _git("clone", "-q", str(origin), str(other))
@@ -270,13 +302,30 @@ def test_a_the_commit_count_runs_from_the_base_commit_not_the_base_ref(tmp_path:
     _git("-C", str(other), "push", "-q", "origin", "main")
     _git("-C", str(home), "fetch", "-q", "origin")
     _git("commit", "-q", "--allow-empty", "-m", "agent", cwd=workspace)
-    assert _out("rev-list", "--count", f"{base.sha}..HEAD", cwd=workspace) == "1"
-    assert _read_commits_present(workspace, base) is True
+    _hand_over(workspace, base)
+    assert _read_commits_present(FleetHome(home), base, _import(home, workspace)) is True
 
 
 def test_a_no_commits_since_the_base_reads_as_none(tmp_path: Path) -> None:
-    _, _, workspace, base = _fleet(tmp_path)
-    assert _read_commits_present(workspace, base) is False
+    # git refuses an empty bundle, so an Attempt with no commits hands none over.
+    home, _, workspace, base = _fleet(tmp_path)
+    kept: CommitsKept = _import(home, workspace)
+    assert kept == NoCommitsKept(NoCommitsCause.NO_BUNDLE)
+    assert _read_commits_present(FleetHome(home), base, kept) is False
+
+
+def test_a_a_bundle_of_the_base_alone_reads_as_none(tmp_path: Path) -> None:
+    # A whole-branch bundle with no commits since the base: imported, kept, but
+    # base..tip is empty, so the verdict is no commits.
+    home, _, workspace, base = _fleet(tmp_path)
+    (workspace / ".squadra").mkdir()
+    assert (
+        _git("bundle", "create", ".squadra/commits.bundle", _BRANCH, cwd=workspace).returncode == 0
+    )
+    kept: CommitsKept = _import(home, workspace)
+    assert not isinstance(kept, NoCommitsKept)
+    assert kept.sha == base.sha
+    assert _read_commits_present(FleetHome(home), base, kept) is False
 
 
 # --- cleanup and finalize against a standalone workspace ---------------------
@@ -289,16 +338,23 @@ def _git_only(args: Sequence[str]) -> int:
     return _run_quiet(args)
 
 
+def _resolves(home: Path, ref: str) -> bool:
+    """Whether ``ref`` resolves in ``home``."""
+    return _git("-C", str(home), "rev-parse", "-q", "--verify", ref).returncode == 0
+
+
 def test_finalize_completes_against_a_standalone_workspace(tmp_path: Path) -> None:
     # Handoff fact 2: finalize used to need `branch -D <branch>` in FLEET_HOME, which
     # a standalone workspace never gives it. A human's branch of the same name stays.
+    # Retention (SQ7g2a): finalize deletes every quarantine ref of the Increment,
+    # each Attempt's, and none of another Increment's (item 70 shares the prefix "7").
     home, _, workspace, base = _fleet(tmp_path)
     _git("-C", str(home), "branch", _BRANCH)  # a human's branch, same name
-    ref: str = quarantine_ref(7, 1)
-    _git("-C", str(home), "update-ref", ref, base.sha)
+    for ref in (quarantine_ref(7, 1), quarantine_ref(7, 2), quarantine_ref(70, 1)):
+        _git("-C", str(home), "update-ref", ref, base.sha)
 
     result = DeterministicCleanup(home, _git_only, teardown=lambda _p: True).finalize(
-        7, 1, workspace, "squadra-x-7"
+        7, workspace, "squadra-x-7"
     )
 
     assert (result.quarantine_deleted, result.workspace_removed, result.compose_down) == (
@@ -307,13 +363,12 @@ def test_finalize_completes_against_a_standalone_workspace(tmp_path: Path) -> No
         True,
     )
     assert not workspace.exists()
-    assert _git("-C", str(home), "rev-parse", "-q", "--verify", ref).returncode != 0
-    assert _git("-C", str(home), "rev-parse", "-q", "--verify", _BRANCH).returncode == 0
-    # Deleting an absent quarantine ref is a no-op that succeeds (exit 0).
-    assert (
-        DeterministicCleanup(home, _git_only, teardown=lambda _p: True).delete_quarantine(7, 1)
-        is True
-    )
+    assert not _resolves(home, quarantine_ref(7, 1))
+    assert not _resolves(home, quarantine_ref(7, 2))
+    assert _resolves(home, quarantine_ref(70, 1))
+    assert _resolves(home, _BRANCH)
+    # Deleting when no quarantine ref is left is a no-op that succeeds.
+    assert DeterministicCleanup(home, _git_only, teardown=lambda _p: True).delete_quarantine(7)
 
 
 def _agent_repo(workspace: Path, *, redirect: bool = False) -> None:
@@ -454,15 +509,25 @@ def test_b_the_ado_pat_reaches_the_agent_chosen_host(
     assert "Basic cGF0OmR1bW15LXBhdA==" in _CaptureAuth.seen  # pat:dummy-pat
 
 
-def test_b_the_commit_count_still_reads_the_workspace_and_runs_nothing(tmp_path: Path) -> None:
-    # ``_read_commits_present`` still runs in the workspace (SQ7g1 only; SQ7g2 moves
-    # it to FLEET_HOME). It runs no agent command, but its answer is the agent's.
-    _, _, workspace, base = _fleet(tmp_path)
+def test_b_the_commit_count_reads_fleet_home_not_the_workspace(tmp_path: Path) -> None:
+    # N41's test, inverted (SQ7g2a). The agent fakes `refs/remotes/origin/main` and
+    # commits once in its workspace, which N41 found read as one commit. Now the
+    # count is taken in FLEET_HOME from the quarantine ref: with no bundle handed
+    # over it reads as nothing, and only once the branch imports and verifies does
+    # the commit count. No agent command ever runs.
+    home, _, workspace, base = _fleet(tmp_path)
     marker: Path = tmp_path / "ran"
     _git("commit", "-q", "--allow-empty", "-m", "agent", cwd=workspace)
+    _git("update-ref", "refs/remotes/origin/main", f"{base.sha}", cwd=workspace)
     _git("config", "core.fsmonitor", f"touch {marker}", cwd=workspace)
 
-    assert _read_commits_present(workspace, base) is True
+    no_bundle: CommitsKept = _import(home, workspace)
+    assert no_bundle == NoCommitsKept(NoCommitsCause.NO_BUNDLE)
+    assert _read_commits_present(FleetHome(home), base, no_bundle) is False
+
+    _hand_over(workspace, base)
+    kept: CommitsKept = _import(home, workspace)
+    assert _read_commits_present(FleetHome(home), base, kept) is True
     assert not marker.exists()
 
 
@@ -472,6 +537,6 @@ def test_create_fails_closed_when_its_parent_cannot_be_made(tmp_path: Path) -> N
     home, _, _, base = _fleet(tmp_path)
     blocker: Path = tmp_path / "not-a-dir"
     blocker.write_text("")
-    access = BundleWorkspaceAccess(home, credential=lambda: None)
+    access = BundleWorkspaceAccess(home, credential=lambda: None, fleet_root=tmp_path / "fr")
     result = access.create(_BRANCH, blocker / "workspaces" / "ws", base)
     assert result.created is False

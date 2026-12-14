@@ -440,8 +440,9 @@ class LifecycleFacts:  # noqa: PLR0902 - a fact projection is intentionally wide
 
     A pure projection assembled host-side by the orchestrator (F4) from board
     truth, the fleet tag set, the increment ``status.json`` breadcrumb, ``docker
-    inspect``, the bind-mounted outcome manifest, the commit count in
-    ``base..HEAD``, the egress-proxy deny log, and the completed-PR query. The
+    inspect``, the bind-mounted outcome manifest, the Attempt's commits counted in
+    ``FLEET_HOME`` from its quarantine ref, the egress-proxy deny log, and the
+    completed-PR query. The
     engine reads *only* these fields — it performs no I/O and derives ``State``
     solely from them, so the same facts always yield the same decision.
 
@@ -466,8 +467,9 @@ class LifecycleFacts:  # noqa: PLR0902 - a fact projection is intentionally wide
     - ``manifest_present`` / ``manifest_valid`` / ``manifest_needs_decision`` —
       the outcome manifest: present at all, schema-valid, and whether it parks
       ``needs-decision``.
-    - ``commits_present`` — at least one commit exists in ``base..HEAD`` (the
-      substance half of the completion triple).
+    - ``commits_present`` — the Attempt's imported quarantine ref descends from
+      its recorded base commit and ``base_commit..tip`` holds at least one commit,
+      counted in ``FLEET_HOME`` (the substance half of the completion triple).
     - ``completed_pr_url`` — the increment branch's completed-PR url, or ``None``.
     - ``build_failed`` / ``egress_denied_host`` / ``teardown_failed`` — the
       classified failure inputs: an image build that failed, the host named in an

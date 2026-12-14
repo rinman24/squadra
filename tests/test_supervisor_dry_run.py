@@ -98,7 +98,7 @@ def test_dry_run_tick_mutates_nothing_and_reports_every_would_be_action(
 
     # The would-be actions are still planned and reported.
     out: str = capsys.readouterr().out
-    assert "WOULD delete quarantine ref refs/squadra/quarantine/40/1" in out
+    assert "WOULD delete every quarantine ref under refs/squadra/quarantine/40/" in out
     assert "WOULD remove workspace" in out
     assert "WOULD compose down -v project 'squadra-test-fleet-increment-40'" in out
     assert "WOULD remove tag 'fleet:claimed' from #40" in out
@@ -187,9 +187,14 @@ def test_build_seams_wraps_every_mutating_seam_in_dry_run(
     assert dry.remove_base_commit is not real.remove_base_commit
     assert dry.write_claimed_at is not real.write_claimed_at
     assert dry.write_fleet_stamp is not real.write_fleet_stamp
+    # The import (a write during the gather, SQ7g2a) is the wrapped workspace's:
+    # the decorator's own import, never the real adapter's.
+    assert type(dry.workspace).import_commits is DryRunWorkspace.import_commits
+    # commits_present reads the quarantine ref the absorbed import never wrote, so
+    # it is replaced by the dry-run approximation...
+    assert dry.commits_present is not real.commits_present
     # ...while the fact-gathering READ seams stay real (pure reads, plan needs them).
     assert dry.read_manifest is real.read_manifest
-    assert dry.commits_present is real.commits_present
 
 
 def test_read_only_board_passes_reads_through(
