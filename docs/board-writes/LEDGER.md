@@ -2394,6 +2394,8 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
       (row).
     - Review item 2 (no size bound on the bundle copy) and item 4 (no
       `fsckObjects` on the import's fetch) stay as N51 found them, for Juval.
+      No row carries them yet: `handoffs/SQ7g2a-review-residuals.md` asks
+      Juval where each belongs before any row is written.
 
 ## Session log
 
