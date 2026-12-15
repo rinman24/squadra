@@ -26,13 +26,15 @@ from squadra.domain import (
     SandboxExited,
     SandboxRunning,
 )
+from squadra.git_host import FleetHome
 from squadra.manifest import ManifestRead
 from squadra.status import FleetStatus, load, write
 from squadra.supervisor import TickSeams, run_tick
-from squadra.workspace import BaseCommit
+from squadra.workspace import BaseCommit, CommitsKept
 from tests.helpers.cleanup_fakes import FakeCleanup
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
+from tests.helpers.workspace_fakes import FakeWorkspace
 
 # fleet_root, make_status, fake_board, make_issue, fake_sandbox, fake_cleanup,
 # fake_workspace, make_seams, make_config are provided by tests/conftest.py
@@ -71,7 +73,7 @@ def test_finalize_retires_a_merged_done_increment(
     assert run_tick(make_seams(), make_config()) == 0
 
     # Deterministic cleanup ran (no LLM) for the known merged branch.
-    assert fake_cleanup.deleted_quarantines == [(41, 1)]
+    assert fake_cleanup.deleted_quarantines == [41]
     assert fake_cleanup.composed_down == [_project(41)]
     # Fleet tags dropped, the regular tag kept, a Finalized comment, status -> done.
     assert fake_board.issues[41].tags == ["regular-tag"]
@@ -126,7 +128,7 @@ def test_finalize_partial_cleanup_is_retried_next_tick(
     make_issue(41, state=Lifecycle.DONE, tags=["fleet:claimed"])
     write(make_status(phase="parked", parked_state="awaiting-pr-approval"), fleet_root)
     fake_board.completed_prs["feat/increment-41-example"] = "https://pr/41"
-    fake_cleanup.fail_quarantines.add((41, 1))  # quarantine ref delete fails
+    fake_cleanup.fail_quarantines.add(41)  # the quarantine refs' delete fails
 
     assert run_tick(make_seams(), make_config()) == 0
 
@@ -416,15 +418,17 @@ def test_no_recorded_base_commit_reads_as_no_commits(
     make_status: Callable[..., FleetStatus],
     make_seams: Callable[..., TickSeams],
     make_config: Callable[..., SquadraConfig],
+    fake_workspace: FakeWorkspace,
 ) -> None:
     # A valid manifest, but no base commit was recorded: commits are never
     # counted against anything else (not origin/main), so the run is a failure.
+    # The import still runs, so a ref left under this Attempt's number is deleted.
     make_issue(41, title="feat: example", state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
     write(make_status(phase="tdd", last_heartbeat=_now()), fleet_root)
     fake_sandbox.seed(_project(41), SandboxExited(exit_code=0))
     asked: list[BaseCommit] = []
 
-    def _count(_workspace: Path, base: BaseCommit) -> bool:
+    def _count(_home: FleetHome, base: BaseCommit, _kept: CommitsKept) -> bool:
         asked.append(base)
         return True
 
@@ -434,10 +438,11 @@ def test_no_recorded_base_commit_reads_as_no_commits(
     )
     assert run_tick(seams, make_config()) == 0
     assert asked == []
+    assert [(item, attempt) for item, attempt, _, _ in fake_workspace.imported] == [(41, 1)]
     assert "fleet:awaiting-pr-approval" not in fake_board.issues[41].tags
 
 
-def _has_commits(_workspace: Path, _base: BaseCommit) -> bool:
+def _has_commits(_home: FleetHome, _base: BaseCommit, _kept: CommitsKept) -> bool:
     """``commits_present`` stub — the substance half of the completion triple is met."""
     return True
 

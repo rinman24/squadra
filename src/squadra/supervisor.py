@@ -10,8 +10,9 @@ decision 3) per increment:
    :class:`~squadra.domain.LifecycleFacts` host-side from board truth, the increment
    ``status.json`` breadcrumb, ``SandboxAccess.inspect`` (container liveness/exit,
    subsuming the old ``pid_alive``), the heartbeat age, the bind-mounted
-   ``outcome.json`` manifest, the commit count in ``base..HEAD``, the egress-proxy
-   deny log, and the completed-PR query.
+   ``outcome.json`` manifest, the Attempt's commits (imported from its bundle into
+   its quarantine ref, then counted in ``FLEET_HOME`` from the recorded base
+   commit), the egress-proxy deny log, and the completed-PR query.
 2. **decide** — ``LifecycleEngine.decide(facts)`` projects each increment onto one
    :class:`~squadra.domain.State` plus the ordered :data:`~squadra.domain.
    LifecycleAction` intents to run. This single engine subsumes the legacy
@@ -121,16 +122,24 @@ from squadra.engines import (
     LifecycleEngine,
     fleet_stamp_refusal,
     increment_branch,
+    verify_quarantined_tip,
     workspace_record_refusal,
 )
-from squadra.git_host import host_git_argv
+from squadra.git_host import FleetHome, host_git_argv
 from squadra.manifest import ManifestRead, read_manifest, write_increment_context
 from squadra.remote_auth import CredentialKind, RemoteAuthProbe, RemoteCredential
 from squadra.repo import TargetRemote
 from squadra.sandbox import ComposeSandbox, DryRunSandbox, SandboxAccess
 from squadra.secrets import secret_names_from_env
 from squadra.status import FleetStatus, FleetStatusError, StatusUpdate, load_or_none, update
-from squadra.workspace import BaseCommit, BundleWorkspaceAccess, WorkspaceAccess
+from squadra.workspace import (
+    BaseCommit,
+    BundleWorkspaceAccess,
+    CommitsKept,
+    QuarantinedTip,
+    WorkspaceAccess,
+    quarantine_ref,
+)
 
 CLAIMED_AT_FILENAME: Final[str] = "claimed-at"
 # ``fleet_root/<item>/base-commit``: the base commit, one full SHA line. The
@@ -259,28 +268,38 @@ def _remote_auth_rejected_message(probe: RemoteAuthProbe) -> str:
 # --- fact-gathering read seams (host-side I/O; pass through in dry-run) --------
 
 
-def _read_commits_present(workspace: Path, base: BaseCommit) -> bool:
-    """Whether ``<base commit>..HEAD`` has at least one commit in the Attempt's workspace.
+def _read_commits_present(fleet_home: FleetHome, base: BaseCommit, kept: CommitsKept) -> bool:
+    """Whether the Attempt's import kept commits that verify against its base commit.
 
-    The substance half of the completion triple. Counted from the recorded base
-    commit, since the workspace has no ``origin``. For SQ7g1 only this still runs
-    in the workspace, so the answer is the agent's (ledger N41); SQ7g2 counts it
-    in ``FLEET_HOME`` from the Attempt's quarantine ref instead. A workspace that
-    does not exist yet (never launched) or a git failure reads as "no commits" —
-    never a crash.
+    The substance half of the completion triple (ADR-0002 §3): ``base_commit..tip``
+    of the Attempt's quarantine ref, counted in ``FLEET_HOME``, never in the
+    workspace (ledger N41 found the workspace's answer is the agent's). Reads two
+    facts about the :class:`~squadra.workspace.QuarantinedTip` there, whether it
+    descends from the recorded base commit and how many commits it adds, and
+    returns :func:`~squadra.engines.verify_quarantined_tip`'s verdict. No commits
+    kept, or a git failure, reads as "no commits", never a crash.
     """
-    if not workspace.is_dir():
+    if not isinstance(kept, QuarantinedTip):
         return False
-    completed: subprocess.CompletedProcess[str] = subprocess.run(
-        host_git_argv("rev-list", "--count", f"{base.sha}..HEAD", work_dir=workspace),
-        capture_output=True,
-        text=True,
-        check=False,
+    ancestry: subprocess.CompletedProcess[str] = _run_git_quietly(
+        host_git_argv("merge-base", "--is-ancestor", base.sha, kept.sha, work_dir=fleet_home)
     )
-    if completed.returncode != 0:
+    if ancestry.returncode not in (0, 1):
         return False
-    count: str = completed.stdout.strip()
-    return count.isdigit() and int(count) > 0
+    counted: subprocess.CompletedProcess[str] = _run_git_quietly(
+        host_git_argv("rev-list", "--count", f"{base.sha}..{kept.sha}", work_dir=fleet_home)
+    )
+    count: str = counted.stdout.strip()
+    if counted.returncode != 0 or not count.isdigit():
+        return False
+    return verify_quarantined_tip(
+        descends_from_base=ancestry.returncode == 0, commits_since_base=int(count)
+    )
+
+
+def _run_git_quietly(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """Run a host-side git read, capturing output; never raises on a non-zero exit."""
+    return subprocess.run(list(args), capture_output=True, text=True, check=False)
 
 
 def _read_egress_denied_host(sandbox: SandboxAccess, spec: SandboxSpec) -> str | None:
@@ -359,19 +378,28 @@ class TickSeams:
     The **mutating** seams are what ``dry_run_seams`` must wrap so a dry-run tick
     physically cannot write: board writes via ``board``; sandbox launch/teardown/
     exec via ``sandbox``; deterministic cleanup and workspace removal via
-    ``cleanup``; the claim's fetch and workspace create via ``workspace``; the remote probe via ``remote_auth`` and the claude
-    auth probe via ``auth_ok`` (each spawns a process and so is itself a side
-    effect a dry run must not perform); increment-context injection via
-    ``write_context``; the local fleet-state writes via ``update_status`` /
-    ``write_base_commit`` / ``remove_base_commit`` / ``write_claimed_at`` /
-    ``write_fleet_stamp``. Keeping this exhaustive is what makes ``dry_run_seams`` a
-    write-blocking boundary rather than a flag — never add a side effect without
-    routing it through a seam.
+    ``cleanup`` (and the claim's delete of a quarantine ref an earlier claim
+    left under its number, ``cleanup.delete_quarantine_ref``); the claim's
+    fetch and workspace create, and the import of an
+    exited Attempt's bundle into its quarantine ref (``workspace.import_commits``,
+    a write that runs during fact-gathering), via ``workspace``; the remote
+    probe via ``remote_auth`` and the claude auth probe via ``auth_ok`` (each
+    spawns a process and so is itself a side effect a dry run must not
+    perform); increment-context injection via ``write_context``; the local
+    fleet-state writes via ``update_status`` / ``write_base_commit`` /
+    ``remove_base_commit`` / ``write_claimed_at`` / ``write_fleet_stamp``.
+    Keeping this exhaustive is what makes ``dry_run_seams`` a write-blocking
+    boundary rather than a flag — never add a side effect without routing it
+    through a seam.
 
-    The **read** seams (``inspect`` / ``read_logs`` / ``read_manifest`` /
-    ``commits_present``, and ``workspace.read_base``) gather facts and pass through unchanged under dry-run;
-    they perform no mutation, so they are real even in a dry run (the plan is
-    meaningless without them, exactly as ``pid_alive`` was).
+    The **read** seams (``inspect`` / ``read_logs`` / ``read_manifest``, and
+    ``workspace.read_base``) gather facts and pass through unchanged under
+    dry-run; they perform no mutation, so they are real even in a dry run (the
+    plan is meaningless without them, exactly as ``pid_alive`` was).
+    ``commits_present`` is a read too, but of the quarantine ref the import
+    writes: under dry-run the import is absorbed and no ref exists, so it is
+    replaced by the dry-run approximation (the bundle lists the branch and its
+    tip is not the base commit).
     """
 
     board: BoardAccess
@@ -382,7 +410,9 @@ class TickSeams:
     auth_ok: Callable[[], bool] = field(default=_claude_auth_ok)
     write_context: Callable[..., object] = field(default=write_increment_context)
     read_manifest: Callable[[Path], ManifestRead] = field(default=read_manifest)
-    commits_present: Callable[[Path, BaseCommit], bool] = field(default=_read_commits_present)
+    commits_present: Callable[[FleetHome, BaseCommit, CommitsKept], bool] = field(
+        default=_read_commits_present
+    )
     update_status: Callable[[int, StatusUpdate, Path], object] = field(default=update)
     write_base_commit: Callable[[int, Path, str], None] = field(default=_write_base_commit)
     remove_base_commit: Callable[[int, Path], None] = field(default=_remove_base_commit)
@@ -617,8 +647,11 @@ def _build_facts(
     )
     exited: bool = inflight and present and not running
     manifest: ManifestRead = seams.read_manifest(workspace) if exited else _absent_manifest()
-    base: BaseCommit | None = _read_base_commit(item.item_id, config.fleet_root) if exited else None
-    commits: bool = seams.commits_present(workspace, base) if base is not None else False
+    # The one source of the attempt number until SQ14 (N50): passed down, never re-read.
+    attempt: int = status.attempt if status is not None else 1
+    commits: bool = (
+        _import_and_verify(seams, config, item.item_id, attempt, branch) if exited else False
+    )
 
     return LifecycleFacts(
         lifecycle=lifecycle,
@@ -647,9 +680,33 @@ def _build_facts(
         build_failed=False,
         egress_denied_host=egress_denied,
         teardown_failed=False,
-        attempt=status.attempt if status is not None else 1,
+        attempt=attempt,
         max_attempts=config.max_attempts,
     )
+
+
+def _import_and_verify(
+    seams: TickSeams,
+    config: SquadraConfig,
+    item_id: int,
+    attempt: int,
+    branch: str,
+) -> bool:
+    """Import an exited Attempt's bundle into its quarantine ref, then verify it.
+
+    The import only adds to the quarantine ref; the claim deleted whatever an
+    earlier claim left under this number (Juval, ledger N52). The import logs
+    what it kept itself: only the access knows whether a ref was written, so
+    the tick states nothing about it (and so needs no dry-run case). With no
+    recorded base commit nothing verifies (fail closed): the commits are never
+    counted against anything else.
+    """
+    workspace: Path = _workspace_for(branch, config)
+    kept: CommitsKept = seams.workspace.import_commits(item_id, attempt, branch, workspace)
+    base: BaseCommit | None = _read_base_commit(item_id, config.fleet_root)
+    if base is None:
+        return False
+    return seams.commits_present(FleetHome(config.fleet_home), base, kept)
 
 
 def _absent_manifest() -> ManifestRead:
@@ -833,8 +890,9 @@ def _finalize(seams: TickSeams, config: SquadraConfig, view: IncrementView, pr_u
     """Deterministically retire a merged increment: cleanup, drop fleet tags, status→done.
 
     Cleanup is LLM-free (ADR-0002 decision 4): the supervisor knows the merged
-    Attempt, so it deletes the Attempt's quarantine ref, removes its workspace, and
-    tears the compose project down via ``CleanupAccess``. It never deletes a branch
+    Attempt, so it deletes every quarantine ref of the Increment (each Attempt's),
+    removes the Attempt's workspace, and tears the compose project down via
+    ``CleanupAccess``. It never deletes a branch
     in ``FLEET_HOME``: the Attempt's branch only ever lived in its workspace. The board lifecycle proceeds even
     on a partial cleanup result (a leftover artifact is retried next tick, not a
     blocker), exactly as the legacy finalize retried — except a *failed* cleanup
@@ -842,9 +900,7 @@ def _finalize(seams: TickSeams, config: SquadraConfig, view: IncrementView, pr_u
     """
     branch: str = view.branch(config)
     spec: SandboxSpec = _spec(view, config)
-    result = seams.cleanup.finalize(
-        view.item.item_id, view.facts.attempt, spec.workspace, spec.project
-    )
+    result = seams.cleanup.finalize(view.item.item_id, spec.workspace, spec.project)
     if not (result.quarantine_deleted and result.workspace_removed and result.compose_down):
         _log(f"finalize: cleanup partial for #{view.item.item_id} ({branch}); will retry")
         return
@@ -1078,14 +1134,15 @@ def _claim_and_launch(
     """Run the claim protocol for one increment; roll back if create/launch fails.
 
     Protocol parity with the legacy claim pass plus the new commit-only setup: the
-    supervisor fetches the target remote, records the Attempt's base commit, makes
+    supervisor fetches the target remote, deletes any quarantine ref an earlier
+    claim left under the Attempt's number, records the Attempt's base commit, makes
     the Attempt's workspace at it (in that order, so a workspace exists only if its
     base commit was recorded first) and injects the read-only increment context
     *before* the launch (ADR-0002 §§1–2), then moves the board (state→active,
     claimed tag, ``Claimed`` comment, claimed-at marker) and launches the sandbox.
     The context's board reads run before any host write, so a board error that
     ends the tick (any but a refused state write) leaves nothing on disk. A
-    failed fetch claims nothing. A failed create, a failed context write, a
+    failed fetch, or a failed delete, claims nothing. A failed create, a failed context write, a
     refused claim and a failed launch each undo what the claim set up (the
     project torn down after a launch, the workspace removed, the base commit's
     record removed), so the next claim of the same Attempt finds no workspace in
@@ -1102,12 +1159,10 @@ def _claim_and_launch(
     # (Juval, ledger N45: finding 7 reopened by this path).
     context: IncrementContext = _increment_context(seams, item)
 
-    base: BaseCommit | None = seams.workspace.fetch_base(config.base_branch)
+    base: BaseCommit | None = _fetch_base_and_delete_stale_ref(
+        seams, config, item.item_id, branch, attempt
+    )
     if base is None:
-        _log(
-            f"claim: fetch of origin/{config.base_branch} failed for #{item.item_id} "
-            f"({branch}); not claimed"
-        )
         return False
     seams.write_base_commit(item.item_id, config.fleet_root, base.sha)
     if not seams.workspace.create(branch, spec.workspace, base).created:
@@ -1136,6 +1191,32 @@ def _claim_and_launch(
     if _set_state_or_report(seams, item.item_id, Lifecycle.QUEUED, "rollback"):
         seams.board.add_comment(item.item_id, RolledBack(reason="sandbox launch failed"))
     return False
+
+
+def _fetch_base_and_delete_stale_ref(
+    seams: TickSeams, config: SquadraConfig, item_id: int, branch: str, attempt: int
+) -> BaseCommit | None:
+    """Fetch the claim's base commit, then delete the stale ref under the Attempt's number.
+
+    ``None`` (logged) when either fails: nothing has been written yet, so
+    nothing is claimed and there is nothing to undo. The claim is the one moment
+    the host knows which attempt number it uses, so deleting a ref an earlier
+    claim left under it happens here, once, and never at a later tick's import
+    (Juval, ledger N52).
+    """
+    base: BaseCommit | None = seams.workspace.fetch_base(config.base_branch)
+    if base is None:
+        _log(
+            f"claim: fetch of origin/{config.base_branch} failed for #{item_id} ({branch}); not claimed"
+        )
+        return None
+    if not seams.cleanup.delete_quarantine_ref(item_id, attempt):
+        _log(
+            f"claim: deleting {quarantine_ref(item_id, attempt)} failed for #{item_id} "
+            f"({branch}); not claimed"
+        )
+        return None
+    return base
 
 
 def _undo_claim_setup(
@@ -1347,18 +1428,29 @@ def _dry_run_write_fleet_stamp(_fleet_root: Path, fleet_name: str) -> None:
     _log(f"[dry-run] WOULD stamp fleet_root with fleet name {fleet_name!r}")
 
 
+def _dry_run_commits_present(_fleet_home: FleetHome, base: BaseCommit, kept: CommitsKept) -> bool:
+    """Approximate the verdict: the bundle lists the branch and its tip is not the base commit.
+
+    The dry-run import wrote no quarantine ref, so nothing can be counted in
+    ``FLEET_HOME``; the bundle's listed tip stands in for it.
+    """
+    return isinstance(kept, QuarantinedTip) and kept.sha != base.sha
+
+
 def dry_run_seams(seams: TickSeams) -> TickSeams:
     """Wrap every mutating seam so the tick cannot mutate anything.
 
     Reads pass through — the tick still gathers facts and decides, reporting the
     would-be actions — but every write (board, sandbox launch/teardown/exec,
     deterministic cleanup, the claim's fetch and workspace create and removal, the
-    remote + claude auth probes, increment-context injection, local
-    status/marker/stamp/base-commit files) becomes a logged ``[dry-run] WOULD …``
-    no-op. The fact-gathering read seams (``sandbox.inspect`` / ``logs``,
-    ``read_manifest``, ``commits_present``, ``workspace.read_base``) stay real: they are pure
-    reads and the plan is meaningless without them. The tick lock and supervisor
-    log are still written — coordination artifacts, not fleet state.
+    import of an exited Attempt's bundle, the remote + claude auth probes,
+    increment-context injection, local status/marker/stamp/base-commit files)
+    becomes a logged ``[dry-run] WOULD …`` no-op. The fact-gathering read seams
+    (``sandbox.inspect`` / ``logs``, ``read_manifest``, ``workspace.read_base``)
+    stay real: they are pure reads and the plan is meaningless without them.
+    ``commits_present`` reads the quarantine ref the absorbed import never wrote,
+    so it becomes the dry-run approximation. The tick lock and supervisor log are
+    still written — coordination artifacts, not fleet state.
     """
     return replace(
         seams,
@@ -1366,6 +1458,7 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
         sandbox=DryRunSandbox(seams.sandbox),
         cleanup=DryRunCleanup(seams.cleanup),
         workspace=DryRunWorkspace(seams.workspace),
+        commits_present=_dry_run_commits_present,
         remote_auth=_dry_run_remote_auth,
         auth_ok=_dry_run_auth_ok,
         write_context=_dry_run_write_context,
@@ -1388,7 +1481,9 @@ def build_seams(config: SquadraConfig, *, dry_run: bool = False) -> TickSeams:
         sandbox=sandbox,
         cleanup=DeterministicCleanup(config.fleet_home, teardown=sandbox.teardown),
         # One TargetRemote backs both, so the probe runs the claim fetch's auth path.
-        workspace=BundleWorkspaceAccess(config.fleet_home, credential=remote.credential),
+        workspace=BundleWorkspaceAccess(
+            config.fleet_home, credential=remote.credential, fleet_root=config.fleet_root
+        ),
         remote_auth=remote.probe,
     )
     if not dry_run:

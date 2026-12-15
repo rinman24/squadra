@@ -123,6 +123,20 @@ def fleet_stamp_refusal(
     )
 
 
+def verify_quarantined_tip(*, descends_from_base: bool, commits_since_base: int) -> bool:
+    """Decide whether an Attempt's quarantined tip holds its commits: the ``commits`` verdict.
+
+    The substance half of the completion triple (ADR-0002 §3). Both facts are
+    read in ``FLEET_HOME`` about the Attempt's :class:`~squadra.workspace.
+    QuarantinedTip`, against the base commit the claim recorded, never in the
+    workspace: whether the tip descends from the base commit, and how many
+    commits ``base_commit..tip`` holds. The tip counts only if it descends from
+    the base commit and adds at least one commit to it, so a bundle of some
+    other history, or of the base commit alone, holds no commits of this Attempt.
+    """
+    return descends_from_base and commits_since_base > 0
+
+
 def increment_branch(
     item_id: int, title: str, attempt: int, template: str = DEFAULT_BRANCH_TEMPLATE
 ) -> str:

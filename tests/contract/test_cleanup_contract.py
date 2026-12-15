@@ -18,7 +18,7 @@ from squadra.cleanup import CleanupAccess, CleanupResult
 
 def test_finalize_reports_all_steps_succeeding(cleanup: CleanupAccess) -> None:
     result: CleanupResult = cleanup.finalize(
-        item_id=1, attempt=1, workspace=Path("/ws/increment-1"), project="increment-1"
+        item_id=1, workspace=Path("/ws/increment-1"), project="increment-1"
     )
     assert result == CleanupResult(
         quarantine_deleted=True, workspace_removed=True, compose_down=True
@@ -26,7 +26,7 @@ def test_finalize_reports_all_steps_succeeding(cleanup: CleanupAccess) -> None:
 
 
 def test_delete_quarantine_roundtrips_success(cleanup: CleanupAccess) -> None:
-    assert cleanup.delete_quarantine(2, 1) is True
+    assert cleanup.delete_quarantine(2) is True
 
 
 def test_remove_workspace_roundtrips_success(cleanup: CleanupAccess) -> None:
@@ -35,3 +35,7 @@ def test_remove_workspace_roundtrips_success(cleanup: CleanupAccess) -> None:
 
 def test_compose_down_roundtrips_success(cleanup: CleanupAccess) -> None:
     assert cleanup.compose_down("increment-2") is True
+
+
+def test_delete_quarantine_ref_roundtrips_success(cleanup: CleanupAccess) -> None:
+    assert cleanup.delete_quarantine_ref(2, 1) is True
