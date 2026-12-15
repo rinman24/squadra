@@ -285,8 +285,8 @@ def test_finalize_makes_no_llm_call() -> None:
     assert not any("claude" in token for call in runner.calls for token in call)
 
 
-def test_retire_quarantine_ref_deletes_only_that_attempts_ref() -> None:
-    # The claim's retire: one guarded `update-ref -d` of (item, attempt), no listing.
+def test_delete_quarantine_ref_deletes_only_that_attempts_ref() -> None:
+    # The claim's delete: one guarded `update-ref -d` of (item, attempt), no listing.
     runner = _RecordingRunner()
     listing = _Listing(refs=("refs/squadra/quarantine/9/1",))
     cleanup = DeterministicCleanup(
@@ -296,14 +296,14 @@ def test_retire_quarantine_ref_deletes_only_that_attempts_ref() -> None:
         teardown=_RecordingTeardown(),
         list_refs=listing,
     )
-    assert cleanup.retire_quarantine_ref(9, 2) is True
+    assert cleanup.delete_quarantine_ref(9, 2) is True
     assert listing.calls == []
     assert len(runner.calls) == 1
     assert _is_guarded_git(runner.calls[0])
     assert _git_subcommand(runner.calls[0]) == ["update-ref", "-d", "refs/squadra/quarantine/9/2"]
 
 
-def test_retire_quarantine_ref_reports_a_failed_delete() -> None:
+def test_delete_quarantine_ref_reports_a_failed_delete() -> None:
     runner = _RecordingRunner(fail_on=(("refs/squadra/quarantine/9/1",),))
     cleanup = DeterministicCleanup(
         fleet_home=_REPO,
@@ -312,4 +312,4 @@ def test_retire_quarantine_ref_reports_a_failed_delete() -> None:
         teardown=_RecordingTeardown(),
         list_refs=_Listing(),
     )
-    assert cleanup.retire_quarantine_ref(9, 1) is False
+    assert cleanup.delete_quarantine_ref(9, 1) is False

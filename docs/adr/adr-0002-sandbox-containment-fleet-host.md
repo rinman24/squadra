@@ -258,10 +258,10 @@ commit does it point the Attempt's quarantine ref,
 `refs/squadra/quarantine/<item>/<attempt>`, at it. The import never deletes a
 quarantine ref, so a later tick's re-import can't destroy one an earlier tick
 kept. An attempt number can be claimed more than once, and a ref left under it
-must never verify as the new Attempt's, so the **claim** retires it: after the
+must never verify as the new Attempt's, so the **claim** deletes it: after the
 claim's fetch and before the base commit is recorded,
-`CleanupAccess.retire_quarantine_ref(item, attempt)` deletes it, and a failed
-retire claims nothing (Juval, ledger N52; this replaces the import's delete-first
+`CleanupAccess.delete_quarantine_ref(item, attempt)` deletes it, and a failed
+delete claims nothing (Juval, ledger N52; this replaces the import's delete-first
 step). No git runs with the
 workspace as its working directory or as a repository argument: the host reads
 the bundle as a file, so the workspace's config, hooks and alternates never come

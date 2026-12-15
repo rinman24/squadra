@@ -378,8 +378,8 @@ class TickSeams:
     The **mutating** seams are what ``dry_run_seams`` must wrap so a dry-run tick
     physically cannot write: board writes via ``board``; sandbox launch/teardown/
     exec via ``sandbox``; deterministic cleanup and workspace removal via
-    ``cleanup`` (and the claim's retire of a quarantine ref an earlier claim
-    left under its number, ``cleanup.retire_quarantine_ref``); the claim's
+    ``cleanup`` (and the claim's delete of a quarantine ref an earlier claim
+    left under its number, ``cleanup.delete_quarantine_ref``); the claim's
     fetch and workspace create, and the import of an
     exited Attempt's bundle into its quarantine ref (``workspace.import_commits``,
     a write that runs during fact-gathering), via ``workspace``; the remote
@@ -694,7 +694,7 @@ def _import_and_verify(
 ) -> bool:
     """Import an exited Attempt's bundle into its quarantine ref, then verify it.
 
-    The import only adds to the quarantine ref; the claim retired whatever an
+    The import only adds to the quarantine ref; the claim deleted whatever an
     earlier claim left under this number (Juval, ledger N52). The import logs
     what it kept itself: only the access knows whether a ref was written, so
     the tick states nothing about it (and so needs no dry-run case). With no
@@ -1134,7 +1134,7 @@ def _claim_and_launch(
     """Run the claim protocol for one increment; roll back if create/launch fails.
 
     Protocol parity with the legacy claim pass plus the new commit-only setup: the
-    supervisor fetches the target remote, retires any quarantine ref an earlier
+    supervisor fetches the target remote, deletes any quarantine ref an earlier
     claim left under the Attempt's number, records the Attempt's base commit, makes
     the Attempt's workspace at it (in that order, so a workspace exists only if its
     base commit was recorded first) and injects the read-only increment context
@@ -1142,7 +1142,7 @@ def _claim_and_launch(
     claimed tag, ``Claimed`` comment, claimed-at marker) and launches the sandbox.
     The context's board reads run before any host write, so a board error that
     ends the tick (any but a refused state write) leaves nothing on disk. A
-    failed fetch, or a failed retire, claims nothing. A failed create, a failed context write, a
+    failed fetch, or a failed delete, claims nothing. A failed create, a failed context write, a
     refused claim and a failed launch each undo what the claim set up (the
     project torn down after a launch, the workspace removed, the base commit's
     record removed), so the next claim of the same Attempt finds no workspace in
@@ -1159,7 +1159,9 @@ def _claim_and_launch(
     # (Juval, ledger N45: finding 7 reopened by this path).
     context: IncrementContext = _increment_context(seams, item)
 
-    base: BaseCommit | None = _fetch_base_and_retire(seams, config, item.item_id, branch, attempt)
+    base: BaseCommit | None = _fetch_base_and_delete_stale_ref(
+        seams, config, item.item_id, branch, attempt
+    )
     if base is None:
         return False
     seams.write_base_commit(item.item_id, config.fleet_root, base.sha)
@@ -1191,14 +1193,14 @@ def _claim_and_launch(
     return False
 
 
-def _fetch_base_and_retire(
+def _fetch_base_and_delete_stale_ref(
     seams: TickSeams, config: SquadraConfig, item_id: int, branch: str, attempt: int
 ) -> BaseCommit | None:
-    """Fetch the claim's base commit, then retire the Attempt's quarantine ref.
+    """Fetch the claim's base commit, then delete the stale ref under the Attempt's number.
 
     ``None`` (logged) when either fails: nothing has been written yet, so
     nothing is claimed and there is nothing to undo. The claim is the one moment
-    the host knows which attempt number it uses, so retiring a ref an earlier
+    the host knows which attempt number it uses, so deleting a ref an earlier
     claim left under it happens here, once, and never at a later tick's import
     (Juval, ledger N52).
     """
@@ -1208,9 +1210,9 @@ def _fetch_base_and_retire(
             f"claim: fetch of origin/{config.base_branch} failed for #{item_id} ({branch}); not claimed"
         )
         return None
-    if not seams.cleanup.retire_quarantine_ref(item_id, attempt):
+    if not seams.cleanup.delete_quarantine_ref(item_id, attempt):
         _log(
-            f"claim: retiring {quarantine_ref(item_id, attempt)} failed for #{item_id} "
+            f"claim: deleting {quarantine_ref(item_id, attempt)} failed for #{item_id} "
             f"({branch}); not claimed"
         )
         return None

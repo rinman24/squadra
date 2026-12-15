@@ -65,8 +65,8 @@ class DryRunCleanup:
         _log(f"[dry-run] WOULD delete every quarantine ref under {quarantine_prefix(item_id)}")
         return True
 
-    def retire_quarantine_ref(self, item_id: int, attempt: int) -> bool:
-        """Absorb the claim's retire of the Attempt's quarantine ref, logging it."""
+    def delete_quarantine_ref(self, item_id: int, attempt: int) -> bool:
+        """Absorb the claim's delete of the Attempt's quarantine ref, logging it."""
         _log(f"[dry-run] WOULD delete quarantine ref {quarantine_ref(item_id, attempt)}")
         return True
 

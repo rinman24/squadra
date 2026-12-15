@@ -37,8 +37,8 @@ dry-run wrapper lives in :mod:`squadra.dry_run`.
 
 The quarantine ref is built by one function, :func:`quarantine_ref`, and the
 Increment's refs are found under :func:`quarantine_prefix`. The import only adds
-to a quarantine ref: retiring whatever an earlier claim left under an attempt
-number is the claim's (:meth:`squadra.cleanup.CleanupAccess.retire_quarantine_ref`,
+to a quarantine ref: deleting whatever an earlier claim left under an attempt
+number is the claim's (:meth:`squadra.cleanup.CleanupAccess.delete_quarantine_ref`,
 Juval, ledger N52), so a later tick's import can never destroy a ref an earlier
 tick kept.
 """
@@ -487,9 +487,9 @@ class BundleWorkspaceAccess:
         5. Delete the scratch ref and the copy (whatever happened).
 
         The import never deletes the quarantine ref: it only adds, replacing a
-        ref only once a new tip is in hand. Retiring what an earlier claim left
+        ref only once a new tip is in hand. Deleting what an earlier claim left
         under this attempt number is the claim's
-        (:meth:`squadra.cleanup.CleanupAccess.retire_quarantine_ref`), so a
+        (:meth:`squadra.cleanup.CleanupAccess.delete_quarantine_ref`), so a
         re-import on a later tick, with the bundle gone, leaves an earlier
         tick's tip kept (Juval, ledger N52).
 

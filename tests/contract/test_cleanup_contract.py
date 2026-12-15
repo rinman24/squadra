@@ -37,5 +37,5 @@ def test_compose_down_roundtrips_success(cleanup: CleanupAccess) -> None:
     assert cleanup.compose_down("increment-2") is True
 
 
-def test_retire_quarantine_ref_roundtrips_success(cleanup: CleanupAccess) -> None:
-    assert cleanup.retire_quarantine_ref(2, 1) is True
+def test_delete_quarantine_ref_roundtrips_success(cleanup: CleanupAccess) -> None:
+    assert cleanup.delete_quarantine_ref(2, 1) is True

@@ -19,8 +19,8 @@ Finalize deletes every quarantine ref of the Increment instead, one ``update-ref
 -d`` per Attempt's ref under :func:`~squadra.workspace.quarantine_prefix`: the
 Increment's PR has merged, so no Attempt's kept commits are needed any more.
 Otherwise quarantine refs stay until a human deletes them (SQ7g0's ruling), with
-one exception: the claim retires the one ref an earlier claim left under the
-attempt number it is about to use (:meth:`CleanupAccess.retire_quarantine_ref`),
+one exception: the claim deletes the one ref an earlier claim left under the
+attempt number it is about to use (:meth:`CleanupAccess.delete_quarantine_ref`),
 since that ref would otherwise be read as the new Attempt's. The import never
 deletes one (Juval, ledger N52).
 
@@ -69,7 +69,7 @@ class CleanupAccess(Protocol):
         """Delete every quarantine ref of the Increment in ``FLEET_HOME``; ``False`` on failure."""
         ...
 
-    def retire_quarantine_ref(self, item_id: int, attempt: int) -> bool:
+    def delete_quarantine_ref(self, item_id: int, attempt: int) -> bool:
         """Delete the one quarantine ref ``(item_id, attempt)`` at a claim; ``False`` on failure."""
         ...
 
@@ -164,7 +164,7 @@ class DeterministicCleanup:
         ]
         return all(deleted)
 
-    def retire_quarantine_ref(self, item_id: int, attempt: int) -> bool:
+    def delete_quarantine_ref(self, item_id: int, attempt: int) -> bool:
         """``update-ref -d`` the Attempt's quarantine ref before its claim (absent: a success).
 
         The claim's, not the import's: an attempt number can be claimed more

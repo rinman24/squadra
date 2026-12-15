@@ -352,12 +352,12 @@ def test_no_marker_in_the_workspace_config_fires_during_the_import(fleet: _Fleet
     assert [key for key, marker in markers.items() if marker.exists()] == []
 
 
-# --- the import only adds; the claim retires (Juval, ledger N52) -------------------
+# --- the import only adds; the claim deletes (Juval, ledger N52) -------------------
 
 
 def test_the_import_never_deletes_the_quarantine_ref(fleet: _Fleet) -> None:
     # A re-import with the bundle gone (or refused, or failing) leaves the tip an
-    # earlier import kept under this number: only the claim retires a ref.
+    # earlier import kept under this number: only the claim deletes a ref.
     tip: str = fleet.commit()
     fleet.hand_over()
     assert isinstance(fleet.import_commits(), QuarantinedTip)
@@ -510,7 +510,7 @@ def _seed_exited_attempt(
     fake_sandbox.seed(f"squadra-test-fleet-increment-{_ITEM}", SandboxExited(exit_code=exit_code))
 
 
-def test_a_ref_an_earlier_claim_left_is_retired_by_the_next_claim(
+def test_a_ref_an_earlier_claim_left_is_deleted_by_the_next_claim(
     fleet: _Fleet,
     fleet_root: Path,
     fake_board: FakeBoard,
@@ -522,7 +522,7 @@ def test_a_ref_an_earlier_claim_left_is_retired_by_the_next_claim(
     # Today's normal case, not an edge: in the contained flow every Attempt is 1,
     # so a requeued Increment's next claim reuses `<item>/1`. An earlier claim's
     # tip sits there, descends from the base commit and would verify. A real claim
-    # of Attempt 1 retires it; the Attempt then exits with a valid manifest and no
+    # of Attempt 1 deletes it; the Attempt then exits with a valid manifest and no
     # bundle, and reads as no commits. (An import that only reordered its delete
     # would leave the stale ref, and fail this test.)
     planted: str = fleet.commit("an earlier claim's")
@@ -635,7 +635,7 @@ def test_under_dry_run_no_unprefixed_line_names_a_quarantine_ref(
     fleet.commit()
     fleet.hand_over()
     _seed_exited_attempt(fleet, fleet_root, fake_sandbox, make_issue, make_status, exit_code=0)
-    make_issue(8, title="y")  # a claim too, so the dry-run retire is planned
+    make_issue(8, title="y")  # a claim too, so the dry-run ref delete is planned
     config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
     before: list[str] = fleet.refs()
     capsys.readouterr()

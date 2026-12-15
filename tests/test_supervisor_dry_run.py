@@ -90,7 +90,7 @@ def test_dry_run_tick_mutates_nothing_and_reports_every_would_be_action(
     assert fake_cleanup.deleted_quarantines == []
     assert fake_cleanup.removed_workspaces == []
     assert fake_cleanup.composed_down == []
-    assert fake_cleanup.retired == []
+    assert fake_cleanup.deleted_refs == []
     assert fake_workspace.fetched == []
     assert fake_workspace.created == []
     # Zero local fleet-state writes.
@@ -108,7 +108,9 @@ def test_dry_run_tick_mutates_nothing_and_reports_every_would_be_action(
     assert "WOULD move #41 to queued" in out
     assert "WOULD tear down sandbox squadra-test-fleet-increment-41" in out
     assert "WOULD fetch origin" in out  # claim of #50
-    assert "WOULD delete quarantine ref refs/squadra/quarantine/50/1" in out  # the claim's retire
+    assert (
+        "WOULD delete quarantine ref refs/squadra/quarantine/50/1" in out
+    )  # the claim's ref delete
     assert "WOULD write the base commit of #50" in out
     assert "WOULD create workspace" in out
     assert "on branch 'feat/increment-50-fresh-increment'" in out  # default template

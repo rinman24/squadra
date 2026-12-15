@@ -22,23 +22,23 @@ class FakeCleanup:
     fail_quarantines: set[int] = field(default_factory=set[int])
     fail_workspaces: set[Path] = field(default_factory=set[Path])
     fail_projects: set[str] = field(default_factory=set[str])
-    fail_retires: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
+    fail_ref_deletes: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
 
     # recorded effects, for assertions
     deleted_quarantines: list[int] = field(default_factory=list[int])
     removed_workspaces: list[Path] = field(default_factory=list[Path])
     composed_down: list[str] = field(default_factory=list[str])
-    retired: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
+    deleted_refs: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
 
     def delete_quarantine(self, item_id: int) -> bool:
         """Record the Increment's quarantine refs' deletion; honor a seeded failure."""
         self.deleted_quarantines.append(item_id)
         return item_id not in self.fail_quarantines
 
-    def retire_quarantine_ref(self, item_id: int, attempt: int) -> bool:
-        """Record the claim's retire of one quarantine ref; honor a seeded failure."""
-        self.retired.append((item_id, attempt))
-        return (item_id, attempt) not in self.fail_retires
+    def delete_quarantine_ref(self, item_id: int, attempt: int) -> bool:
+        """Record the claim's delete of one quarantine ref; honor a seeded failure."""
+        self.deleted_refs.append((item_id, attempt))
+        return (item_id, attempt) not in self.fail_ref_deletes
 
     def remove_workspace(self, workspace: Path) -> bool:
         """Record the workspace removal; honor a seeded failure."""
