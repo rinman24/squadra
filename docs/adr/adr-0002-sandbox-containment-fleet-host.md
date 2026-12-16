@@ -250,7 +250,10 @@ Attempt's container has exited, the supervisor imports it during fact-gathering
 this order: it refuses to run as root; it copies the bundle to
 `fleet_root/<item>/commits.bundle` without following a symlink at the workspace,
 `.squadra` or the bundle, refusing anything but a regular file, so the agent can't
-point the host at a host file or change the bundle while git reads it; it fetches
+point the host at a host file or change the bundle while git reads it, and refusing
+a bundle over a fixed size cap, so the agent can't fill the host's disk (ledger N53);
+it fetches, with git checking every object (`fetch.fsckObjects`, which acts on a
+bundle only from git 2.46, ledger N54),
 only `refs/heads/<branch>` from that copy, by absolute path, into a scratch ref,
 `refs/squadra/import/<item>/<attempt>`, in `FLEET_HOME` (no tags, no
 `FETCH_HEAD`), whatever else the bundle lists; and only once that resolves to a
@@ -266,8 +269,8 @@ step). No git runs with the
 workspace as its working directory or as a repository argument: the host reads
 the bundle as a file, so the workspace's config, hooks and alternates never come
 into play. The result is `CommitsKept`: the `QuarantinedTip`, or `NoCommitsKept`
-with a closed, host-written cause (no bundle handed over, bundle refused, import
-refused, import failed). The commits are then counted in `FLEET_HOME` against the
+with a closed, host-written cause (no bundle handed over, bundle refused, bundle
+too large, import refused, import failed). The commits are then counted in `FLEET_HOME` against the
 recorded base commit, never against the base ref: the tip must descend from the
 base commit and `base_commit..tip` must be non-empty (a pure Engine,
 `verify_quarantined_tip`). No bundle, a refusal, a failed import or no recorded
