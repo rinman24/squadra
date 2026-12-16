@@ -16,19 +16,26 @@ agent hands its commits over (2b, ledger N43): the host never reads it here, onl
 copies it without following symlinks and imports it into the Attempt's quarantine
 ref (:meth:`squadra.workspace.BundleWorkspaceAccess.import_commits`).
 
+The agent owns ``.squadra/``, so the host trusts neither the kind nor the size of
+the two files it reads there: both are opened by :func:`open_squadra_file`, which
+follows no symlink, takes only a regular file and refuses one over its size cap.
+
 This module owns only the file I/O + schema validation; the orchestration that
 turns a :class:`ManifestRead` into engine facts (F4 ``run_tick``) lives in
-:mod:`squadra.supervisor`. Reads never raise — a missing, malformed, or
-schema-invalid manifest is *information* (a crash edge), not an exception, so the
+:mod:`squadra.supervisor`. Manifest reads never raise — a missing, refused,
+malformed, or schema-invalid manifest is *information* (a crash edge), not an exception, so the
 result distinguishes ``present`` from ``valid`` for the triple.
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
+import stat
 from typing import Final, cast
 
+from squadra.constants import MANIFEST_SIZE_CAP_BYTES
 from squadra.domain import IncrementContext, OutcomeManifest
 
 MANIFEST_FILENAME: Final[str] = "outcome.json"
@@ -51,6 +58,11 @@ MANIFEST_PARKED_STATES: Final[tuple[str, ...]] = (
 )
 _NEEDS_DECISION: Final[str] = "needs-decision"
 
+_DIR_FLAGS: Final[int] = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# O_NONBLOCK: opening a FIFO the agent planted must never block the tick.
+_FILE_FLAGS: Final[int] = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_READ_CHUNK: Final[int] = 1 << 16
+
 
 @dataclass(frozen=True, slots=True)
 class ManifestRead:
@@ -59,8 +71,9 @@ class ManifestRead:
     ``present`` — the file exists at all; ``valid`` — it parses and satisfies the
     schema; ``needs_decision`` — a valid manifest whose ``parked_state`` is
     ``needs-decision``. ``manifest`` is the parsed :class:`OutcomeManifest` when
-    ``valid`` (else ``None``). A present-but-invalid read (malformed JSON, missing
-    or unknown ``parked_state``) is a crash edge, never an exception.
+    ``valid`` (else ``None``). A present-but-invalid read (a refused or unreadable
+    file, malformed JSON, missing or unknown ``parked_state``) is a crash edge,
+    never an exception.
     """
 
     present: bool
@@ -107,25 +120,94 @@ def write_increment_context(workspace: Path, context: IncrementContext) -> Path:
     return path
 
 
+class NotRegularFileError(OSError):
+    """A file in ``.squadra/`` is not the regular file the host looked up."""
+
+
+class OverSizeCapError(Exception):
+    """A file in ``.squadra/`` is over its size cap; ``size`` is its reported size.
+
+    Not an ``OSError``, so a caller names it apart from every other refusal.
+    """
+
+    def __init__(self, size: int) -> None:
+        """Record the size the file reported."""
+        super().__init__(f"{size} bytes is over the size cap")
+        self.size = size
+
+
+def open_squadra_file(workspace: Path, filename: str, size_cap: int) -> int:
+    """Open ``.squadra/<filename>`` in ``workspace`` for reading, following no link.
+
+    Returns a descriptor the caller closes. Every component under the host-made
+    ``workspace`` (the workspace itself, ``.squadra``, the file) is opened
+    relative to its parent with ``O_NOFOLLOW``, so a symlink the agent planted at
+    any of them is refused and its target never opened. The file must be a
+    regular file, checked before it is opened and again on the open descriptor
+    (the same inode both times), so a FIFO, a device or a swapped file is refused
+    too.
+
+    Raises ``FileNotFoundError`` when it is absent anywhere along the path,
+    :class:`OverSizeCapError` when its reported size is over ``size_cap`` (exactly
+    at it is accepted; a sparse file reports its full size), and any other
+    ``OSError`` when it is refused or can't be opened. A file can still grow after
+    this check, so a caller also counts what it reads.
+    """
+    opened: list[int] = []
+    try:
+        opened.append(os.open(workspace, _DIR_FLAGS))
+        opened.append(os.open(_SQUADRA_DIR, _DIR_FLAGS, dir_fd=opened[-1]))
+        seen: os.stat_result = os.stat(filename, dir_fd=opened[-1], follow_symlinks=False)
+        if not stat.S_ISREG(seen.st_mode):
+            raise NotRegularFileError(filename)
+        opened.append(os.open(filename, _FILE_FLAGS, dir_fd=opened[-1]))
+        held: os.stat_result = os.fstat(opened[-1])
+        same: bool = (held.st_dev, held.st_ino) == (seen.st_dev, seen.st_ino)
+        if not (stat.S_ISREG(held.st_mode) and same):
+            raise NotRegularFileError(filename)
+        if held.st_size > size_cap:
+            raise OverSizeCapError(held.st_size)
+        return opened.pop()
+    finally:
+        for descriptor in reversed(opened):
+            os.close(descriptor)
+
+
 def read_manifest(workspace: Path) -> ManifestRead:
     """Read + validate the agent's ``outcome.json``; never raises.
 
     Distinguishes the triple's intent states: absent (``present=False``),
-    present-but-invalid (malformed JSON, a non-object payload, a missing or
-    unknown ``parked_state``), and valid (a known ``parked_state``, with
-    ``needs_decision`` set when it is ``needs-decision``).
+    present-but-invalid (a symlink or anything but a regular file, a file over
+    :data:`~squadra.constants.MANIFEST_SIZE_CAP_BYTES`, one the host can't read,
+    invalid UTF-8, malformed JSON or JSON Python won't parse, a non-object
+    payload, a missing or unknown ``parked_state``), and valid (a known
+    ``parked_state``, with ``needs_decision`` set when it is ``needs-decision``).
     """
-    path: Path = manifest_path(workspace)
-    if not path.is_file():
-        return ManifestRead(present=False, valid=False, needs_decision=False, manifest=None)
-    raw: str = path.read_text(encoding="utf-8")
     try:
-        data: object = json.loads(raw)
-    except json.JSONDecodeError:
+        # ValueError covers JSONDecodeError, UnicodeDecodeError and an integer
+        # over Python's digit limit; RecursionError, deeply nested JSON.
+        data: object = json.loads(_read_manifest_bytes(workspace).decode("utf-8"))
+    except FileNotFoundError:
+        return ManifestRead(present=False, valid=False, needs_decision=False, manifest=None)
+    except (OSError, OverSizeCapError, ValueError, RecursionError):
         return ManifestRead(present=True, valid=False, needs_decision=False, manifest=None)
     if not isinstance(data, dict):
         return ManifestRead(present=True, valid=False, needs_decision=False, manifest=None)
     return _validate(cast("Mapping[str, object]", data))
+
+
+def _read_manifest_bytes(workspace: Path) -> bytes:
+    """Read ``outcome.json`` up to its size cap; raises as :func:`open_squadra_file` does."""
+    source: int = open_squadra_file(workspace, MANIFEST_FILENAME, MANIFEST_SIZE_CAP_BYTES)
+    try:
+        raw: bytearray = bytearray()
+        while chunk := os.read(source, _READ_CHUNK):
+            raw += chunk
+            if len(raw) > MANIFEST_SIZE_CAP_BYTES:
+                raise OverSizeCapError(len(raw))
+        return bytes(raw)
+    finally:
+        os.close(source)
 
 
 def _validate(data: Mapping[str, object]) -> ManifestRead:

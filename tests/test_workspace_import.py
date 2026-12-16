@@ -11,7 +11,7 @@ case, ``/opt/squadra/fleets/<name>.fleet-root``, N49). Real git, local repos onl
 no network, no container. The agent's moves are made only inside its workspace.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 import os
 from pathlib import Path
@@ -24,13 +24,14 @@ import pytest
 from squadra import workspace as workspace_module
 from squadra.cleanup import DeterministicCleanup
 from squadra.config import SquadraConfig, default_workspace_dir
+from squadra.constants import BUNDLE_SIZE_CAP_BYTES
 from squadra.domain import Lifecycle, SandboxExited
 from squadra.dry_run import DryRunWorkspace
 from squadra.engines import increment_branch
 from squadra.git_host import FleetHome
-from squadra.manifest import ManifestRead
+from squadra.manifest import MANIFEST_FILENAME, ManifestRead
 from squadra.remote_auth import CredentialKind, RemoteCredential
-from squadra.status import FleetStatus, write
+from squadra.status import FleetStatus, load, write
 from squadra.supervisor import (
     TickSeams,
     _read_commits_present,  # pyright: ignore[reportPrivateUsage]
@@ -47,6 +48,7 @@ from squadra.workspace import (
     copy_bundle,
     import_scratch_ref,
     quarantine_ref,
+    run_git,
 )
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
@@ -469,6 +471,140 @@ def test_a_write_that_writes_nothing_fails_the_copy_and_leaves_nothing(
     assert not copy.exists()
 
 
+# --- the bundle's size cap (SQ21, ledger N53) ---------------------------------------
+
+
+def _sparse_bundle(fleet: _Fleet, size: int) -> None:
+    """As the agent: ``truncate -s <size> .squadra/commits.bundle``, which costs it nothing."""
+    (fleet.workspace / ".squadra").mkdir(exist_ok=True)
+    with (fleet.workspace / ".squadra" / "commits.bundle").open("wb") as bundle:
+        bundle.truncate(size)
+
+
+def test_a_sparse_bundle_over_the_size_cap_is_refused_before_it_is_copied(
+    fleet: _Fleet, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _sparse_bundle(fleet, BUNDLE_SIZE_CAP_BYTES + 1)
+
+    def _never(_source: int, _destination: Path) -> NoCommitsCause | None:
+        raise AssertionError("an over-size bundle was copied")
+
+    monkeypatch.setattr(workspace_module, "_copy_out", _never)
+
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.BUNDLE_TOO_LARGE)
+
+    assert str(NoCommitsCause.BUNDLE_TOO_LARGE) == "bundle too large: over the size cap"
+    assert not (fleet.fleet_root / str(_ITEM) / "commits.bundle").exists()
+    out: str = capsys.readouterr().out
+    assert f"bundle of {BUNDLE_SIZE_CAP_BYTES + 1} bytes is over the size cap of " in out
+    assert f"size cap of {BUNDLE_SIZE_CAP_BYTES} bytes" in out
+
+
+def test_a_bundle_exactly_at_the_size_cap_imports(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tip: str = fleet.commit()
+    fleet.hand_over()
+    size: int = (fleet.workspace / ".squadra" / "commits.bundle").stat().st_size
+    monkeypatch.setattr(workspace_module, "BUNDLE_SIZE_CAP_BYTES", size - 1)
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.BUNDLE_TOO_LARGE)
+
+    monkeypatch.setattr(workspace_module, "BUNDLE_SIZE_CAP_BYTES", size)
+
+    assert fleet.import_commits() == QuarantinedTip(1, quarantine_ref(_ITEM, 1), tip)
+
+
+def test_a_bundle_that_grows_while_copied_is_stopped_at_the_size_cap(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The size reported at the open is under the size cap; the source then yields more.
+    size_cap: int = 5000
+    _bundle_bytes(fleet, 100)
+    bundle: Path = fleet.workspace / ".squadra" / "commits.bundle"
+    real_open: Callable[[Path, str, int], int] = workspace_module.open_squadra_file
+    real_write: Callable[[int, bytes | memoryview], int] = os.write
+    written: list[int] = []
+
+    def _then_grow(workspace: Path, filename: str, cap: int) -> int:
+        source: int = real_open(workspace, filename, cap)
+        bundle.write_bytes(b"x" * (size_cap * 10))  # same inode, after the check
+        return source
+
+    def _counted(fd: int, data: bytes | memoryview) -> int:
+        written.append(len(data))
+        return real_write(fd, data)
+
+    monkeypatch.setattr(workspace_module, "BUNDLE_SIZE_CAP_BYTES", size_cap)
+    monkeypatch.setattr(workspace_module, "_COPY_CHUNK", 1000)
+    monkeypatch.setattr(workspace_module, "open_squadra_file", _then_grow)
+    monkeypatch.setattr(workspace_module.os, "write", _counted)
+    copy: Path = fleet.tmp / "copy" / "commits.bundle"
+
+    assert copy_bundle(fleet.workspace, copy) == NoCommitsCause.BUNDLE_TOO_LARGE
+
+    assert sum(written) == size_cap  # never a byte past it
+    assert not copy.exists()
+
+
+# --- git checks the objects an agent bundled (SQ21, ledger N53) ---------------------
+
+
+def _hand_over_a_dotdot_tree(fleet: _Fleet) -> tuple[str, str]:
+    """As the agent: bundle a commit whose tree has a ``..`` entry; return (tree, commit)."""
+    blob: str = _out("rev-parse", "HEAD:app.txt", cwd=fleet.workspace)
+    written = subprocess.run(
+        ["git", "hash-object", "-t", "tree", "--literally", "-w", "--stdin"],
+        cwd=fleet.workspace,
+        input=b"100644 ..\0" + bytes.fromhex(blob),
+        capture_output=True,
+        check=True,
+    )
+    tree: str = written.stdout.decode().strip()
+    commit: str = _out("commit-tree", "-p", fleet.base.sha, "-m", "bad", tree, cwd=fleet.workspace)
+    _out("update-ref", f"refs/heads/{_BRANCH}", commit, cwd=fleet.workspace)
+    fleet.hand_over()
+    return tree, commit
+
+
+def test_a_bundle_with_a_malformed_tree_is_refused(fleet: _Fleet) -> None:
+    # Needs git >= 2.46: an older git ignores fetch.fsckObjects on a bundle, and this
+    # test then fails, because the guard does nothing there (ledger N54).
+    tree, commit = _hand_over_a_dotdot_tree(fleet)
+
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+
+    assert not any(ref.startswith("refs/squadra/") for ref in fleet.refs())
+    for name in (tree, commit):
+        assert _git("cat-file", "-e", name, cwd=fleet.home).returncode != 0
+
+
+def test_the_same_bundle_imports_without_the_flag(fleet: _Fleet) -> None:
+    # The control: the flag, and nothing else about the bundle, is what refuses it.
+    tree, commit = _hand_over_a_dotdot_tree(fleet)
+    stripped: list[bool] = []
+
+    def _without_the_flag(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        args: list[str] = list(argv)
+        if "fetch.fsckObjects=true" in args:
+            at: int = args.index("fetch.fsckObjects=true")
+            del args[at - 1 : at + 1]
+            stripped.append(True)
+        return run_git(args)
+
+    access = BundleWorkspaceAccess(
+        fleet.home,
+        _without_the_flag,
+        credential=lambda: _LOCAL,
+        fleet_root=fleet.fleet_root,
+        geteuid=lambda: 1000,
+    )
+    kept: CommitsKept = access.import_commits(_ITEM, 1, _BRANCH, fleet.workspace)
+
+    assert stripped == [True]
+    assert kept == QuarantinedTip(1, quarantine_ref(_ITEM, 1), commit)
+    assert _git("cat-file", "-e", tree, cwd=fleet.home).returncode == 0
+
+
 # --- through a real tick ------------------------------------------------------------
 
 
@@ -546,6 +682,87 @@ def test_a_ref_an_earlier_claim_left_is_deleted_by_the_next_claim(
 
     assert not fleet.resolves(quarantine_ref(_ITEM, 1))
     assert "fleet:awaiting-pr-approval" not in fake_board.issues[_ITEM].tags
+
+
+_Plant = Callable[[Path], None]
+
+
+def _plant_bytes(filename: str, raw: bytes) -> _Plant:
+    """An agent's move: write ``raw`` to ``.squadra/<filename>``."""
+
+    def _plant(squadra_dir: Path) -> None:
+        (squadra_dir / filename).write_bytes(raw)
+
+    return _plant
+
+
+def _plant_sparse_bundle(squadra_dir: Path) -> None:
+    """An agent's move: a sparse bundle over the size cap."""
+    with (squadra_dir / "commits.bundle").open("wb") as bundle:
+        bundle.truncate(BUNDLE_SIZE_CAP_BYTES + 1)
+
+
+def _plant_sparse_manifest(squadra_dir: Path) -> None:
+    """An agent's move: a sparse terabyte manifest."""
+    with (squadra_dir / MANIFEST_FILENAME).open("wb") as manifest:
+        manifest.truncate(1 << 40)
+
+
+def _plant_unreadable_manifest(squadra_dir: Path) -> None:
+    """An agent's move: a manifest the host may not read."""
+    (squadra_dir / MANIFEST_FILENAME).write_bytes(b'{"parked_state": "qa-ready"}')
+    (squadra_dir / MANIFEST_FILENAME).chmod(0)
+
+
+def _plant_manifest_symlink(squadra_dir: Path) -> None:
+    """An agent's move: a manifest linking to a host file."""
+    (squadra_dir / MANIFEST_FILENAME).symlink_to("/etc/hosts")
+
+
+@pytest.mark.parametrize(
+    "plant",
+    [
+        pytest.param(_plant_sparse_bundle, id="sparse-bundle"),
+        pytest.param(_plant_bytes(MANIFEST_FILENAME, b"\xff"), id="manifest-invalid-utf-8"),
+        pytest.param(_plant_bytes(MANIFEST_FILENAME, b"[" * 200_000), id="manifest-nested"),
+        pytest.param(_plant_bytes(MANIFEST_FILENAME, b"9" * 5_000), id="manifest-long-integer"),
+        pytest.param(_plant_unreadable_manifest, id="manifest-unreadable"),
+        pytest.param(_plant_sparse_manifest, id="manifest-over-size-cap"),
+        pytest.param(_plant_manifest_symlink, id="manifest-symlink"),
+    ],
+)
+def test_one_agents_file_never_stops_another_increments_finalize(
+    plant: _Plant,
+    fleet: _Fleet,
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    # The tick is shared: #7's agent hands over a hostile file and exits 0, and #41,
+    # gathered after it, is merged and must still finalize in the same tick.
+    (fleet.workspace / ".squadra").mkdir()
+    plant(fleet.workspace / ".squadra")
+    _seed_exited_attempt(fleet, fleet_root, fake_sandbox, make_issue, make_status, exit_code=0)
+    make_issue(41, state=Lifecycle.DONE, tags=["fleet:claimed"])
+    merged: Path = fleet.workspace.parent / "feat+increment-41-example"
+    write(
+        make_status(phase="parked", parked_state="awaiting-pr-approval", workspace=str(merged)),
+        fleet_root,
+    )
+    fake_board.completed_prs["feat/increment-41-example"] = "https://pr/41"
+    config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
+
+    assert run_tick(_tick_seams(fleet, fleet_root, make_seams), config) == 0
+
+    assert "fleet:claimed" not in fake_board.issues[41].tags
+    assert load(41, fleet_root).phase == "done"
+    assert "fleet:awaiting-pr-approval" not in fake_board.issues[_ITEM].tags
+    assert not fleet.resolves(quarantine_ref(_ITEM, 1))
+    assert not (fleet_root / str(_ITEM) / "commits.bundle").exists()
 
 
 class _BoardError(RuntimeError):
@@ -694,4 +911,12 @@ def test_the_dry_run_import_refuses_what_the_real_one_refuses(fleet: _Fleet) -> 
     (fleet.workspace / ".squadra" / "commits.bundle").unlink()
     assert dry.import_commits(_ITEM, 1, _BRANCH, fleet.workspace) == NoCommitsKept(
         NoCommitsCause.NO_BUNDLE
+    )
+
+
+def test_the_dry_run_import_refuses_a_bundle_over_the_size_cap(fleet: _Fleet) -> None:
+    _sparse_bundle(fleet, BUNDLE_SIZE_CAP_BYTES + 1)
+    dry = DryRunWorkspace(fleet.access())
+    assert dry.import_commits(_ITEM, 1, _BRANCH, fleet.workspace) == NoCommitsKept(
+        NoCommitsCause.BUNDLE_TOO_LARGE
     )

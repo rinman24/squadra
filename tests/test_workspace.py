@@ -67,6 +67,9 @@ def test_fetch_base_fetches_then_reads_origin_base_in_fleet_home(tmp_path: Path)
     git = ScriptedGit()
     assert _access(tmp_path, git).fetch_base("main") == FAKE_BASE
     assert all(_guarded_at(call, tmp_path) for call in git.calls)
+    # fsck guards the import's fetch only: here, one old malformed object upstream
+    # could block every claim (ledger N53).
+    assert not any("fsckobjects" in token.lower() for call in git.calls for token in call)
     assert git.verbs() == [
         ("fetch", "origin"),
         ("rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}"),

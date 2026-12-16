@@ -9,11 +9,15 @@ the :class:`~squadra.engines.LifecycleEngine` keys on consumes
 ``needs_decision`` projection; the contract here is what G2 produces.
 """
 
+from collections.abc import Callable
 import json
+import os
 from pathlib import Path
 
 import pytest
 
+from squadra import manifest as manifest_module
+from squadra.constants import MANIFEST_SIZE_CAP_BYTES
 from squadra.domain import IncrementContext, IncrementTask
 from squadra.manifest import (
     INCREMENT_CONTEXT_FILENAME,
@@ -139,3 +143,91 @@ def test_read_manifest_non_object_payload_is_invalid(worktree: Path) -> None:
     read: ManifestRead = read_manifest(worktree)
     assert read.present is True
     assert read.valid is False
+
+
+# --- what the agent can write there (SQ21, ledger N53) -------------------------
+
+_INVALID = ManifestRead(present=True, valid=False, needs_decision=False, manifest=None)
+_VALID_BYTES: bytes = b'{"parked_state": "qa-ready"}'
+
+
+def _manifest_file(worktree: Path) -> Path:
+    """Where the agent's ``outcome.json`` goes."""
+    return worktree / ".squadra" / MANIFEST_FILENAME
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"parked_state": "qa-ready\xff"}', id="invalid-utf-8"),
+        pytest.param(b"[" * 200_000, id="deeply-nested"),
+        pytest.param(b'{"parked_state": ' + b"9" * 5_000 + b"}", id="5000-digit-integer"),
+        pytest.param(b"", id="empty"),
+    ],
+)
+def test_a_manifest_python_cannot_parse_is_present_but_invalid(worktree: Path, raw: bytes) -> None:
+    _manifest_file(worktree).write_bytes(raw)
+    assert read_manifest(worktree) == _INVALID
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-0 file")
+def test_a_manifest_the_host_cannot_read_is_present_but_invalid(worktree: Path) -> None:
+    _manifest_file(worktree).write_bytes(_VALID_BYTES)
+    _manifest_file(worktree).chmod(0)
+    assert read_manifest(worktree) == _INVALID
+
+
+def test_a_manifest_over_its_size_cap_is_present_but_invalid(worktree: Path) -> None:
+    # Valid JSON padded with whitespace: only its size is wrong.
+    path: Path = _manifest_file(worktree)
+    path.write_bytes(_VALID_BYTES.ljust(MANIFEST_SIZE_CAP_BYTES))
+    assert read_manifest(worktree).valid is True  # exactly at the size cap
+
+    path.write_bytes(_VALID_BYTES.ljust(MANIFEST_SIZE_CAP_BYTES + 1))
+    assert read_manifest(worktree) == _INVALID
+
+
+def test_a_manifest_that_grows_past_its_size_cap_is_present_but_invalid(
+    worktree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path: Path = _manifest_file(worktree)
+    path.write_bytes(_VALID_BYTES)
+    real_open: Callable[[Path, str, int], int] = manifest_module.open_squadra_file
+
+    def _then_grow(workspace: Path, filename: str, size_cap: int) -> int:
+        source: int = real_open(workspace, filename, size_cap)
+        path.write_bytes(_VALID_BYTES.ljust(size_cap + 1))  # same inode, after the check
+        return source
+
+    monkeypatch.setattr(manifest_module, "open_squadra_file", _then_grow)
+    assert read_manifest(worktree) == _INVALID
+
+
+def test_a_manifest_that_is_a_symlink_is_present_but_invalid(
+    worktree: Path, tmp_path: Path
+) -> None:
+    # The link points at a valid manifest on the host: followed, it would be valid.
+    bait: Path = tmp_path / "bait" / MANIFEST_FILENAME
+    bait.parent.mkdir()
+    bait.write_bytes(_VALID_BYTES)
+    _manifest_file(worktree).symlink_to(bait)
+    assert read_manifest(worktree) == _INVALID
+
+
+def test_a_manifest_behind_a_symlinked_squadra_dir_is_present_but_invalid(tmp_path: Path) -> None:
+    bait: Path = tmp_path / "bait"
+    bait.mkdir()
+    (bait / MANIFEST_FILENAME).write_bytes(_VALID_BYTES)
+    workspace: Path = tmp_path / "linked"
+    workspace.mkdir()
+    (workspace / ".squadra").symlink_to(bait, target_is_directory=True)
+    assert read_manifest(workspace) == _INVALID
+
+
+def test_a_manifest_that_is_a_fifo_is_present_but_invalid_without_blocking(worktree: Path) -> None:
+    os.mkfifo(_manifest_file(worktree))
+    assert read_manifest(worktree) == _INVALID
+
+
+def test_a_manifest_in_a_workspace_that_is_gone_is_absent(tmp_path: Path) -> None:
+    assert read_manifest(tmp_path / "gone").present is False

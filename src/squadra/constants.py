@@ -1,14 +1,15 @@
 """Fleet constants — env-tunable.
 
-Defaults are the addendum's resolved decisions. Every numeric value can be
-overridden from the environment without code edits; values are read once at
-import, which is enough because each supervisor tick and each runner wrapper
+Defaults are the addendum's resolved decisions. Every numeric value except the
+two size caps can be overridden from the environment without code edits; values
+are read once at import, which is enough because each supervisor tick and each runner wrapper
 is a fresh process (crash-only design), so an env change applies on the next
 fire.
 """
 
 import os
 from pathlib import Path
+from typing import Final
 
 
 def _int_from_env(name: str, default: int) -> int:
@@ -79,6 +80,19 @@ STALENESS_THRESHOLD_SECONDS: int = _int_from_env("FLEET_STALENESS_THRESHOLD_SECO
 # Transient failures auto-retry up to 3 total attempts, each from a fresh
 # workspace; exhaustion escalates to fleet:failed (addendum §4).
 MAX_ATTEMPTS: int = _int_from_env("FLEET_MAX_ATTEMPTS", 3)
+
+# Size caps on the two files an agent hands the host (ledger N53, N54). Exactly at
+# a size cap is accepted, over it is refused. Fixed, not env-tunable: they bound
+# what an agent wrote, and don't vary by host.
+#
+# The bundle's: the largest base..tip bundle in gswa-backend's history is
+# 263,852 bytes (393 measured, 2026-12-16) and all of its main is 2.0 MB, so
+# 64 MiB leaves about 250 times the largest honest bundle.
+BUNDLE_SIZE_CAP_BYTES: Final[int] = 64 * 1024 * 1024
+# The manifest's (``outcome.json``): its one long field is ``pr_body``. GitHub
+# takes at most 65,536 characters there, and JSON spends at most 12 bytes on one
+# (an escaped surrogate pair), 768 KiB, so 1 MiB holds any body a PR can carry.
+MANIFEST_SIZE_CAP_BYTES: Final[int] = 1024 * 1024
 
 # Compute tier for every model-backed claude call the fleet makes — the increment
 # runner (/afk-increment-runner), the cleanup pass (/cleanup-merged-branches), and

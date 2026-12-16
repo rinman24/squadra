@@ -51,12 +51,12 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
 from typing import Final, Protocol
 
+from squadra.constants import BUNDLE_SIZE_CAP_BYTES
 from squadra.git_host import host_git_argv
-from squadra.manifest import BUNDLE_FILENAME
+from squadra.manifest import BUNDLE_FILENAME, OverSizeCapError, open_squadra_file
 from squadra.remote_auth import RemoteCredential, remote_git_argv
 
 # A full object name: SHA-1 (40 hex) or SHA-256 (64 hex), lowercase as git prints it.
@@ -146,6 +146,7 @@ class NoCommitsCause(StrEnum):
 
     NO_BUNDLE = "no bundle handed over"
     BUNDLE_REFUSED = "bundle refused: not a regular file"
+    BUNDLE_TOO_LARGE = "bundle too large: over the size cap"
     IMPORT_REFUSED = "import refused: running as root"
     IMPORT_FAILED = "import failed: the bundle could not be fetched"
 
@@ -204,9 +205,6 @@ def run_git(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
     return subprocess.run(list(args), capture_output=True, text=True, check=False)
 
 
-_DIR_FLAGS: Final[int] = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-# O_NONBLOCK: opening a FIFO the agent planted must never block the tick.
-_FILE_FLAGS: Final[int] = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _COPY_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _COPY_CHUNK: Final[int] = 1 << 20
 
@@ -215,64 +213,74 @@ def copy_bundle(workspace: Path, destination: Path) -> NoCommitsCause | None:
     """Copy the workspace's ``.squadra/commits.bundle`` to ``destination``, following no link.
 
     Returns ``None`` once ``destination`` holds a byte-for-byte copy, else the
-    cause. Every component under the host-made ``workspace`` (the workspace
-    itself, ``.squadra``, the bundle) is opened relative to its parent with
-    ``O_NOFOLLOW``, so a symlink the agent planted at any of them is refused and
-    its target never opened. The bundle must be a regular file, checked before
-    it is opened and again on the open descriptor (the same inode both times),
-    so a FIFO, a device or a swapped file is refused too. Absent anywhere along
-    the path: :attr:`NoCommitsCause.NO_BUNDLE`. Anything refused:
-    :attr:`~NoCommitsCause.BUNDLE_REFUSED`. A failed copy (the host's own
-    disk): :attr:`~NoCommitsCause.IMPORT_FAILED`, with nothing left behind.
+    cause. The bundle is opened by :func:`squadra.manifest.open_squadra_file`: no
+    symlink is followed at the workspace, ``.squadra`` or the bundle, and only a
+    regular file is taken. Absent anywhere along the path:
+    :attr:`NoCommitsCause.NO_BUNDLE`. Over
+    :data:`~squadra.constants.BUNDLE_SIZE_CAP_BYTES`, by its reported size or by
+    the bytes read from it: :attr:`~NoCommitsCause.BUNDLE_TOO_LARGE`, with the
+    size and the size cap logged. Refused for anything else (a link, not a
+    regular file, one the host can't open):
+    :attr:`~NoCommitsCause.BUNDLE_REFUSED`. A failed copy (the host's own disk):
+    :attr:`~NoCommitsCause.IMPORT_FAILED`. A copy that stops part-way leaves
+    nothing behind.
 
     ``destination`` is replaced: an earlier copy there is unlinked first, then
     the copy is created exclusively. The copy is what git reads, so the agent
     can't change the bundle between the check and the fetch.
     """
-    opened: list[int] = []
     try:
-        try:
-            opened.append(os.open(workspace, _DIR_FLAGS))
-            opened.append(os.open(".squadra", _DIR_FLAGS, dir_fd=opened[-1]))
-            seen: os.stat_result = os.stat(
-                BUNDLE_FILENAME, dir_fd=opened[-1], follow_symlinks=False
-            )
-            if not stat.S_ISREG(seen.st_mode):
-                return NoCommitsCause.BUNDLE_REFUSED
-            opened.append(os.open(BUNDLE_FILENAME, _FILE_FLAGS, dir_fd=opened[-1]))
-        except FileNotFoundError:
-            return NoCommitsCause.NO_BUNDLE
-        except OSError:
-            return NoCommitsCause.BUNDLE_REFUSED
-        held: os.stat_result = os.fstat(opened[-1])
-        same: bool = (held.st_dev, held.st_ino) == (seen.st_dev, seen.st_ino)
-        if not (stat.S_ISREG(held.st_mode) and same):
-            return NoCommitsCause.BUNDLE_REFUSED
-        return _copy_out(opened[-1], destination)
+        source: int = open_squadra_file(workspace, BUNDLE_FILENAME, BUNDLE_SIZE_CAP_BYTES)
+    except FileNotFoundError:
+        return NoCommitsCause.NO_BUNDLE
+    except OverSizeCapError as over:
+        _log(f"bundle of {over.size} bytes is over the size cap of {BUNDLE_SIZE_CAP_BYTES} bytes")
+        return NoCommitsCause.BUNDLE_TOO_LARGE
+    except OSError:
+        return NoCommitsCause.BUNDLE_REFUSED
+    try:
+        return _copy_out(source, destination)
     finally:
-        for descriptor in reversed(opened):
-            os.close(descriptor)
+        os.close(source)
 
 
 def _copy_out(source: int, destination: Path) -> NoCommitsCause | None:
-    """Write everything readable from ``source`` to a fresh ``destination``."""
+    """Write everything readable from ``source``, up to the size cap, to a fresh ``destination``."""
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.unlink(missing_ok=True)
         target: int = os.open(destination, _COPY_FLAGS, 0o600)
     except OSError:
         return NoCommitsCause.IMPORT_FAILED
+    failed: NoCommitsCause | None
     try:
-        while chunk := os.read(source, _COPY_CHUNK):
-            if not _write_all(target, chunk):
-                os.close(target)
-                _unlink_quietly(destination)
-                return NoCommitsCause.IMPORT_FAILED
+        failed = _copy_within_size_cap(source, target)
     except OSError:
-        os.close(target)
-        _unlink_quietly(destination)
-        return NoCommitsCause.IMPORT_FAILED
+        failed = NoCommitsCause.IMPORT_FAILED
     os.close(target)
+    if failed is not None:
+        _unlink_quietly(destination)
+    return failed
+
+
+def _copy_within_size_cap(source: int, target: int) -> NoCommitsCause | None:
+    """Copy ``source`` to ``target``, counting what is read; stop once over the size cap.
+
+    The count holds whatever size the source reported when it was opened: a file
+    that grows during the copy is stopped before the chunk that takes it over the
+    size cap is written.
+    """
+    count: int = 0
+    while chunk := os.read(source, _COPY_CHUNK):
+        count += len(chunk)
+        if count > BUNDLE_SIZE_CAP_BYTES:
+            _log(
+                f"bundle grew while copied: {count} bytes read, over the size cap of "
+                f"{BUNDLE_SIZE_CAP_BYTES} bytes"
+            )
+            return NoCommitsCause.BUNDLE_TOO_LARGE
+        if not _write_all(target, chunk):
+            return NoCommitsCause.IMPORT_FAILED
     return None
 
 
@@ -475,15 +483,17 @@ class BundleWorkspaceAccess:
            squadra never writes ``FLEET_HOME`` as root.
         2. Copy ``.squadra/commits.bundle`` to ``fleet_root/<item>/commits.bundle``
            without following symlinks (:func:`copy_bundle`; absent:
-           ``NO_BUNDLE``, not a regular file: ``BUNDLE_REFUSED``).
+           ``NO_BUNDLE``, not a regular file: ``BUNDLE_REFUSED``, over the size
+           cap: ``BUNDLE_TOO_LARGE``).
         3. Fetch only ``refs/heads/<branch>`` from that copy into the Attempt's
            scratch ref (:func:`import_scratch_ref`), in ``FLEET_HOME`` (no tags,
            no ``FETCH_HEAD``), whatever else the bundle lists. The copy is
            passed as an absolute path, since fleet root may sit outside
-           ``FLEET_HOME``.
+           ``FLEET_HOME``. git checks every object in the bundle first
+           (``fetch.fsckObjects``) and refuses a malformed one.
         4. Resolve the scratch ref to a commit, then point the quarantine ref at
-           that commit. A missing branch, a prerequisite ``FLEET_HOME`` lacks or
-           a tip that isn't a commit: ``IMPORT_FAILED``.
+           that commit. A missing branch, a prerequisite ``FLEET_HOME`` lacks, a
+           malformed object or a tip that isn't a commit: ``IMPORT_FAILED``.
         5. Delete the scratch ref and the copy (whatever happened).
 
         The import never deletes the quarantine ref: it only adds, replacing a
@@ -531,9 +541,17 @@ class BundleWorkspaceAccess:
 
         The forced refspec replaces a scratch ref a failed delete left behind;
         the quarantine ref is written only by ``update-ref``, with a commit.
+
+        ``fetch.fsckObjects`` is set here only, never in ``host_git_argv``: it
+        guards this one source an agent wrote, and on ``fetch_base`` one old
+        malformed object upstream could block every claim (Juval, ledger N53).
+        git applies it to a fetch from a bundle only from 2.46; an older git
+        ignores it there, silently (ledger N54).
         """
         fetched = self._run(
             host_git_argv(
+                "-c",
+                "fetch.fsckObjects=true",
                 "fetch",
                 "--quiet",
                 "--no-tags",
