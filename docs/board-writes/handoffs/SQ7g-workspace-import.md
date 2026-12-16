@@ -406,7 +406,9 @@ first (Rich, outside squadra). Its first live run means an agent completes an
 Increment (Rich, N50). Before it: SQ7g2a, SQ21, SQ7g2b, SQ7g5, SQ10, SQ13, SQ7h's
 bind-guard allowlist, SQ17, SQ18 and Rich's CODEOWNERS for `/.squadra/` and
 `/squadra.toml` on gswa-backend's `main`; and the data disk at
-`/opt/squadra/fleets` if SQ10's measurement says headroom is tight.
+`/opt/squadra/fleets` if SQ10's measurement says headroom is tight; and git 2.46
+or later on the fleet-host, or SQ21's fsck guard is silently off there (Rich's
+action, N54).
 
 **Facts for both halves** (checked at `2dba8a9`):
 
