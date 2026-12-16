@@ -589,7 +589,7 @@ class BundleWorkspaceAccess:
         return (
             self._make_scratch_repository(scratch_repository)
             and self._objects_pass_fsck(scratch_repository, copy)
-            and self._fetch_branch(copy, branch, f"refs/heads/{branch}", into=scratch_repository)
+            and self._fetch_branch(copy, branch, f"refs/heads/{branch}", git_dir=scratch_repository)
         )
 
     def _make_scratch_repository(self, scratch_repository: Path) -> bool:
@@ -642,7 +642,7 @@ class BundleWorkspaceAccess:
         ``FLEET_HOME`` holds; only the bundle's own objects are checked.
         """
         argv: list[str] = host_git_argv(
-            "index-pack", "--stdin", "--fix-thin", "--fsck-objects", work_dir=scratch_repository
+            "index-pack", "--stdin", "--fix-thin", "--fsck-objects", git_dir=scratch_repository
         )
         try:
             with copy.open("rb") as bundle:
@@ -651,8 +651,19 @@ class BundleWorkspaceAccess:
         except OSError:
             return False
 
-    def _fetch_branch(self, source: Path, branch: str, ref: str, *, into: Path) -> bool:
-        """Fetch only ``refs/heads/<branch>`` from ``source`` into ``ref`` of the repository ``into``.
+    def _fetch_branch(
+        self,
+        source: Path,
+        branch: str,
+        ref: str,
+        *,
+        work_dir: Path | None = None,
+        git_dir: Path | None = None,
+    ) -> bool:
+        """Fetch only ``refs/heads/<branch>`` from ``source`` into ``ref``.
+
+        The caller says where, as :func:`~squadra.git_host.host_git_argv` takes it:
+        ``work_dir`` for ``FLEET_HOME``, ``git_dir`` for the bare scratch repository.
 
         The forced refspec replaces a ref a failed delete left behind.
 
@@ -679,7 +690,8 @@ class BundleWorkspaceAccess:
                 "--",
                 str(source),
                 f"+refs/heads/{branch}:{ref}",
-                work_dir=into,
+                work_dir=work_dir,
+                git_dir=git_dir,
             )
         )
         return fetched.returncode == 0
@@ -691,7 +703,9 @@ class BundleWorkspaceAccess:
 
         The quarantine ref is written only by ``update-ref``, with a commit.
         """
-        if not self._fetch_branch(scratch_repository, branch, scratch_ref, into=self._fleet_home):
+        if not self._fetch_branch(
+            scratch_repository, branch, scratch_ref, work_dir=self._fleet_home
+        ):
             return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
         tip = self._run(
             host_git_argv(

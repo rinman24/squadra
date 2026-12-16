@@ -22,6 +22,8 @@ from collections.abc import Sequence
 from pathlib import Path
 import subprocess
 
+import pytest
+
 from squadra.cleanup import DeterministicCleanup
 from squadra.git_host import HOOKS_GUARD, host_git_argv, with_hooks_guard
 from squadra.remote_auth import CredentialKind, RemoteCredential
@@ -239,3 +241,21 @@ def test_host_side_push_does_not_fire_a_planted_pre_push_hook(tmp_path: Path) ->
 
     assert rc == 0, "host-side push must succeed"
     assert not marker.exists(), "host-side push must NOT run a planted pre-push hook"
+
+
+def test_a_bare_repository_is_named_by_git_dir_and_never_discovered() -> None:
+    assert host_git_argv("index-pack", "--stdin", git_dir="/srv/x.git") == [
+        "git",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "safe.directory=/srv/x.git",
+        "--git-dir=/srv/x.git",
+        "index-pack",
+        "--stdin",
+    ]
+
+
+def test_an_op_runs_in_a_checkout_or_a_bare_repository_never_both() -> None:
+    with pytest.raises(ValueError, match="never both"):
+        host_git_argv("fetch", work_dir="/srv/x", git_dir="/srv/x.git")

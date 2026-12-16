@@ -258,7 +258,8 @@ there (`git index-pack --fsck-objects`, which works on every git version tested,
 unlike `fetch.fsckObjects` on a bundle, ledger N54), and fetches only
 `refs/heads/<branch>` into it from the copy, whatever else the bundle lists, so a
 bundle git rejects leaves nothing in `FLEET_HOME`, not even git's temporary pack
-(ledger N55); it fetches that branch on into a scratch ref,
+(ledger N55), and git is given that repository by `--git-dir`, never left to
+discover it, so a broken one can't send git up into `FLEET_HOME`; it fetches that branch on into a scratch ref,
 `refs/squadra/import/<item>/<attempt>`, in `FLEET_HOME` (no tags, no
 `FETCH_HEAD`), as a pack of its own that borrows nothing; and only once the
 scratch ref resolves to a commit does it point the Attempt's quarantine ref,

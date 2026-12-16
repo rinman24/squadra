@@ -804,6 +804,85 @@ def test_kept_commits_stay_one_pack_so_the_size_cap_bounds_them(fleet: _Fleet) -
     assert sum(added.values()) < bundle_size * 1.5
 
 
+# --- the host's own git policy (PR #95's review; Juval, ledger N55) ---------------------
+
+
+def _set_host_policy(fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, policy: str) -> None:
+    """Make ``policy`` the host's global git config from here on."""
+    config: Path = fleet.tmp / "host-gitconfig"
+    config.write_text(policy)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+
+
+@pytest.mark.parametrize(
+    ("policy", "works"),
+    [
+        pytest.param("[safe]\n\tbareRepository = explicit\n", True, id="bare-explicit"),
+        # squadra can't run here and never overrides it: the claim's create already
+        # fails, so no agent runs and no commits are lost.
+        pytest.param('[protocol "file"]\n\tallow = never\n', False, id="file-never"),
+    ],
+)
+def test_the_import_under_a_host_git_policy(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, policy: str, works: bool
+) -> None:
+    # One row per policy squadra has met: whether a claim and its import work there.
+    # Either way, a failed import leaves FLEET_HOME's objects as they were.
+    tip: str = fleet.commit()
+    fleet.hand_over()
+    _set_host_policy(fleet, monkeypatch, policy)
+    before: dict[str, int] = _object_files(fleet)
+
+    created: bool = (
+        fleet.access().create("feat/other", fleet.workspace.parent / "other", fleet.base).created
+    )
+    kept: CommitsKept = fleet.import_commits()
+
+    assert created is works
+    if works:
+        assert kept == QuarantinedTip(1, quarantine_ref(_ITEM, 1), tip)
+    else:
+        assert kept == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+        assert _object_files(fleet) == before
+
+    _hand_over_a_dotdot_tree(fleet)
+    before = _object_files(fleet)
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+    assert _object_files(fleet) == before
+
+
+@pytest.mark.parametrize("malformed", [False, True], ids=["good-bundle", "malformed-tree"])
+def test_a_broken_scratch_repository_never_sends_git_up_into_fleet_home(
+    fleet: _Fleet, malformed: bool
+) -> None:
+    # By default fleet root sits inside FLEET_HOME. A scratch repository git can't
+    # recognise must fail the import, not have git find FLEET_HOME above it.
+    if malformed:
+        _hand_over_a_dotdot_tree(fleet)
+    else:
+        fleet.commit()
+        fleet.hand_over()
+    inside: Path = fleet.home / ".claude" / "fleet"
+    broken: list[bool] = []
+
+    def _break_after_init(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        completed = run_git(argv)
+        if "init" in argv:
+            (import_scratch_repository_path(inside, _ITEM) / "HEAD").unlink()
+            broken.append(True)
+        return completed
+
+    before: dict[str, int] = _object_files(fleet)
+
+    kept: CommitsKept = fleet.access(fleet_root=inside, run=_break_after_init).import_commits(
+        _ITEM, 1, _BRANCH, fleet.workspace
+    )
+
+    assert broken == [True]
+    assert kept == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+    assert _object_files(fleet) == before
+
+
 # --- through a real tick ------------------------------------------------------------
 
 
