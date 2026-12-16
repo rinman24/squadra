@@ -3,7 +3,8 @@
 Rich starts a fresh `claude` session in `~/Code/squadra` and gives it this file,
 once per unit. Each session builds the first of SQ7g1, SQ7g2a, SQ7g2b, SQ7g3,
 SQ7g5 whose ledger row isn't done. SQ12 (N47's glossary and ADR-0007) runs
-between SQ7g2a and SQ7g2b, from its own handoff, not this file (N50). SQ7g3 and
+between SQ7g2a and SQ7g2b, from its own handoff, not this file (N50), and so
+does SQ21 (`handoffs/SQ21-agent-file-intake.md`, N53). SQ7g3 and
 SQ7g5 need only SQ7g2a, so Rich may run them before SQ7g2b. SQ7g4 floats and
 isn't started from this file without Rich asking.
 Gate: the previous unit's PR (for SQ7g1, this handoff's PR) merged on squadra
@@ -400,9 +401,9 @@ it through `_retry_or_escalate`); N41's test is
 `test_b_the_commit_count_still_reads_the_workspace_and_runs_nothing`
 (`tests/test_workspace_git_dir.py:457`).
 
-**Release gate (N45, N49, N50).** gswa-backend moves to GitHub `genshift`
+**Release gate (N45, N49, N50, N53).** gswa-backend moves to GitHub `genshift`
 first (Rich, outside squadra). Its first live run means an agent completes an
-Increment (Rich, N50). Before it: SQ7g2a, SQ7g2b, SQ7g5, SQ10, SQ13, SQ7h's
+Increment (Rich, N50). Before it: SQ7g2a, SQ21, SQ7g2b, SQ7g5, SQ10, SQ13, SQ7h's
 bind-guard allowlist, SQ17, SQ18 and Rich's CODEOWNERS for `/.squadra/` and
 `/squadra.toml` on gswa-backend's `main`; and the data disk at
 `/opt/squadra/fleets` if SQ10's measurement says headroom is tight.
@@ -511,9 +512,9 @@ Code: `workspace.py`, `manifest.py` (`BUNDLE_FILENAME`, `bundle_path`),
 Cut line: nothing. If it runs long, the Quarantine ref glossary entry and its
 settled row trail into SQ7g2b.
 
-### SQ7g2b · the resumable exit and the endings (~1.85 d; after SQ12)
+### SQ7g2b · the resumable exit and the endings (~1.85 d; after SQ12 and SQ21)
 
-Gate: SQ7g2a and SQ12 merged.
+Gate: SQ7g2a, SQ12 and SQ21 merged.
 
 Code: `supervisor.py` (`_retry`, `_escalate`, `_escalate_egress`,
 `_relinquish`, `_escalate_at_claim` → `_decline_claim`, `_teardown`,
