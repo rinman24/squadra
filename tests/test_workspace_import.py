@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+from typing import BinaryIO
 
 import pytest
 
@@ -42,13 +43,16 @@ from squadra.workspace import (
     BaseCommit,
     BundleWorkspaceAccess,
     CommitsKept,
+    GitRun,
     NoCommitsCause,
     NoCommitsKept,
     QuarantinedTip,
     copy_bundle,
     import_scratch_ref,
+    import_scratch_repository_path,
     quarantine_ref,
     run_git,
+    run_git_fed,
 )
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
@@ -112,10 +116,13 @@ class _Fleet:
         assert self.access().create(_BRANCH, self.workspace, base).created
         assert not self.fleet_root.is_relative_to(self.home)
 
-    def access(self, *, euid: int = 1000, fleet_root: Path | None = None) -> BundleWorkspaceAccess:
+    def access(
+        self, *, euid: int = 1000, fleet_root: Path | None = None, run: GitRun = run_git
+    ) -> BundleWorkspaceAccess:
         """The claim's adapter, as the supervisor builds it (a non-root uid by default)."""
         return BundleWorkspaceAccess(
             self.home,
+            run,
             credential=lambda: _LOCAL,
             fleet_root=fleet_root if fleet_root is not None else self.fleet_root,
             geteuid=lambda: euid,
@@ -521,12 +528,12 @@ def test_a_bundle_that_grows_while_copied_is_stopped_at_the_size_cap(
     size_cap: int = 5000
     _bundle_bytes(fleet, 100)
     bundle: Path = fleet.workspace / ".squadra" / "commits.bundle"
-    real_open: Callable[[Path, str, int], int] = workspace_module.open_squadra_file
+    real_open: Callable[[Path, str, int], int] = workspace_module.open_agent_written_file
     real_write: Callable[[int, bytes | memoryview], int] = os.write
     written: list[int] = []
 
-    def _then_grow(workspace: Path, filename: str, cap: int) -> int:
-        source: int = real_open(workspace, filename, cap)
+    def _then_grow(workspace: Path, filename: str, size_cap: int) -> int:
+        source: int = real_open(workspace, filename, size_cap)
         bundle.write_bytes(b"x" * (size_cap * 10))  # same inode, after the check
         return source
 
@@ -536,7 +543,7 @@ def test_a_bundle_that_grows_while_copied_is_stopped_at_the_size_cap(
 
     monkeypatch.setattr(workspace_module, "BUNDLE_SIZE_CAP_BYTES", size_cap)
     monkeypatch.setattr(workspace_module, "_COPY_CHUNK", 1000)
-    monkeypatch.setattr(workspace_module, "open_squadra_file", _then_grow)
+    monkeypatch.setattr(workspace_module, "open_agent_written_file", _then_grow)
     monkeypatch.setattr(workspace_module.os, "write", _counted)
     copy: Path = fleet.tmp / "copy" / "commits.bundle"
 
@@ -567,8 +574,8 @@ def _hand_over_a_dotdot_tree(fleet: _Fleet) -> tuple[str, str]:
 
 
 def test_a_bundle_with_a_malformed_tree_is_refused(fleet: _Fleet) -> None:
-    # Needs git >= 2.46: an older git ignores fetch.fsckObjects on a bundle, and this
-    # test then fails, because the guard does nothing there (ledger N54).
+    # On any git: one before 2.46 ignores fetch.fsckObjects on a bundle, but its
+    # index-pack still checks the objects (ledger N54, N55).
     tree, commit = _hand_over_a_dotdot_tree(fleet)
 
     assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
@@ -578,31 +585,302 @@ def test_a_bundle_with_a_malformed_tree_is_refused(fleet: _Fleet) -> None:
         assert _git("cat-file", "-e", name, cwd=fleet.home).returncode != 0
 
 
-def test_the_same_bundle_imports_without_the_flag(fleet: _Fleet) -> None:
-    # The control: the flag, and nothing else about the bundle, is what refuses it.
+def test_the_same_bundle_imports_without_the_checks(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The control: the fsck checks, and nothing else about the bundle, is what fails it.
     tree, commit = _hand_over_a_dotdot_tree(fleet)
-    stripped: list[bool] = []
+    stripped: list[str] = []
 
     def _without_the_flag(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
         args: list[str] = list(argv)
         if "fetch.fsckObjects=true" in args:
             at: int = args.index("fetch.fsckObjects=true")
             del args[at - 1 : at + 1]
-            stripped.append(True)
+            stripped.append("fetch")
         return run_git(args)
 
-    access = BundleWorkspaceAccess(
-        fleet.home,
-        _without_the_flag,
-        credential=lambda: _LOCAL,
-        fleet_root=fleet.fleet_root,
-        geteuid=lambda: 1000,
-    )
+    def _without_the_check(
+        argv: Sequence[str], source: BinaryIO
+    ) -> subprocess.CompletedProcess[str]:
+        stripped.append("index-pack")
+        return run_git_fed([arg for arg in argv if arg != "--fsck-objects"], source)
+
+    monkeypatch.setattr(workspace_module, "run_git_fed", _without_the_check)
+    access: BundleWorkspaceAccess = fleet.access(run=_without_the_flag)
     kept: CommitsKept = access.import_commits(_ITEM, 1, _BRANCH, fleet.workspace)
 
-    assert stripped == [True]
+    assert stripped == ["index-pack", "fetch", "fetch"]
     assert kept == QuarantinedTip(1, quarantine_ref(_ITEM, 1), commit)
     assert _git("cat-file", "-e", tree, cwd=fleet.home).returncode == 0
+
+
+# --- a failed import leaves nothing in FLEET_HOME (SQ22) ------------------------------
+
+
+def _hand_over_a_corrupt_pack(fleet: _Fleet) -> None:
+    """As the agent: hand over a good bundle with one byte of its pack flipped."""
+    (fleet.workspace / "app.txt").write_text("changed\n" * 100)
+    _out("commit", "-q", "-a", "-m", "agent", cwd=fleet.workspace)
+    fleet.hand_over()
+    bundle: Path = fleet.workspace / ".squadra" / "commits.bundle"
+    raw: bytearray = bytearray(bundle.read_bytes())
+    raw[-30] ^= 0xFF  # inside the last object, before the pack's 20-byte checksum
+    bundle.write_bytes(raw)
+
+
+def _hand_over_a_malformed_tree(fleet: _Fleet) -> None:
+    """As the agent: hand over the ``..`` tree, for its effect only."""
+    _hand_over_a_dotdot_tree(fleet)
+
+
+_HandOver = Callable[[_Fleet], None]
+_failed_imports = pytest.mark.parametrize(
+    "hand_over",
+    [
+        pytest.param(_hand_over_a_malformed_tree, id="malformed-tree"),
+        pytest.param(_hand_over_a_corrupt_pack, id="corrupt-pack"),
+    ],
+)
+
+
+def _object_files(fleet: _Fleet) -> dict[str, int]:
+    """Every file under ``FLEET_HOME``'s ``objects/``, with its size."""
+    objects: Path = fleet.home / ".git" / "objects"
+    return {
+        str(path.relative_to(objects)): path.stat().st_size
+        for path in objects.rglob("*")
+        if path.is_file()
+    }
+
+
+def _scratch_repository(fleet: _Fleet) -> Path:
+    """Where the import makes its scratch repository."""
+    return import_scratch_repository_path(fleet.fleet_root, _ITEM)
+
+
+@_failed_imports
+def test_a_failed_import_leaves_fleet_homes_objects_as_they_were(
+    fleet: _Fleet, hand_over: _HandOver
+) -> None:
+    hand_over(fleet)
+    before: dict[str, int] = _object_files(fleet)
+
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+
+    assert _object_files(fleet) == before  # no temporary pack, and no object
+
+
+@_failed_imports
+def test_a_re_import_every_tick_leaves_nothing_more(
+    fleet: _Fleet,
+    fleet_root: Path,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    monkeypatch: pytest.MonkeyPatch,
+    hand_over: _HandOver,
+) -> None:
+    # An Attempt whose teardown keeps failing is re-imported every tick. Its
+    # workspace is kept here too, so the second tick reads the same bundle.
+    hand_over(fleet)
+    _seed_exited_attempt(fleet, fleet_root, fake_sandbox, make_issue, make_status, exit_code=1)
+    fake_sandbox.fail_teardown.add(f"squadra-test-fleet-increment-{_ITEM}")
+    config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
+    access: BundleWorkspaceAccess = fleet.access(fleet_root=fleet_root)
+    causes: list[CommitsKept] = []
+    real_import: Callable[[int, int, str, Path], CommitsKept] = access.import_commits
+
+    def _recorded(item_id: int, attempt: int, branch: str, workspace: Path) -> CommitsKept:
+        causes.append(real_import(item_id, attempt, branch, workspace))
+        return causes[-1]
+
+    def _kept(_workspace: Path) -> bool:
+        return False
+
+    monkeypatch.setattr(access, "import_commits", _recorded)
+    cleanup = DeterministicCleanup(fleet.home, remove_tree=_kept, teardown=lambda _project: False)
+    seams: TickSeams = make_seams(workspace=access, cleanup=cleanup)
+    before: dict[str, int] = _object_files(fleet)
+
+    for _ in range(2):
+        # The retry hands the claim back; put it back, as a failed board write would.
+        make_issue(_ITEM, title="x", state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
+        assert run_tick(seams, config) == 0
+
+    assert causes == [NoCommitsKept(NoCommitsCause.IMPORT_FAILED)] * 2
+    assert _object_files(fleet) == before
+
+
+def test_kept_commits_borrow_nothing_from_the_scratch_repository(fleet: _Fleet) -> None:
+    (fleet.workspace / "new.txt").write_text("new\n")
+    _out("add", "new.txt", cwd=fleet.workspace)
+    tip: str = fleet.commit()
+    fleet.hand_over()
+
+    kept: CommitsKept = fleet.import_commits()
+
+    assert kept == QuarantinedTip(1, quarantine_ref(_ITEM, 1), tip)
+    assert not _scratch_repository(fleet).exists()
+    assert _out("show", f"{tip}:new.txt", cwd=fleet.home) == "new"
+    _out("fsck", "--full", "--strict", cwd=fleet.home)
+    assert not (fleet.home / ".git" / "objects" / "info" / "alternates").exists()
+
+
+def test_the_scratch_repository_is_gone_after_a_success_a_failure_and_an_exception(
+    fleet: _Fleet,
+) -> None:
+    fleet.commit()
+    fleet.hand_over()
+    assert isinstance(fleet.import_commits(), QuarantinedTip)
+    assert list((fleet.fleet_root / str(_ITEM)).iterdir()) == []
+
+    made: list[bool] = []
+
+    def _raise_at_the_fetch(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if "fetch" in argv:
+            made.append(_scratch_repository(fleet).is_dir())
+            raise RuntimeError("git runner died")
+        return run_git(argv)
+
+    with pytest.raises(RuntimeError, match="git runner died"):
+        fleet.access(run=_raise_at_the_fetch).import_commits(_ITEM, 1, _BRANCH, fleet.workspace)
+    assert made == [True]
+    assert list((fleet.fleet_root / str(_ITEM)).iterdir()) == []
+
+    _hand_over_a_corrupt_pack(fleet)
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+    assert list((fleet.fleet_root / str(_ITEM)).iterdir()) == []
+
+
+@pytest.mark.parametrize("leftover", ["repository", "file", "symlink"])
+def test_a_scratch_repository_a_crash_left_never_stops_the_next_import(
+    fleet: _Fleet, leftover: str
+) -> None:
+    tip: str = fleet.commit()
+    fleet.hand_over()
+    path: Path = _scratch_repository(fleet)
+    path.parent.mkdir(parents=True)
+    elsewhere: Path = fleet.tmp / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "keep").write_text("x")
+    if leftover == "repository":
+        _out("init", "-q", "--bare", str(path))
+        (path / "HEAD").write_text("half-written")
+        (path / "objects" / "info" / "alternates").write_text("/nowhere\n")
+    elif leftover == "file":
+        path.write_text("x")
+    else:
+        path.symlink_to(elsewhere, target_is_directory=True)
+
+    assert fleet.import_commits() == QuarantinedTip(1, quarantine_ref(_ITEM, 1), tip)
+
+    assert not path.exists()
+    assert (elsewhere / "keep").read_text() == "x"  # a link is removed, never followed
+
+
+def test_kept_commits_stay_one_pack_so_the_size_cap_bounds_them(fleet: _Fleet) -> None:
+    # 40 versions of one incompressible file are small as deltas in the bundle's
+    # pack. Unpacked into loose objects (git's default under 100 objects), each
+    # would cost its full size in FLEET_HOME, far past the bundle's own.
+    data: bytearray = bytearray(os.urandom(200_000))
+    for n in range(40):
+        data[n] ^= 0xFF
+        (fleet.workspace / "big.bin").write_bytes(data)
+        _out("add", "big.bin", cwd=fleet.workspace)
+        fleet.commit(f"version {n}")
+    fleet.hand_over()
+    bundle_size: int = (fleet.workspace / ".squadra" / "commits.bundle").stat().st_size
+    before: dict[str, int] = _object_files(fleet)
+
+    assert isinstance(fleet.import_commits(), QuarantinedTip)
+
+    added: dict[str, int] = {
+        name: size for name, size in _object_files(fleet).items() if name not in before
+    }
+    assert all(name.startswith("pack/") for name in added)
+    assert sum(added.values()) < bundle_size * 1.5
+
+
+# --- the host's own git policy (PR #95's review; Juval, ledger N55) ---------------------
+
+
+def _set_host_policy(fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, policy: str) -> None:
+    """Make ``policy`` the host's global git config from here on."""
+    config: Path = fleet.tmp / "host-gitconfig"
+    config.write_text(policy)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+
+
+@pytest.mark.parametrize(
+    ("policy", "works"),
+    [
+        pytest.param("[safe]\n\tbareRepository = explicit\n", True, id="bare-explicit"),
+        # squadra can't run here and never overrides it: the claim's create already
+        # fails, so no agent runs and no commits are lost.
+        pytest.param('[protocol "file"]\n\tallow = never\n', False, id="file-never"),
+    ],
+)
+def test_the_import_under_a_host_git_policy(
+    fleet: _Fleet, monkeypatch: pytest.MonkeyPatch, policy: str, works: bool
+) -> None:
+    # One row per policy squadra has met: whether a claim and its import work there.
+    # Either way, a failed import leaves FLEET_HOME's objects as they were.
+    tip: str = fleet.commit()
+    fleet.hand_over()
+    _set_host_policy(fleet, monkeypatch, policy)
+    before: dict[str, int] = _object_files(fleet)
+
+    created: bool = (
+        fleet.access().create("feat/other", fleet.workspace.parent / "other", fleet.base).created
+    )
+    kept: CommitsKept = fleet.import_commits()
+
+    assert created is works
+    if works:
+        assert kept == QuarantinedTip(1, quarantine_ref(_ITEM, 1), tip)
+    else:
+        assert kept == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+        assert _object_files(fleet) == before
+
+    _hand_over_a_dotdot_tree(fleet)
+    before = _object_files(fleet)
+    assert fleet.import_commits() == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+    assert _object_files(fleet) == before
+
+
+@pytest.mark.parametrize("malformed", [False, True], ids=["good-bundle", "malformed-tree"])
+def test_a_broken_scratch_repository_never_sends_git_up_into_fleet_home(
+    fleet: _Fleet, malformed: bool
+) -> None:
+    # By default fleet root sits inside FLEET_HOME. A scratch repository git can't
+    # recognise must fail the import, not have git find FLEET_HOME above it.
+    if malformed:
+        _hand_over_a_dotdot_tree(fleet)
+    else:
+        fleet.commit()
+        fleet.hand_over()
+    inside: Path = fleet.home / ".claude" / "fleet"
+    broken: list[bool] = []
+
+    def _break_after_init(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        completed = run_git(argv)
+        if "init" in argv:
+            (import_scratch_repository_path(inside, _ITEM) / "HEAD").unlink()
+            broken.append(True)
+        return completed
+
+    before: dict[str, int] = _object_files(fleet)
+
+    kept: CommitsKept = fleet.access(fleet_root=inside, run=_break_after_init).import_commits(
+        _ITEM, 1, _BRANCH, fleet.workspace
+    )
+
+    assert broken == [True]
+    assert kept == NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+    assert _object_files(fleet) == before
 
 
 # --- through a real tick ------------------------------------------------------------

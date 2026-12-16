@@ -252,13 +252,19 @@ this order: it refuses to run as root; it copies the bundle to
 `.squadra` or the bundle, refusing anything but a regular file, so the agent can't
 point the host at a host file or change the bundle while git reads it, and refusing
 a bundle over a fixed size cap, so the agent can't fill the host's disk (ledger N53);
-it fetches, with git checking every object (`fetch.fsckObjects`, which acts on a
-bundle only from git 2.46, ledger N54),
-only `refs/heads/<branch>` from that copy, by absolute path, into a scratch ref,
+it makes a scratch repository, `fleet_root/<item>/import-scratch.git`, bare and
+borrowing `FLEET_HOME`'s objects, has git check every object in the copy's pack
+there (`git index-pack --fsck-objects`, which works on every git version tested,
+unlike `fetch.fsckObjects` on a bundle, ledger N54), and fetches only
+`refs/heads/<branch>` into it from the copy, whatever else the bundle lists, so a
+bundle git rejects leaves nothing in `FLEET_HOME`, not even git's temporary pack
+(ledger N55), and git is given that repository by `--git-dir`, never left to
+discover it, so a broken one can't send git up into `FLEET_HOME`; it fetches that branch on into a scratch ref,
 `refs/squadra/import/<item>/<attempt>`, in `FLEET_HOME` (no tags, no
-`FETCH_HEAD`), whatever else the bundle lists; and only once that resolves to a
-commit does it point the Attempt's quarantine ref,
-`refs/squadra/quarantine/<item>/<attempt>`, at it. The import never deletes a
+`FETCH_HEAD`), as a pack of its own that borrows nothing; and only once the
+scratch ref resolves to a commit does it point the Attempt's quarantine ref,
+`refs/squadra/quarantine/<item>/<attempt>`, at it. The scratch repository, the copy
+and the scratch ref are deleted whatever happened. The import never deletes a
 quarantine ref, so a later tick's re-import can't destroy one an earlier tick
 kept. An attempt number can be claimed more than once, and a ref left under it
 must never verify as the new Attempt's, so the **claim** deletes it: after the

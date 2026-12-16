@@ -20,10 +20,11 @@ Once the Attempt's container has exited, :meth:`~WorkspaceAccess.import_commits`
 brings its commits to the host: the agent hands them over as a bundle,
 ``.squadra/commits.bundle`` (:func:`squadra.manifest.bundle_path`), and the host
 imports that bundle's one branch into the Attempt's **quarantine ref** in
-``FLEET_HOME``. The host reads the bundle as a file, without following symlinks,
-and never opens the workspace as a repository: no git runs with the workspace as
-its working directory or as a repository argument after launch (ADR-0002 §3,
-SQ7g addendum). The result is a :data:`CommitsKept`: a :class:`QuarantinedTip`,
+``FLEET_HOME``, by way of a **scratch repository** it makes for that one import, so
+a bundle git rejects leaves nothing in ``FLEET_HOME``. The host reads the bundle as
+a file, without following symlinks, and never opens the workspace as a
+repository: no git runs with the workspace as its working directory or as a
+repository argument after launch (ADR-0002 §3, SQ7g addendum). The result is a :data:`CommitsKept`: a :class:`QuarantinedTip`,
 or :class:`NoCommitsKept` with its :class:`NoCommitsCause`. Whether the kept
 commits count is decided in ``FLEET_HOME`` from the recorded base commit
 (:func:`squadra.engines.verify_quarantined_tip`).
@@ -52,11 +53,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from typing import Final, Protocol
+from typing import BinaryIO, Final, Protocol
 
 from squadra.constants import BUNDLE_SIZE_CAP_BYTES
 from squadra.git_host import host_git_argv
-from squadra.manifest import BUNDLE_FILENAME, OverSizeCapError, open_squadra_file
+from squadra.manifest import BUNDLE_FILENAME, OverSizeCapError, open_agent_written_file
 from squadra.remote_auth import RemoteCredential, remote_git_argv
 
 # A full object name: SHA-1 (40 hex) or SHA-256 (64 hex), lowercase as git prints it.
@@ -114,6 +115,18 @@ def import_scratch_ref(item_id: int, attempt: int) -> str:
     return f"refs/squadra/import/{item_id}/{attempt}"
 
 
+def import_scratch_repository_path(fleet_root: Path, item_id: int) -> Path:
+    """Return where an import makes its scratch repository, as an absolute path.
+
+    ``fleet_root/<item>/import-scratch.git``, beside the bundle's copy: a bare
+    repository the host makes for one import and deletes whatever happened. The
+    bundle is checked and fetched there first, so whatever git leaves behind when
+    it rejects one is deleted with it and never reaches ``FLEET_HOME``. Not a
+    Workspace: no agent ever sees it.
+    """
+    return (fleet_root / str(item_id) / "import-scratch.git").absolute()
+
+
 @dataclass(frozen=True, slots=True)
 class QuarantinedTip:
     """An Attempt's commits, kept: the tip its import wrote to its quarantine ref.
@@ -145,7 +158,7 @@ class NoCommitsCause(StrEnum):
     """
 
     NO_BUNDLE = "no bundle handed over"
-    BUNDLE_REFUSED = "bundle refused: not a regular file"
+    BUNDLE_REFUSED = "bundle refused: not a regular file the host could open"
     BUNDLE_TOO_LARGE = "bundle too large: over the size cap"
     IMPORT_REFUSED = "import refused: running as root"
     IMPORT_FAILED = "import failed: the bundle could not be fetched"
@@ -205,6 +218,16 @@ def run_git(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
     return subprocess.run(list(args), capture_output=True, text=True, check=False)
 
 
+def run_git_fed(args: Sequence[str], source: BinaryIO) -> "subprocess.CompletedProcess[str]":
+    """Run a git argv as :func:`run_git` does, with ``source`` as its standard input.
+
+    git reads from the file descriptor's own offset, not from ``source``'s buffer.
+    """
+    return subprocess.run(
+        list(args), stdin=source, capture_output=True, text=True, errors="replace", check=False
+    )
+
+
 _COPY_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _COPY_CHUNK: Final[int] = 1 << 20
 
@@ -213,7 +236,7 @@ def copy_bundle(workspace: Path, destination: Path) -> NoCommitsCause | None:
     """Copy the workspace's ``.squadra/commits.bundle`` to ``destination``, following no link.
 
     Returns ``None`` once ``destination`` holds a byte-for-byte copy, else the
-    cause. The bundle is opened by :func:`squadra.manifest.open_squadra_file`: no
+    cause. The bundle is opened by :func:`squadra.manifest.open_agent_written_file`: no
     symlink is followed at the workspace, ``.squadra`` or the bundle, and only a
     regular file is taken. Absent anywhere along the path:
     :attr:`NoCommitsCause.NO_BUNDLE`. Over
@@ -230,7 +253,7 @@ def copy_bundle(workspace: Path, destination: Path) -> NoCommitsCause | None:
     can't change the bundle between the check and the fetch.
     """
     try:
-        source: int = open_squadra_file(workspace, BUNDLE_FILENAME, BUNDLE_SIZE_CAP_BYTES)
+        source: int = open_agent_written_file(workspace, BUNDLE_FILENAME, BUNDLE_SIZE_CAP_BYTES)
     except FileNotFoundError:
         return NoCommitsCause.NO_BUNDLE
     except OverSizeCapError as over:
@@ -309,20 +332,31 @@ def _unlink_quietly(path: Path) -> None:
         return
 
 
-def _remove_partial(workspace: Path) -> None:
-    """Remove a workspace the create itself half-made (before any agent had it).
+def _remove_repository_quietly(repository: Path) -> None:
+    """Remove a repository only the host has had: a half-made workspace, a scratch repository.
 
-    Best-effort: an ``OSError`` is swallowed, since the create is already
-    failing closed; the leftover is reported by the next create's refusal of an
-    existing path.
+    Best-effort, and a link is removed, never followed. An ``OSError`` is
+    swallowed, since a leftover fails closed later: the next create refuses an
+    existing path, and the next import one it can't clear.
     """
     try:
-        if workspace.is_symlink() or workspace.is_file():
-            workspace.unlink()
-        elif workspace.is_dir():
-            shutil.rmtree(workspace)
+        if repository.is_symlink() or repository.is_file():
+            repository.unlink()
+        elif repository.is_dir():
+            shutil.rmtree(repository)
     except OSError:
         return
+
+
+def _seek_to_pack(bundle: BinaryIO) -> None:
+    """Move ``bundle``'s descriptor past its header, to the pack git will read from it.
+
+    A bundle is a header of text lines, an empty line, then a pack. The lines are
+    read through the buffer, so the descriptor's own offset is set afterwards.
+    """
+    while bundle.readline() not in (b"\n", b""):
+        pass
+    os.lseek(bundle.fileno(), bundle.tell(), os.SEEK_SET)
 
 
 class BundleWorkspaceAccess:
@@ -332,7 +366,8 @@ class BundleWorkspaceAccess:
     credential for its target remote at fetch time (in production
     :meth:`squadra.repo.TargetRemote.credential`); it is required, so no fetch
     can fall back to ambient credentials. ``fleet_root`` is where the import
-    copies a bundle before git reads it (``fleet_root/<item>/commits.bundle``);
+    copies a bundle before git reads it (``fleet_root/<item>/commits.bundle``)
+    and makes its scratch repository (:func:`import_scratch_repository_path`);
     it is required too, since it may sit outside ``FLEET_HOME`` (N49). ``run``
     is the git runner and ``geteuid`` the effective uid (the test seams).
     """
@@ -418,10 +453,10 @@ class BundleWorkspaceAccess:
             return refused
         initialised = self._run(host_git_argv("init", "--quiet", "--", str(workspace)))
         if initialised.returncode != 0:
-            _remove_partial(workspace)
+            _remove_repository_quietly(workspace)
             return refused
         if not self._prepare(branch, workspace, base):
-            _remove_partial(workspace)
+            _remove_repository_quietly(workspace)
             return refused
         return WorkspaceCreateResult(created=True, branch=branch)
 
@@ -485,16 +520,21 @@ class BundleWorkspaceAccess:
            without following symlinks (:func:`copy_bundle`; absent:
            ``NO_BUNDLE``, not a regular file: ``BUNDLE_REFUSED``, over the size
            cap: ``BUNDLE_TOO_LARGE``).
-        3. Fetch only ``refs/heads/<branch>`` from that copy into the Attempt's
-           scratch ref (:func:`import_scratch_ref`), in ``FLEET_HOME`` (no tags,
-           no ``FETCH_HEAD``), whatever else the bundle lists. The copy is
-           passed as an absolute path, since fleet root may sit outside
-           ``FLEET_HOME``. git checks every object in the bundle first
-           (``fetch.fsckObjects``) and refuses a malformed one.
-        4. Resolve the scratch ref to a commit, then point the quarantine ref at
-           that commit. A missing branch, a prerequisite ``FLEET_HOME`` lacks, a
-           malformed object or a tip that isn't a commit: ``IMPORT_FAILED``.
-        5. Delete the scratch ref and the copy (whatever happened).
+        3. Make the scratch repository (:func:`import_scratch_repository_path`),
+           which borrows ``FLEET_HOME``'s objects so the bundle's prerequisites
+           resolve. Check every object in the bundle there (``git index-pack
+           --fsck-objects``), then fetch only ``refs/heads/<branch>`` into it
+           from the copy, whatever else the bundle lists. A malformed object, a
+           corrupt pack, a missing branch or a prerequisite ``FLEET_HOME`` lacks
+           stops the import here: ``IMPORT_FAILED``, with nothing written to
+           ``FLEET_HOME``.
+        4. Fetch that branch on into the Attempt's scratch ref
+           (:func:`import_scratch_ref`) in ``FLEET_HOME`` (no tags, no
+           ``FETCH_HEAD``), as one pack of its own that borrows nothing.
+        5. Resolve the scratch ref to a commit, then point the quarantine ref at
+           that commit.
+        6. Delete the scratch repository, the copy and the scratch ref (whatever
+           happened).
 
         The import never deletes the quarantine ref: it only adds, replacing a
         ref only once a new tip is in hand. Deleting what an earlier claim left
@@ -519,34 +559,123 @@ class BundleWorkspaceAccess:
         if self._geteuid() == 0:
             return NoCommitsKept(NoCommitsCause.IMPORT_REFUSED)
         copy: Path = (self._fleet_root / str(item_id) / BUNDLE_FILENAME).absolute()
-        scratch: str = import_scratch_ref(item_id, attempt)
+        scratch_repository: Path = import_scratch_repository_path(self._fleet_root, item_id)
+        scratch_ref: str = import_scratch_ref(item_id, attempt)
         try:
             refused: NoCommitsCause | None = copy_bundle(workspace, copy)
             if refused is not None:
                 return NoCommitsKept(refused)
-            return self._fetch(item_id, attempt, branch, scratch, copy)
+            if not self._fill_scratch_repository(scratch_repository, branch, copy):
+                return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
+            return self._keep(item_id, attempt, branch, scratch_ref, scratch_repository)
         finally:
-            self._delete_ref(scratch)
+            _remove_repository_quietly(scratch_repository)
             _unlink_quietly(copy)
+            self._delete_ref(scratch_ref)
 
     def _delete_ref(self, ref: str) -> bool:
         """``update-ref -d`` the ref in ``FLEET_HOME`` (an absent ref exits 0)."""
         deleted = self._run(host_git_argv("update-ref", "-d", ref, work_dir=self._fleet_home))
         return deleted.returncode == 0
 
-    def _fetch(
-        self, item_id: int, attempt: int, branch: str, scratch: str, copy: Path
-    ) -> CommitsKept:
-        """Fetch the one branch into ``scratch``; keep its commit in the quarantine ref.
+    def _fill_scratch_repository(self, scratch_repository: Path, branch: str, copy: Path) -> bool:
+        """Make the scratch repository, check the bundle's objects in it, fetch the branch.
 
-        The forced refspec replaces a scratch ref a failed delete left behind;
-        the quarantine ref is written only by ``update-ref``, with a commit.
+        The check runs first because git applies ``fetch.fsckObjects`` to a fetch
+        from a bundle only from 2.46, and an older git ignores it there, silently
+        (ledger N54). Without it, an older git would reject a malformed object only
+        at the fetch on into ``FLEET_HOME``, and leave its temporary pack there.
+        """
+        return (
+            self._make_scratch_repository(scratch_repository)
+            and self._objects_pass_fsck(scratch_repository, copy)
+            and self._fetch_branch(copy, branch, f"refs/heads/{branch}", git_dir=scratch_repository)
+        )
+
+    def _make_scratch_repository(self, scratch_repository: Path) -> bool:
+        """Make a bare repository that borrows ``FLEET_HOME``'s objects, replacing a leftover.
+
+        ``False`` when what a crash left there can't be cleared: the import never
+        runs in a repository it didn't just make.
+        """
+        read = self._run(
+            host_git_argv(
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-object-format",
+                "--git-path",
+                "objects",
+                work_dir=self._fleet_home,
+            )
+        )
+        object_format, _, objects = read.stdout.rstrip("\n").partition("\n")
+        if read.returncode != 0 or not objects:
+            return False
+        _remove_repository_quietly(scratch_repository)
+        if os.path.lexists(scratch_repository):
+            return False
+        made = self._run(
+            host_git_argv(
+                "init",
+                "--quiet",
+                "--bare",
+                "--template=",
+                f"--object-format={object_format}",
+                "--",
+                str(scratch_repository),
+            )
+        )
+        if made.returncode != 0:
+            return False
+        try:
+            alternates: Path = scratch_repository / "objects" / "info" / "alternates"
+            alternates.parent.mkdir(exist_ok=True)
+            alternates.write_text(f"{objects}\n", encoding="utf-8")
+        except OSError:
+            return False
+        return True
+
+    def _objects_pass_fsck(self, scratch_repository: Path, copy: Path) -> bool:
+        """Whether git finds every object in the bundle's pack well formed, on any git version.
+
+        ``--fix-thin`` completes a pack whose deltas are against objects
+        ``FLEET_HOME`` holds; only the bundle's own objects are checked.
+        """
+        argv: list[str] = host_git_argv(
+            "index-pack", "--stdin", "--fix-thin", "--fsck-objects", git_dir=scratch_repository
+        )
+        try:
+            with copy.open("rb") as bundle:
+                _seek_to_pack(bundle)
+                return run_git_fed(argv, bundle).returncode == 0
+        except OSError:
+            return False
+
+    def _fetch_branch(
+        self,
+        source: Path,
+        branch: str,
+        ref: str,
+        *,
+        work_dir: Path | None = None,
+        git_dir: Path | None = None,
+    ) -> bool:
+        """Fetch only ``refs/heads/<branch>`` from ``source`` into ``ref``.
+
+        The caller says where, as :func:`~squadra.git_host.host_git_argv` takes it:
+        ``work_dir`` for ``FLEET_HOME``, ``git_dir`` for the bare scratch repository.
+
+        The forced refspec replaces a ref a failed delete left behind.
 
         ``fetch.fsckObjects`` is set here only, never in ``host_git_argv``: it
-        guards this one source an agent wrote, and on ``fetch_base`` one old
-        malformed object upstream could block every claim (Juval, ledger N53).
-        git applies it to a fetch from a bundle only from 2.46; an older git
-        ignores it there, silently (ledger N54).
+        guards what an agent wrote, and on ``fetch_base`` one old malformed
+        object upstream could block every claim (Juval, ledger N53).
+        It also makes git keep what arrives as one pack. Without it, a small one
+        is unpacked into loose objects, each at its full size rather than as a
+        delta, and the bundle's size cap would no longer bound what an import
+        adds to ``FLEET_HOME``. ``--no-auto-maintenance``: no background
+        maintenance may still be running in the scratch repository when it is
+        deleted (``FLEET_HOME`` gets its own at each claim's fetch).
         """
         fetched = self._run(
             host_git_argv(
@@ -557,20 +686,33 @@ class BundleWorkspaceAccess:
                 "--no-tags",
                 "--no-write-fetch-head",
                 "--no-recurse-submodules",
+                "--no-auto-maintenance",
                 "--",
-                str(copy),
-                f"+refs/heads/{branch}:{scratch}",
-                work_dir=self._fleet_home,
+                str(source),
+                f"+refs/heads/{branch}:{ref}",
+                work_dir=work_dir,
+                git_dir=git_dir,
             )
         )
-        if fetched.returncode != 0:
+        return fetched.returncode == 0
+
+    def _keep(
+        self, item_id: int, attempt: int, branch: str, scratch_ref: str, scratch_repository: Path
+    ) -> CommitsKept:
+        """Fetch the branch on into ``scratch_ref``; keep its commit in the quarantine ref.
+
+        The quarantine ref is written only by ``update-ref``, with a commit.
+        """
+        if not self._fetch_branch(
+            scratch_repository, branch, scratch_ref, work_dir=self._fleet_home
+        ):
             return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
         tip = self._run(
             host_git_argv(
                 "rev-parse",
                 "--verify",
                 "--quiet",
-                f"{scratch}^{{commit}}",
+                f"{scratch_ref}^{{commit}}",
                 work_dir=self._fleet_home,
             )
         )

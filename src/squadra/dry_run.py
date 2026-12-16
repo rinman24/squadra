@@ -141,8 +141,8 @@ class DryRunWorkspace:
         root refusal is not applied: the plan shows what the bundle holds.
         """
         ref: str = quarantine_ref(item_id, attempt)
-        with tempfile.TemporaryDirectory(prefix="squadra-dry-run-") as scratch:
-            copy: Path = Path(scratch) / BUNDLE_FILENAME
+        with tempfile.TemporaryDirectory(prefix="squadra-dry-run-") as temp_dir:
+            copy: Path = Path(temp_dir) / BUNDLE_FILENAME
             refused: NoCommitsCause | None = copy_bundle(workspace, copy)
             if refused is not None:
                 _log(f"[dry-run] WOULD import nothing for #{item_id}: {refused}")

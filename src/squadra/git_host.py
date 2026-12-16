@@ -34,6 +34,16 @@ Both are command-line ``-c`` overrides (highest-precedence, transient, never
 persisted), so the hardening travels with the argv and an agent cannot strip it
 from on-disk config.
 
+**A bare repository is named, never discovered.** An op in a bare repository the
+host made (the import's scratch repository) passes ``git_dir``, which emits
+``--git-dir=<path>`` where a checkout gets ``-C <path>``. A host that sets
+``safe.bareRepository=explicit`` refuses a bare repository git has to discover, and
+this complies with that policy. It also stops a broken bare repository from sending
+git up the tree into the repository that encloses it, which can be ``FLEET_HOME``.
+
+squadra complies with the host's git policy and never overrides what its operator
+denied: no argv sets ``protocol.file.allow``, for one (Juval, ledger N55).
+
 The host-side **push** of an increment's commits is the credential-holding op at the
 centre of this threat model, but it is not yet wired in code (it is the deferred
 write-tail the supervisor's ``_handoff`` documents). When it is wired it MUST be
@@ -74,6 +84,7 @@ def _safe_directory_guard(work_dir: str | Path) -> tuple[str, ...]:
 def host_git_argv(
     *args: str,
     work_dir: str | Path | None = None,
+    git_dir: str | Path | None = None,
 ) -> list[str]:
     """Build a hardened host-side ``git`` argv.
 
@@ -83,19 +94,26 @@ def host_git_argv(
     When ``work_dir`` is given (any op that runs *against a checkout* — anything
     that would otherwise pass ``-C <path>``), the argv additionally carries a
     ``safe.directory=<work_dir>`` exemption scoped to that exact path and a
-    ``-C <work_dir>`` so the op runs there. ``work_dir`` is omitted only for ops
-    with no local working tree (``clone`` into a fresh dir, ``ls-remote`` against
-    a URL), where there is no planted-hook surface to exempt.
+    ``-C <work_dir>`` so the op runs there. ``git_dir`` is the same for a bare
+    repository: the exemption for that exact path, and ``--git-dir=<git_dir>`` so
+    git opens it without discovery. Giving both raises ``ValueError``. Both are
+    omitted only for ops with no local repository (``clone`` into a fresh dir,
+    ``ls-remote`` against a URL), where there is no planted-hook surface to exempt.
 
     ``args`` is the git sub-command and its arguments (e.g. ``"fetch",
     "origin"``); credential-helper / other ``-c`` overrides a caller needs may be
     interleaved in ``args`` and are preserved in order after the guards.
     """
+    if work_dir is not None and git_dir is not None:
+        raise ValueError("a host-side git op runs in work_dir or git_dir, never both")
     guards: list[str] = list(HOOKS_GUARD)
     location: list[str] = []
     if work_dir is not None:
         guards.extend(_safe_directory_guard(work_dir))
         location = ["-C", str(work_dir)]
+    if git_dir is not None:
+        guards.extend(_safe_directory_guard(git_dir))
+        location = [f"--git-dir={git_dir}"]
     return ["git", *guards, *location, *args]
 
 
