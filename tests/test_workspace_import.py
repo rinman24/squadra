@@ -521,12 +521,12 @@ def test_a_bundle_that_grows_while_copied_is_stopped_at_the_size_cap(
     size_cap: int = 5000
     _bundle_bytes(fleet, 100)
     bundle: Path = fleet.workspace / ".squadra" / "commits.bundle"
-    real_open: Callable[[Path, str, int], int] = workspace_module.open_squadra_file
+    real_open: Callable[[Path, str, int], int] = workspace_module.open_agent_written_file
     real_write: Callable[[int, bytes | memoryview], int] = os.write
     written: list[int] = []
 
-    def _then_grow(workspace: Path, filename: str, cap: int) -> int:
-        source: int = real_open(workspace, filename, cap)
+    def _then_grow(workspace: Path, filename: str, size_cap: int) -> int:
+        source: int = real_open(workspace, filename, size_cap)
         bundle.write_bytes(b"x" * (size_cap * 10))  # same inode, after the check
         return source
 
@@ -536,7 +536,7 @@ def test_a_bundle_that_grows_while_copied_is_stopped_at_the_size_cap(
 
     monkeypatch.setattr(workspace_module, "BUNDLE_SIZE_CAP_BYTES", size_cap)
     monkeypatch.setattr(workspace_module, "_COPY_CHUNK", 1000)
-    monkeypatch.setattr(workspace_module, "open_squadra_file", _then_grow)
+    monkeypatch.setattr(workspace_module, "open_agent_written_file", _then_grow)
     monkeypatch.setattr(workspace_module.os, "write", _counted)
     copy: Path = fleet.tmp / "copy" / "commits.bundle"
 

@@ -192,15 +192,39 @@ def test_a_manifest_that_grows_past_its_size_cap_is_present_but_invalid(
 ) -> None:
     path: Path = _manifest_file(worktree)
     path.write_bytes(_VALID_BYTES)
-    real_open: Callable[[Path, str, int], int] = manifest_module.open_squadra_file
+    real_open: Callable[[Path, str, int], int] = manifest_module.open_agent_written_file
 
     def _then_grow(workspace: Path, filename: str, size_cap: int) -> int:
         source: int = real_open(workspace, filename, size_cap)
         path.write_bytes(_VALID_BYTES.ljust(size_cap + 1))  # same inode, after the check
         return source
 
-    monkeypatch.setattr(manifest_module, "open_squadra_file", _then_grow)
+    monkeypatch.setattr(manifest_module, "open_agent_written_file", _then_grow)
     assert read_manifest(worktree) == _INVALID
+
+
+def test_a_file_swapped_between_the_check_and_the_open_is_refused(
+    worktree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Both files are regular, so the refusal is for the swap, not the file's kind.
+    path: Path = _manifest_file(worktree)
+    path.write_bytes(_VALID_BYTES)
+    other: Path = worktree / "other.json"
+    other.write_bytes(_VALID_BYTES)
+    real_stat: Callable[..., os.stat_result] = os.stat
+
+    def _then_swap(
+        target: str | Path | int, *, dir_fd: int | None = None, follow_symlinks: bool = True
+    ) -> os.stat_result:
+        seen: os.stat_result = real_stat(target, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        if target == MANIFEST_FILENAME and other.exists():
+            other.replace(path)
+        return seen
+
+    monkeypatch.setattr(manifest_module.os, "stat", _then_swap)
+    with pytest.raises(OSError, match="changed between the check and the open") as refused:
+        manifest_module.open_agent_written_file(worktree, MANIFEST_FILENAME, 1000)
+    assert not isinstance(refused.value, manifest_module.NotRegularFileError)
 
 
 def test_a_manifest_that_is_a_symlink_is_present_but_invalid(

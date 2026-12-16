@@ -17,7 +17,7 @@ copies it without following symlinks and imports it into the Attempt's quarantin
 ref (:meth:`squadra.workspace.BundleWorkspaceAccess.import_commits`).
 
 The agent owns ``.squadra/``, so the host trusts neither the kind nor the size of
-the two files it reads there: both are opened by :func:`open_squadra_file`, which
+the two files it reads there: both are opened by :func:`open_agent_written_file`, which
 follows no symlink, takes only a regular file and refuses one over its size cap.
 
 This module owns only the file I/O + schema validation; the orchestration that
@@ -68,7 +68,8 @@ _READ_CHUNK: Final[int] = 1 << 16
 class ManifestRead:
     """The host's projection of an ``outcome.json`` read — the triple's intent half.
 
-    ``present`` — the file exists at all; ``valid`` — it parses and satisfies the
+    ``present`` — false only when the file is absent; a refused or unreadable one
+    counts as present; ``valid`` — it parses and satisfies the
     schema; ``needs_decision`` — a valid manifest whose ``parked_state`` is
     ``needs-decision``. ``manifest`` is the parsed :class:`OutcomeManifest` when
     ``valid`` (else ``None``). A present-but-invalid read (a refused or unreadable
@@ -121,7 +122,7 @@ def write_increment_context(workspace: Path, context: IncrementContext) -> Path:
 
 
 class NotRegularFileError(OSError):
-    """A file in ``.squadra/`` is not the regular file the host looked up."""
+    """What an agent left at a file's path in ``.squadra/`` is not a regular file."""
 
 
 class OverSizeCapError(Exception):
@@ -136,7 +137,7 @@ class OverSizeCapError(Exception):
         self.size = size
 
 
-def open_squadra_file(workspace: Path, filename: str, size_cap: int) -> int:
+def open_agent_written_file(workspace: Path, filename: str, size_cap: int) -> int:
     """Open ``.squadra/<filename>`` in ``workspace`` for reading, following no link.
 
     Returns a descriptor the caller closes. Every component under the host-made
@@ -162,8 +163,9 @@ def open_squadra_file(workspace: Path, filename: str, size_cap: int) -> int:
             raise NotRegularFileError(filename)
         opened.append(os.open(filename, _FILE_FLAGS, dir_fd=opened[-1]))
         held: os.stat_result = os.fstat(opened[-1])
-        same: bool = (held.st_dev, held.st_ino) == (seen.st_dev, seen.st_ino)
-        if not (stat.S_ISREG(held.st_mode) and same):
+        if (held.st_dev, held.st_ino) != (seen.st_dev, seen.st_ino):
+            raise OSError(f"{filename} changed between the check and the open")
+        if not stat.S_ISREG(held.st_mode):
             raise NotRegularFileError(filename)
         if held.st_size > size_cap:
             raise OverSizeCapError(held.st_size)
@@ -197,8 +199,8 @@ def read_manifest(workspace: Path) -> ManifestRead:
 
 
 def _read_manifest_bytes(workspace: Path) -> bytes:
-    """Read ``outcome.json`` up to its size cap; raises as :func:`open_squadra_file` does."""
-    source: int = open_squadra_file(workspace, MANIFEST_FILENAME, MANIFEST_SIZE_CAP_BYTES)
+    """Read ``outcome.json`` up to its size cap; raises as :func:`open_agent_written_file` does."""
+    source: int = open_agent_written_file(workspace, MANIFEST_FILENAME, MANIFEST_SIZE_CAP_BYTES)
     try:
         raw: bytearray = bytearray()
         while chunk := os.read(source, _READ_CHUNK):

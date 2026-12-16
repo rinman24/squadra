@@ -68,7 +68,7 @@ Under ~100K tokens per session, hard ceiling 120K, one unit per session.
 | SQ19 | One trust domain per host, enforced (Juval's C2, N49): `install-units` refuses a fleet whose owner (`repository_identity`, case-folded, the comparison SQ13 (e) uses) differs from the installed fleets', and refuses when either owner is unresolvable (SQ5g2's pattern; SQ17's discovery). Going GitHub-only doesn't retire it: a personal `rinman24` fleet on the `genshift` host under a credential that reaches both owners would span two trust domains silently. ~0.5 d | — (N47, N49) | SQ13 (e), SQ17 | todo; before a second fleet's install on any host |
 | SQ20 | The review-response path (N47 left it to SQ7g2; N50 moved it out). First question: does any agent answer reviews, or only humans ("none" is a legitimate outcome)? If agents do: how a review becomes a claim; the new Attempt's base (the PR head on the remote); how Attempt n relates to n + 1 (an amendment to N47's ending set, for Rich); whether it is charged to the attempt budget; whether handoff and the needs-decision park run the exit once G2's push reads the quarantine ref, so the workspace dies at handoff. Ruled already (Rich, N50): a review answer is a fresh Attempt; once its PR opens, a PR-stage Attempt is held by the fleet with no host. Unpriced; Juval at its handoff | — (N47, N50) | G2; SQ14 | todo; no handoff |
 | SQ21 | Bounded intake of agent-written files (Juval, N53; PR #91's review items 2 and 4, and a third finding). **Item 2:** the bundle's size cap, one constant set from gswa-backend's largest `base..tip` bundle plus a margin, checked on `st_size` and counted while copying, with its cause `BUNDLE_TOO_LARGE = "bundle too large: over the size cap"` (Eric). **Item 4:** `fsckObjects` on the import's fetch (`_fetch`) only, never in `host_git_argv`; if a test shows it has no effect on a bundle fetch, it splits out. **Manifest:** `read_manifest` bounded, no-follow and never raising (today one invalid byte in `outcome.json` aborts the tick). Unpriced | — (N51, N52, N53) | SQ7g2a; after SQ12 and before SQ7g2b (may run before SQ12) | done (PR #94); N54. On the fleet-host item 4 needs git 2.46 or later (SQ10) |
-| SQ22 | SQ21's follow-up (Rich, 2026-12-16). First `/ask-eric` on the names SQ21 chose without Eric (N54) and on the temporary repository's, then apply Rich's ruling. Then a refused import must leave no partial pack (`objects/pack/tmp_pack_*`) in `FLEET_HOME`: fetch the bundle into a temporary repository first, which may also make the fsck guard hold before git 2.46. Unpriced | — (N54) | SQ21; before SQ12 | todo, next. `handoffs/SQ22-names-and-partial-pack.md` |
+| SQ22 | SQ21's follow-up (Rich, 2026-12-16). First `/ask-eric` on the names SQ21 chose without Eric (N54) and on the scratch repository's, then apply Rich's ruling. Then a failed import must leave none of git's temporary packs (`objects/pack/tmp_pack_*`) in `FLEET_HOME`: fetch the bundle into a scratch repository first, which may also make the fsck guard hold before git 2.46. Unpriced | — (N54) | SQ21; before SQ12 | todo, next. `handoffs/SQ22-names-and-partial-pack.md` |
 
 ## Notes from squadra sessions
 
@@ -2486,6 +2486,18 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
   - **Names for `/ask-eric` to confirm or rename:** `open_squadra_file`,
     `OverSizeCapError`, `NotRegularFileError` and the two constants. The handoff
     asks for Eric first, but only Rich can invoke that skill.
+    **Ruled (Eric, accepted in full by Rich, 2026-12-16; board-knowledge
+    `sessions/2026-12-16-eric-agent-file-names.md`):** `open_squadra_file` is now
+    `open_agent_written_file`; `OverSizeCapError`, `NotRegularFileError` and the
+    two constants stay. A file swapped between the check and the open raises a
+    plain `OSError`, since it may well be regular. `BUNDLE_REFUSED`'s phrase is now
+    "bundle refused: not a regular file the host could open" (it also covers a
+    regular file the host can't open). "Refused" is what the host does to either
+    file at the open; "present but invalid" stays the manifest's result. git's
+    `tmp_pack_*` file is a "temporary pack", never a "partial pack" (a Partial item
+    is something else), and an import git rejects is a "failed import"
+    (`IMPORT_REFUSED` means running as root). The repository SQ22 adds is the
+    "scratch repository"; never bare "scratch" or bare "repository".
   - **Mutation check:** taking out the flag, either size check on the bundle, the
     manifest's count while reading or the wider `except` each fails its tests.
   - **Found, not fixed:** a refused fetch leaves git's partial pack

@@ -56,7 +56,7 @@ from typing import Final, Protocol
 
 from squadra.constants import BUNDLE_SIZE_CAP_BYTES
 from squadra.git_host import host_git_argv
-from squadra.manifest import BUNDLE_FILENAME, OverSizeCapError, open_squadra_file
+from squadra.manifest import BUNDLE_FILENAME, OverSizeCapError, open_agent_written_file
 from squadra.remote_auth import RemoteCredential, remote_git_argv
 
 # A full object name: SHA-1 (40 hex) or SHA-256 (64 hex), lowercase as git prints it.
@@ -145,7 +145,7 @@ class NoCommitsCause(StrEnum):
     """
 
     NO_BUNDLE = "no bundle handed over"
-    BUNDLE_REFUSED = "bundle refused: not a regular file"
+    BUNDLE_REFUSED = "bundle refused: not a regular file the host could open"
     BUNDLE_TOO_LARGE = "bundle too large: over the size cap"
     IMPORT_REFUSED = "import refused: running as root"
     IMPORT_FAILED = "import failed: the bundle could not be fetched"
@@ -213,7 +213,7 @@ def copy_bundle(workspace: Path, destination: Path) -> NoCommitsCause | None:
     """Copy the workspace's ``.squadra/commits.bundle`` to ``destination``, following no link.
 
     Returns ``None`` once ``destination`` holds a byte-for-byte copy, else the
-    cause. The bundle is opened by :func:`squadra.manifest.open_squadra_file`: no
+    cause. The bundle is opened by :func:`squadra.manifest.open_agent_written_file`: no
     symlink is followed at the workspace, ``.squadra`` or the bundle, and only a
     regular file is taken. Absent anywhere along the path:
     :attr:`NoCommitsCause.NO_BUNDLE`. Over
@@ -230,7 +230,7 @@ def copy_bundle(workspace: Path, destination: Path) -> NoCommitsCause | None:
     can't change the bundle between the check and the fetch.
     """
     try:
-        source: int = open_squadra_file(workspace, BUNDLE_FILENAME, BUNDLE_SIZE_CAP_BYTES)
+        source: int = open_agent_written_file(workspace, BUNDLE_FILENAME, BUNDLE_SIZE_CAP_BYTES)
     except FileNotFoundError:
         return NoCommitsCause.NO_BUNDLE
     except OverSizeCapError as over:
@@ -519,14 +519,14 @@ class BundleWorkspaceAccess:
         if self._geteuid() == 0:
             return NoCommitsKept(NoCommitsCause.IMPORT_REFUSED)
         copy: Path = (self._fleet_root / str(item_id) / BUNDLE_FILENAME).absolute()
-        scratch: str = import_scratch_ref(item_id, attempt)
+        scratch_ref: str = import_scratch_ref(item_id, attempt)
         try:
             refused: NoCommitsCause | None = copy_bundle(workspace, copy)
             if refused is not None:
                 return NoCommitsKept(refused)
-            return self._fetch(item_id, attempt, branch, scratch, copy)
+            return self._fetch(item_id, attempt, branch, scratch_ref, copy)
         finally:
-            self._delete_ref(scratch)
+            self._delete_ref(scratch_ref)
             _unlink_quietly(copy)
 
     def _delete_ref(self, ref: str) -> bool:
@@ -535,9 +535,9 @@ class BundleWorkspaceAccess:
         return deleted.returncode == 0
 
     def _fetch(
-        self, item_id: int, attempt: int, branch: str, scratch: str, copy: Path
+        self, item_id: int, attempt: int, branch: str, scratch_ref: str, copy: Path
     ) -> CommitsKept:
-        """Fetch the one branch into ``scratch``; keep its commit in the quarantine ref.
+        """Fetch the one branch into ``scratch_ref``; keep its commit in the quarantine ref.
 
         The forced refspec replaces a scratch ref a failed delete left behind;
         the quarantine ref is written only by ``update-ref``, with a commit.
@@ -559,7 +559,7 @@ class BundleWorkspaceAccess:
                 "--no-recurse-submodules",
                 "--",
                 str(copy),
-                f"+refs/heads/{branch}:{scratch}",
+                f"+refs/heads/{branch}:{scratch_ref}",
                 work_dir=self._fleet_home,
             )
         )
@@ -570,7 +570,7 @@ class BundleWorkspaceAccess:
                 "rev-parse",
                 "--verify",
                 "--quiet",
-                f"{scratch}^{{commit}}",
+                f"{scratch_ref}^{{commit}}",
                 work_dir=self._fleet_home,
             )
         )
