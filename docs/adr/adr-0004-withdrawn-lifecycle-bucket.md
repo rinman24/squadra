@@ -9,6 +9,8 @@
   its Consequences line, for an increment withdrawn in flight. Ruled by Rich in
   board-knowledge `sessions/2026-10-27-juval-withdrawn-in-flight-release.md`;
   named in `sessions/2026-10-27-eric-withdrawn-in-flight-names.md`.
+- Amended 2026-12-17 (squadra board-writes SQ12, ledger N56): how to read decision
+  1's relinquish steps, in the note that closes decision 1.
 - Context origin: claude-skills `docs/design-to-board/LEDGER.md` decision DB-D1
   (board writes live in squadra), with the reasoning in board-knowledge
   `sessions/2026-10-09-eric-design-to-board-vocabulary.md` ("`Lifecycle.WITHDRAWN`").
@@ -65,6 +67,14 @@ tick; the second never does.
      completed) is delivery, not withdrawal: it stays `awaiting-pr` as before,
      and a sandbox still running on it is stopped (`StopContainer`); the tag,
      worktree and status stay for finalize.
+   - *(Amended 2026-12-17.)* The steps above are left as decided; three things have
+     changed since. "Archive the worktree and prune" is now "remove the Attempt's
+     workspace", and once board-writes SQ7g2b is built, its commits are first imported
+     into its quarantine ref. "Retry cap" is the attempt budget. And once SQ14 is
+     built, the fleet relinquishes a claim only from the host that the claim's holder
+     names, or for a PR-stage Attempt from the host its fleet lease names
+     ([ADR-0007](adr-0007-parallel-hosts.md)). `GLOSSARY.md`'s Relinquish entry has the
+     current steps.
 2. Transitions touching WITHDRAWN are a rule of the model, in
    `squadra.engines.check_transition`, not a property of a board:
    - QUEUED → WITHDRAWN is allowed.
