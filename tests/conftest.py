@@ -216,7 +216,7 @@ def default_facts() -> LifecycleFacts:
         completed_pr_url=None,
         build_failed=False,
         egress_denied_host=None,
-        teardown_failed=False,
+        pending_exit=False,
         attempt=1,
         max_attempts=3,
     )

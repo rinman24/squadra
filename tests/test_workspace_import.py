@@ -26,7 +26,7 @@ from squadra import workspace as workspace_module
 from squadra.cleanup import DeterministicCleanup
 from squadra.config import SquadraConfig, default_workspace_dir
 from squadra.constants import BUNDLE_SIZE_CAP_BYTES
-from squadra.domain import Lifecycle, SandboxExited
+from squadra.domain import Lifecycle, Reaped, SandboxExited
 from squadra.dry_run import DryRunWorkspace
 from squadra.engines import increment_branch
 from squadra.git_host import FleetHome
@@ -683,11 +683,11 @@ def test_a_re_import_every_tick_leaves_nothing_more(
     monkeypatch: pytest.MonkeyPatch,
     hand_over: _HandOver,
 ) -> None:
-    # An Attempt whose teardown keeps failing is re-imported every tick. Its
-    # workspace is kept here too, so the second tick reads the same bundle.
+    # A failed import runs twice in the exit's tick (the gather's, then the
+    # exit's own) and never again while the exit is pending: the removal fails
+    # here, so the second tick resumes at the removal and imports nothing.
     hand_over(fleet)
     _seed_exited_attempt(fleet, fleet_root, fake_sandbox, make_issue, make_status, exit_code=1)
-    fake_sandbox.fail_teardown.add(f"squadra-test-fleet-increment-{_ITEM}")
     config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
     access: BundleWorkspaceAccess = fleet.access(fleet_root=fleet_root)
     causes: list[CommitsKept] = []
@@ -706,8 +706,6 @@ def test_a_re_import_every_tick_leaves_nothing_more(
     before: dict[str, int] = _object_files(fleet)
 
     for _ in range(2):
-        # The retry hands the claim back; put it back, as a failed board write would.
-        make_issue(_ITEM, title="x", state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
         assert run_tick(seams, config) == 0
 
     assert causes == [NoCommitsKept(NoCommitsCause.IMPORT_FAILED)] * 2
@@ -1047,7 +1045,7 @@ class _BoardError(RuntimeError):
     """A board error that ends the tick (not a refused state write)."""
 
 
-def test_a_re_import_after_the_workspace_is_gone_keeps_the_earlier_tip(
+def test_an_ending_written_after_the_workspace_is_gone_keeps_what_the_import_kept(
     fleet: _Fleet,
     fleet_root: Path,
     fake_board: FakeBoard,
@@ -1058,14 +1056,14 @@ def test_a_re_import_after_the_workspace_is_gone_keeps_the_earlier_tip(
     make_config: Callable[..., SquadraConfig],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Review item 3: tick N imports and retries; the teardown fails, the workspace
-    # is removed, then the board's remove_tag raises and ends the tick. Tick N+1
-    # finds the item still ACTIVE, claimed and exited, with no workspace: its
-    # re-import must not destroy what tick N kept.
+    # Review item 3, under the resumable exit (Juval, N52's residual): tick N
+    # tears down, imports, writes the exit record and removes the workspace,
+    # then the board's remove_tag raises and ends the tick before the ending.
+    # Tick N+1 resumes from the pending exit: it never re-imports (no bundle is
+    # left to read), and the ending states what tick N's import kept.
     tip: str = fleet.commit()
     fleet.hand_over()
     _seed_exited_attempt(fleet, fleet_root, fake_sandbox, make_issue, make_status, exit_code=1)
-    fake_sandbox.fail_teardown.add(f"squadra-test-fleet-increment-{_ITEM}")
     config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
     seams: TickSeams = _tick_seams(fleet, fleet_root, make_seams)
 
@@ -1079,11 +1077,16 @@ def test_a_re_import_after_the_workspace_is_gone_keeps_the_earlier_tip(
 
     assert not fleet.workspace.exists()
     assert "fleet:claimed" in fake_board.issues[_ITEM].tags
+    assert (fleet_root / str(_ITEM) / "pending-exit.json").is_file()
     assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == tip
 
-    assert run_tick(seams, config) == 0  # tick N+1: the re-import finds no bundle
+    assert run_tick(seams, config) == 0  # tick N+1: resumes at the ending
 
     assert _out("rev-parse", quarantine_ref(_ITEM, 1), cwd=fleet.home) == tip
+    assert not (fleet_root / str(_ITEM) / "pending-exit.json").exists()
+    [reaped] = fake_board.comments[_ITEM]
+    assert isinstance(reaped, Reaped)
+    assert reaped.commits_kept == QuarantinedTip(attempt=1, ref=quarantine_ref(_ITEM, 1), sha=tip)
 
 
 def test_a_stale_status_never_destroys_the_earlier_attempts_ref(

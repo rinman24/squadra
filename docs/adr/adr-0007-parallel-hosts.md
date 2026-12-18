@@ -1,8 +1,9 @@
 # ADR-0007 — Parallel hosts: one host at a time, through a fleet lease on the board
 
-- Status: **Accepted** — 2026-12-16 (Rich). Not built yet: board-writes SQ7g2b
-  implements the ending records, and SQ14 the rest (host ids, holders, the fleet
-  lease, rehost, the claim contract and the charged count).
+- Status: **Accepted** — 2026-12-16 (Rich). Partly built: board-writes SQ7g2b
+  built the ending records (each names Attempt n, Escalated's cause, the declined
+  claim's `AttemptBudgetExhausted`, `_end_claim`); SQ14 builds the rest (host ids,
+  holders, the fleet lease, rehost, the claim contract and the charged count).
 - Date: 2026-12-16
 - Context origin: Rich's ruling (i′) of 2026-12-07 (ledger N47, claude-skills
   T2-D14), refined by N49 and N50 and by the sessions of 2026-12-16. Sources, in

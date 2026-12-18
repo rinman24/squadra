@@ -13,12 +13,18 @@ import pytest
 
 from squadra.board import BoardAccess, BoardValidationError
 from squadra.domain import (
+    AttemptBudgetExhausted,
     Claimed,
     CommentEvent,
     Escalated,
+    FailureEdge,
     Finalized,
     Lifecycle,
+    NoCommitsCause,
+    NoCommitsKept,
+    QuarantinedTip,
     Reaped,
+    Relinquished,
     RolledBack,
     Tags,
     WorkItem,
@@ -168,8 +174,19 @@ _ALL_EVENTS: tuple[CommentEvent, ...] = (
     Claimed(runner_id="r1", branch="feat/x", when="2026-06-12T00:00:00Z"),
     RolledBack(reason="launch failed"),
     Finalized(pr_url="https://example.invalid/pr/1", branch="feat/x"),
-    Reaped(evidence="no heartbeat 30m", attempt=2),
-    Escalated(attempt=3, cap=3),
+    Reaped(
+        attempt=2,
+        edge=FailureEdge.AGENT_TIMEOUT,
+        commits_kept=NoCommitsKept(NoCommitsCause.NO_BUNDLE),
+    ),
+    Relinquished(attempt=1, branch="feat/x", commits_kept=NoCommitsKept(NoCommitsCause.NO_BUNDLE)),
+    Escalated(
+        attempt=3,
+        edge=FailureEdge.AGENT_CRASH,
+        attempt_budget=3,
+        commits_kept=QuarantinedTip(attempt=3, ref="refs/squadra/quarantine/1/3", sha="a" * 40),
+    ),
+    AttemptBudgetExhausted(charged=3, attempt_budget=3),
 )
 
 

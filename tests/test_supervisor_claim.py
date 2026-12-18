@@ -18,7 +18,13 @@ import pytest
 from squadra.board import StateWriteRefusedError
 from squadra.config import ClaimScope, SquadraConfig
 from squadra.constants import SUPERVISOR_LOCK_FILENAME
-from squadra.domain import Claimed, Lifecycle, RolledBack, WorkItemLinks
+from squadra.domain import (
+    AttemptBudgetExhausted,
+    Claimed,
+    Lifecycle,
+    RolledBack,
+    WorkItemLinks,
+)
 from squadra.remote_auth import RemoteAuthProbe
 from squadra.status import FleetStatus, write
 from squadra.supervisor import CLAIMED_AT_FILENAME, TickSeams, run_tick
@@ -681,3 +687,26 @@ def test_a_failed_context_write_undoes_the_claim_setup_and_the_tick_goes_on(
     assert [launch.project for launch in fake_sandbox.launches] == [
         "squadra-test-fleet-increment-6"
     ]
+
+
+def test_a_claim_past_the_attempt_budget_is_declined_with_its_own_record(
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    # A manually requeued item whose budget is spent: no Attempt starts, so the
+    # record is AttemptBudgetExhausted (not an ending), charged the status's n.
+    make_issue(9, title="feat: requeued")
+    write(make_status(issue_id=9, runner_id="runner-9-a3", attempt=3), fleet_root)
+
+    assert run_tick(make_seams(), make_config(max_attempts=3)) == 0
+
+    assert fake_board.comments[9] == [AttemptBudgetExhausted(charged=3, attempt_budget=3)]
+    assert "fleet:failed" in fake_board.issues[9].tags
+    assert "fleet:claimed" not in fake_board.issues[9].tags
+    assert fake_board.item_state(9) == Lifecycle.QUEUED
+    assert fake_sandbox.launches == []

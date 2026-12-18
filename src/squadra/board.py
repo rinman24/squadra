@@ -32,9 +32,12 @@ from squadra.config import (
     item_in_claim_scope,
 )
 from squadra.domain import (
+    AttemptBudgetExhausted,
     Claimed,
     CommentEvent,
+    CommitsKept,
     Escalated,
+    EscalationCause,
     Finalized,
     IncrementRequest,
     Lifecycle,
@@ -45,7 +48,9 @@ from squadra.domain import (
     Tags,
     WorkItem,
     WorkItemLinks,
+    evidence_of,
 )
+from squadra.workspace import NoCommitsKept, quarantine_prefix
 
 _PREDECESSOR_REL: Final[str] = "System.LinkTypes.Dependency-Reverse"
 _PARENT_REL: Final[str] = "System.LinkTypes.Hierarchy-Reverse"
@@ -175,8 +180,8 @@ class BoardAccess(Protocol):
 # --- ADO comment rendering ----------------------------------------------------
 
 
-def render_ado_html(event: CommentEvent, tags: Tags) -> str:
-    """Render a structured ``CommentEvent`` to one ADO discussion HTML comment."""
+def render_ado_html(event: CommentEvent, tags: Tags, item_id: int) -> str:  # noqa: PLR0911 - one return per event
+    """Render a structured ``CommentEvent`` on ``item_id`` to one ADO discussion HTML comment."""
     match event:
         case Claimed(runner_id=runner_id, branch=branch, when=when):
             return (
@@ -190,27 +195,35 @@ def render_ado_html(event: CommentEvent, tags: Tags) -> str:
                 f'<p>fleet: finalized — PR completed (<a href="{pr_url}">{pr_url}</a>), '
                 f"branch <code>{branch}</code> cleaned up.</p>"
             )
-        case Reaped(evidence=evidence, attempt=attempt):
+        case Reaped(attempt=attempt, edge=edge, commits_kept=kept):
             return (
-                f"<p>fleet: reaped — {evidence} (attempt {attempt}); "
-                f"workspace removed, requeued for retry.</p>"
+                f"<p>fleet: reaped — Attempt {attempt} {evidence_of(edge)}. Sandbox torn "
+                f"down, workspace removed, {_ado_commits(kept)}. Requeued.</p>"
             )
-        case Relinquished(attempt=attempt, branch=branch):
+        case Relinquished(attempt=attempt, branch=branch, commits_kept=kept):
             return (
-                f"<p>fleet: relinquished — withdrawn in flight (attempt {attempt}); sandbox "
-                f"stopped, workspace removed. <code>{branch}</code> and any open PR are left "
-                f"as they are.</p>"
+                f"<p>fleet: relinquished — withdrawn in flight during Attempt {attempt}. "
+                f"Sandbox torn down, workspace removed, {_ado_commits(kept)}. "
+                f"<code>{branch}</code> and any PR, if pushed, are left as they are.</p>"
             )
-        case Escalated(attempt=attempt, cap=cap):
+        case Escalated(attempt=attempt, commits_kept=kept) as escalated:
             return (
-                f"<p>fleet: retry cap exhausted (next attempt would be {attempt}, cap {cap}) "
-                f"— escalated to <code>{tags.failed}</code>. Triage via the status file, then "
-                f"remove the tag (and the fleet status dir for a clean restart) to requeue.</p>"
+                f"<p>fleet: escalated, {escalated.cause} — {_escalated_what(escalated)} "
+                f"Tagged <code>{tags.failed}</code> for a human. Sandbox torn down, workspace "
+                f"removed, {_ado_commits(kept)}. To triage, inspect or delete "
+                f"<code>{_quarantine_glob(item_id)}</code> in <code>FLEET_HOME</code>.</p>"
+            )
+        case AttemptBudgetExhausted(charged=charged, attempt_budget=budget):
+            return (
+                f"<p>fleet: claim declined, attempt budget exhausted — {charged} of {budget} "
+                f"Attempts charged, so no Attempt was started. Tagged <code>{tags.failed}</code> "
+                f"for a human. Commits kept by earlier Attempts are under "
+                f"<code>{_quarantine_glob(item_id)}</code> in <code>FLEET_HOME</code>.</p>"
             )
 
 
-def render_github_markdown(event: CommentEvent, tags: Tags) -> str:
-    """Render a structured ``CommentEvent`` to one GitHub Markdown comment.
+def render_github_markdown(event: CommentEvent, tags: Tags, item_id: int) -> str:  # noqa: PLR0911 - one return per event
+    """Render a structured ``CommentEvent`` on ``item_id`` to one GitHub Markdown comment.
 
     Deliberately a distinct dialect from :func:`render_ado_html` (Markdown, not
     HTML) so the contract suite cannot accidentally depend on one provider's
@@ -223,17 +236,67 @@ def render_github_markdown(event: CommentEvent, tags: Tags) -> str:
             return f"**fleet:** {reason} — claim rolled back."
         case Finalized(pr_url=pr_url, branch=branch):
             return f"**fleet: finalized** — PR [{pr_url}]({pr_url}), `{branch}` cleaned up."
-        case Reaped(evidence=evidence, attempt=attempt):
-            return f"**fleet: reaped** — {evidence} (attempt {attempt}); requeued."
-        case Relinquished(attempt=attempt, branch=branch):
+        case Reaped(attempt=attempt, edge=edge, commits_kept=kept):
             return (
-                f"**fleet: relinquished** — withdrawn in flight (attempt {attempt}); sandbox "
-                f"stopped, workspace removed. `{branch}` and any open PR are left as they are."
+                f"**fleet: reaped** — Attempt {attempt} {evidence_of(edge)}. Sandbox torn "
+                f"down, workspace removed, {_markdown_commits(kept)}. Requeued."
             )
-        case Escalated(attempt=attempt, cap=cap):
+        case Relinquished(attempt=attempt, branch=branch, commits_kept=kept):
             return (
-                f"**fleet:** retry cap exhausted ({attempt}/{cap}) — escalated to `{tags.failed}`."
+                f"**fleet: relinquished** — withdrawn in flight during Attempt {attempt}. "
+                f"Sandbox torn down, workspace removed, {_markdown_commits(kept)}. "
+                f"`{branch}` and any PR, if pushed, are left as they are."
             )
+        case Escalated(attempt=attempt, commits_kept=kept) as escalated:
+            return (
+                f"**fleet: escalated, {escalated.cause}** — {_escalated_what(escalated)} "
+                f"Tagged `{tags.failed}` for a human. Sandbox torn down, workspace removed, "
+                f"{_markdown_commits(kept)}. To triage, inspect or delete "
+                f"`{_quarantine_glob(item_id)}` in `FLEET_HOME`."
+            )
+        case AttemptBudgetExhausted(charged=charged, attempt_budget=budget):
+            return (
+                f"**fleet: claim declined, attempt budget exhausted** — {charged} of {budget} "
+                f"Attempts charged, so no Attempt was started. Tagged `{tags.failed}` for a "
+                f"human. Commits kept by earlier Attempts are under "
+                f"`{_quarantine_glob(item_id)}` in `FLEET_HOME`."
+            )
+
+
+def _quarantine_glob(item_id: int) -> str:
+    """Name every quarantine ref of an Increment, as a human would list them."""
+    return f"{quarantine_prefix(item_id)}*"
+
+
+def _escalated_what(escalated: Escalated) -> str:
+    """Word what happened to the escalated Attempt, by its cause (Eric, N50).
+
+    The egress text names no host: the denied host is a name the agent chose,
+    so it stays in the log, never on the board.
+    """
+    if escalated.cause is EscalationCause.EGRESS_DENIED:
+        return (
+            f"Attempt {escalated.attempt} was denied egress, a security signal, "
+            "so it is not retried."
+        )
+    return (
+        f"Attempt {escalated.attempt} {evidence_of(escalated.edge)}; the attempt budget "
+        f"of {escalated.attempt_budget} is exhausted."
+    )
+
+
+def _ado_commits(kept: CommitsKept) -> str:
+    """Render the commits clause in ADO's HTML (plain text: ``commits_clause``)."""
+    if isinstance(kept, NoCommitsKept):
+        return f"no commits kept: {kept.cause}"
+    return f"commits kept in quarantine ref <code>{kept.ref}</code>"
+
+
+def _markdown_commits(kept: CommitsKept) -> str:
+    """Render the commits clause in GitHub's Markdown (plain text: ``commits_clause``)."""
+    if isinstance(kept, NoCommitsKept):
+        return f"no commits kept: {kept.cause}"
+    return f"commits kept in quarantine ref `{kept.ref}`"
 
 
 # --- az CLI adapter ----------------------------------------------------------
@@ -514,7 +577,7 @@ class AzCliAdo:
                 "--id",
                 str(item_id),
                 "--discussion",
-                render_ado_html(event, self._tags),
+                render_ado_html(event, self._tags, item_id),
                 "-o",
                 "none",
             ]
