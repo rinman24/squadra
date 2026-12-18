@@ -439,10 +439,27 @@ threshold) **and** *dead* (the `runner.pid` sidecar process no longer exists). A
 stale-but-alive runner is always left alone. A **failed park**
 (`parked_state=failed` with no parked tag) is positive failure evidence and skips
 the staleness wait — reaped immediately once the pid is confirmed dead.
-Deliberately parked runners are never reaped. Reaping removes the dead Attempt's
-workspace (nothing is archived), records the reap, drops
-`fleet:claimed`, and moves `Doing → To Do`; the next claim retries with
-attempt+1, and exhausted retries escalate to `fleet:failed` instead.
+Deliberately parked runners are never reaped. Reaping tears the sandbox down,
+imports the Attempt's handed-over commits into its quarantine ref, writes its
+exit record and removes the workspace (nothing is archived), then records the
+reap, drops `fleet:claimed`, and moves `Doing → To Do`; the next claim runs
+attempt+1, and once the attempt budget is exhausted the Attempt is escalated to
+`fleet:failed` instead.
+
+**The exit** — every exit short of finalize (reaped, escalated, relinquished)
+runs the same steps in order: tear the sandbox down, import the commits, write
+the exit record, remove the workspace, and only then write the ending to the
+board, naming Attempt n and what was kept ("commits kept in quarantine ref …"
+or "no commits kept: <cause>"). The decided ending is first written to
+`fleet_root/<item>/pending-exit.json`; if a step fails, that file stays, the
+item stays claimed (and counts against the runner cap), the tick reports it
+`pending-exit`, and the next tick resumes from the step that failed. Each
+finished exit leaves `fleet_root/<item>/exit-<n>.json` for a human to triage:
+the ending, the edge, the attempt budget, what the import kept (a quarantined
+tip's sha survives the next claim's delete of its ref) and what the host read of
+`outcome.json`. The tick never reads it, and nothing deletes it. `grep -l "no
+bundle handed over" <fleet_root>/*/exit-*.json` finds the exits that kept no
+commits because the agent handed none over.
 
 **Dry run** — `squadra tick --dry-run` (or `FLEET_DRY_RUN=1`, or
 `python -m squadra.supervisor --dry-run`) runs the same three passes' read+plan logic
@@ -560,10 +577,11 @@ withdraw` refuses an `active` one.
 Someone else can still withdraw an increment the fleet holds in flight: a human
 closes the GitHub issue as not planned, or a withdrawal races a claim. The next
 tick reports it `withdrawn-in-flight` and **relinquishes** the claim: it tears
-the sandbox down, removes the workspace, parks `status.json` as `withdrawn`,
-removes the fleet's tags, posts one comment and drops `claimed` last. It writes
-no lifecycle state, and keeps the branch, any PR and the status file (whose
-attempt count holds the retry cap if the item is reopened). From then on the
+the sandbox down, imports the Attempt's handed-over commits into its quarantine
+ref, writes its exit record, removes the workspace, parks `status.json` as
+`withdrawn`, removes the fleet's tags, posts one comment and drops `claimed`
+last. It writes no lifecycle state, and keeps the branch, any PR and the status
+file (whose attempt count holds the attempt budget if the item is reopened). From then on the
 item is unclaimed and the tick leaves it out. An in-flight item a human moves to
 `done` by hand (on GitHub, closed as completed) instead stays `awaiting-pr` with
 its sandbox stopped, and finalizes when its PR merges.

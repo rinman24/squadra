@@ -501,8 +501,8 @@ class BundleWorkspaceAccess:
         re-import on a later tick, with the bundle gone, leaves an earlier
         tick's tip kept (Juval, ledger N52).
 
-        Logs one line naming what was kept (the only record of a no-bundle exit
-        until SQ7g2b's board texts): this access knows whether the ref is real,
+        Logs one line naming what was kept (an exit's board text and exit
+        record state it too, from its pending exit): this access knows whether the ref is real,
         so the claim is made here, not by the tick. No git runs with the
         workspace as its working directory or as a repository argument: the
         bundle is read as a file, so the workspace's config, hooks and

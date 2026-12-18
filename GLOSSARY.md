@@ -19,7 +19,7 @@ A fleet's clone of its repository on one host, named by `FLEET_HOME`: where its 
 _Avoid_: Target repo (the repository is the remote one the fleet delivers into)
 
 **Fleet root**:
-Where a fleet records, on one host, what it is doing there: each Increment's status, when it was claimed and from which base commit, its pending exits, the supervisor log, and the stamps of the fleet's name and the host id. Each fleet has its own on each host, never shared and never copied by a rehost. It belongs outside the fleet home and the workspace directory; until board-writes SQ7i moves it, the default is still inside the fleet home.
+Where a fleet records, on one host, what it is doing there: each Increment's status, when it was claimed and from which base commit, its pending exits and the exit record each finished exit leaves, the supervisor log, and the stamps of the fleet's name and the host id. Each fleet has its own on each host, never shared and never copied by a rehost. It belongs outside the fleet home and the workspace directory; until board-writes SQ7i moves it, the default is still inside the fleet home.
 _Avoid_: Cache (the base commits it records exist nowhere else on the host's side while their Attempts run), state directory (state is the board's word)
 
 **Increment**:

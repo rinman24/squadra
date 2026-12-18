@@ -236,10 +236,16 @@ made. After launch the host runs no git in it. Workspaces live outside
 path (a symlinked `FLEET_HOME` puts them beside its target, on its volume), and an
 absolute `[pipeline] workspace_dir` may move them, never overlapping `FLEET_HOME`
 or `fleet_root`. Every exit short of finalize removes the workspace (without
-following symlinks); nothing is archived. Realized by `WorkspaceAccess`
-(`BundleWorkspaceAccess`) and `CleanupAccess.remove_workspace`. Interim, until
-SQ7g2b: egress-escalate still leaves the workspace in place, and the other exits
-tear down and remove without the resumable exit sequence.
+following symlinks); nothing is archived. Each runs one resumable sequence
+(board-writes SQ7g2b, ledger N57): the ending is decided and written into
+`fleet_root/<item>/pending-exit.json`; then the sandbox is torn down, the
+Attempt's commits are imported (§3), its exit record is written
+(`fleet_root/<item>/exit-<n>.json`, which the tick never reads) and the
+workspace is removed, each only after the one before it worked; the ending is
+written to the board last. A step that fails leaves the pending exit, which
+outranks every other fact on the next tick and resumes from the first
+incomplete step. Realized by `WorkspaceAccess` (`BundleWorkspaceAccess`),
+`CleanupAccess.remove_workspace` and the supervisor's `_run_exit`.
 
 **§3, restated: the completion triple's commits are `base..tip` of the Attempt's
 quarantine ref in `FLEET_HOME`, imported from the bundle its agent handed over.**
