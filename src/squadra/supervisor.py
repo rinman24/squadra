@@ -64,8 +64,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import fcntl
+import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from typing import Final
@@ -81,12 +83,16 @@ from squadra.cleanup import CleanupAccess, DeterministicCleanup
 from squadra.config import ConfigError, SquadraConfig, load_config
 from squadra.constants import FLEET_DRY_RUN, FLEET_MODEL
 from squadra.domain import (
+    AttemptBudgetExhausted,
     AwaitAgent,
     Claimed,
     CommentEvent,
+    Ending,
     Escalated,
     EscalateEgressDenied,
     EscalateExhausted,
+    ExitStep,
+    FailureEdge,
     FinalizeCleanup,
     Finalized,
     HandoffAgentDone,
@@ -100,9 +106,12 @@ from squadra.domain import (
     NoAction,
     OriginRecord,
     ParkNeedsDecision,
+    PendingExit,
+    PendingExitError,
     Reaped,
     RelinquishClaim,
     Relinquished,
+    ResumeExit,
     RetryIncrement,
     RolledBack,
     SandboxAbsent,
@@ -112,10 +121,14 @@ from squadra.domain import (
     SandboxStatus,
     SignalClaimable,
     StopContainer,
-    SweepLeak,
     Tags,
     WorkItem,
     WorkItemLinks,
+    commits_clause,
+    commits_kept_as_json,
+    evidence_of,
+    pending_exit_as_json,
+    pending_exit_from_json,
 )
 from squadra.dry_run import DryRunCleanup, DryRunWorkspace
 from squadra.engines import (
@@ -126,12 +139,24 @@ from squadra.engines import (
     workspace_record_refusal,
 )
 from squadra.git_host import FleetHome, host_git_argv
-from squadra.manifest import ManifestRead, read_manifest, write_increment_context
+from squadra.manifest import (
+    ManifestRead,
+    manifest_read_as_json,
+    read_manifest,
+    write_increment_context,
+)
 from squadra.remote_auth import CredentialKind, RemoteAuthProbe, RemoteCredential
 from squadra.repo import TargetRemote
 from squadra.sandbox import ComposeSandbox, DryRunSandbox, SandboxAccess
 from squadra.secrets import secret_names_from_env
-from squadra.status import FleetStatus, FleetStatusError, StatusUpdate, load_or_none, update
+from squadra.status import (
+    FleetStatus,
+    FleetStatusError,
+    ParkedState,
+    StatusUpdate,
+    load_or_none,
+    update,
+)
 from squadra.workspace import (
     BaseCommit,
     BundleWorkspaceAccess,
@@ -148,6 +173,12 @@ CLAIMED_AT_FILENAME: Final[str] = "claimed-at"
 # ``base_commit..tip``. One per Attempt; each claim records its own. Not the base
 # ref, which is a name that moves.
 BASE_COMMIT_FILENAME: Final[str] = "base-commit"
+# ``fleet_root/<item>/pending-exit.json``: the pending exit (:class:`PendingExit`),
+# present exactly while an exit decided on an earlier tick is unfinished.
+PENDING_EXIT_FILENAME: Final[str] = "pending-exit.json"
+# The tick reads a pending exit back, so its read is bounded; a well-formed one
+# is a few hundred bytes. The host writes it; nothing the agent wrote is in it.
+PENDING_EXIT_SIZE_CAP_BYTES: Final[int] = 64 * 1024
 # ``fleet_root/fleet-name``: the ``[fleet] name`` this root belongs to (N34).
 FLEET_STAMP_FILENAME: Final[str] = "fleet-name"
 COMPOSE_FILENAME: Final[str] = "compose.yaml"
@@ -323,6 +354,123 @@ def egress_denied_host_from_logs(logs: str) -> str | None:
     return match.group(1) if match is not None else None
 
 
+# --- the exit's host records: the pending exit and the exit record (SQ7g2b) ----
+
+
+def exit_record_filename(attempt: int) -> str:
+    """Return the exit record's filename for Attempt ``attempt`` (see :class:`ExitRecord`)."""
+    return f"exit-{attempt}.json"
+
+
+@dataclass(frozen=True, slots=True)
+class ExitRecord:
+    """The exit record: what an Attempt's exit leaves behind, ``fleet_root/<item>/exit-<n>.json``.
+
+    Written once per exit, atomically, after teardown and the import and before
+    the workspace is removed, so it never claims that removal or the board write
+    happened. It holds Attempt n, the ending as decided, the failure edge (none
+    for Relinquished; Escalated's cause is derived from it, never stored), the
+    attempt budget, ``commits_kept`` as structured data (a quarantined tip's
+    attempt, ref and sha, or no commits kept and its cause), and the manifest
+    read: what the host read of the Attempt's ``outcome.json`` after teardown,
+    never a copy of the file.
+
+    For a human triaging an Attempt that ended short of delivery. Kept like
+    ``status.json``: nothing deletes it, and a later Attempt with the same n
+    overwrites it, as its import replaces ``<item>/<n>``. Once the next claim
+    deletes that ref, the sha here is the host's only trace of what it held.
+    A host record, never a board record. The tick never reads it: while an exit
+    runs, the pending exit is its only source of truth, and once it ends, the
+    board's ending is.
+    """
+
+    attempt: int
+    ending: Ending
+    edge: FailureEdge | None
+    attempt_budget: int
+    commits_kept: CommitsKept
+    manifest_read: ManifestRead
+
+
+def exit_record_as_json(record: ExitRecord) -> dict[str, object]:
+    """Return an exit record as the JSON data its file holds."""
+    return {
+        "attempt": record.attempt,
+        "ending": record.ending.value,
+        "edge": record.edge.value if record.edge is not None else None,
+        "attempt_budget": record.attempt_budget,
+        "commits_kept": commits_kept_as_json(record.commits_kept),
+        "manifest_read": manifest_read_as_json(record.manifest_read),
+    }
+
+
+def _write_json_atomically(path: Path, data: dict[str, object]) -> None:
+    """Write ``data`` to ``path`` through a temporary file and a rename.
+
+    A reader sees the old file or the new one, never a torn write.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _write_pending_exit(item_id: int, fleet_root: Path, pending: PendingExit) -> None:
+    """Write the pending exit of ``item_id``, replacing any earlier one atomically."""
+    _write_json_atomically(
+        fleet_root / str(item_id) / PENDING_EXIT_FILENAME, pending_exit_as_json(pending)
+    )
+
+
+def _read_pending_exit(item_id: int, fleet_root: Path) -> PendingExit | None:
+    """Return the pending exit of ``item_id``, or ``None`` when there is none.
+
+    Raises :class:`PendingExitError` for one the tick can't read (not a regular
+    file, over its size cap, not JSON, or not a pending exit): the gather sets
+    that Increment aside and the rest of the tick goes on.
+    """
+    path: Path = fleet_root / str(item_id) / PENDING_EXIT_FILENAME
+    try:
+        fd: int = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise PendingExitError(f"{path} could not be opened: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PendingExitError(f"{path} is not a regular file")
+        raw: bytes = os.read(fd, PENDING_EXIT_SIZE_CAP_BYTES + 1)
+    except OSError as exc:
+        raise PendingExitError(f"{path} could not be read: {exc}") from exc
+    finally:
+        os.close(fd)
+    if len(raw) > PENDING_EXIT_SIZE_CAP_BYTES:
+        raise PendingExitError(f"{path} is over its size cap")
+    try:
+        data: object = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise PendingExitError(f"{path} is not JSON: {exc}") from exc
+    return pending_exit_from_json(data)
+
+
+def _has_pending_exit_file(item_id: int, config: SquadraConfig) -> bool:
+    """Whether anything sits at the pending exit's path (read, and judged, in the gather)."""
+    return os.path.lexists(config.fleet_root / str(item_id) / PENDING_EXIT_FILENAME)
+
+
+def _delete_pending_exit(item_id: int, fleet_root: Path) -> None:
+    """Delete the pending exit of ``item_id``: its exit has written its ending."""
+    (fleet_root / str(item_id) / PENDING_EXIT_FILENAME).unlink(missing_ok=True)
+
+
+def _write_exit_record(item_id: int, fleet_root: Path, record: ExitRecord) -> None:
+    """Write an Attempt's exit record (see :class:`ExitRecord`); never read back by the tick."""
+    _write_json_atomically(
+        fleet_root / str(item_id) / exit_record_filename(record.attempt),
+        exit_record_as_json(record),
+    )
+
+
 def _write_fleet_stamp(fleet_root: Path, fleet_name: str) -> None:
     """Stamp ``fleet_root`` with the fleet's name, so a later rename is seen."""
     (fleet_root / FLEET_STAMP_FILENAME).write_text(fleet_name + "\n", encoding="utf-8")
@@ -382,18 +530,21 @@ class TickSeams:
     left under its number, ``cleanup.delete_quarantine_ref``); the claim's
     fetch and workspace create, and the import of an
     exited Attempt's bundle into its quarantine ref (``workspace.import_commits``,
-    a write that runs during fact-gathering), via ``workspace``; the remote
+    a write that runs during fact-gathering and again in the exit), via
+    ``workspace``; the remote
     probe via ``remote_auth`` and the claude auth probe via ``auth_ok`` (each
     spawns a process and so is itself a side effect a dry run must not
     perform); increment-context injection via ``write_context``; the local
     fleet-state writes via ``update_status`` / ``write_base_commit`` /
-    ``remove_base_commit`` / ``write_claimed_at`` / ``write_fleet_stamp``.
+    ``remove_base_commit`` / ``write_claimed_at`` / ``write_fleet_stamp``, and
+    the exit's host records via ``write_pending_exit`` / ``delete_pending_exit``
+    / ``write_exit_record``.
     Keeping this exhaustive is what makes ``dry_run_seams`` a write-blocking
     boundary rather than a flag — never add a side effect without routing it
     through a seam.
 
-    The **read** seams (``inspect`` / ``read_logs`` / ``read_manifest``, and
-    ``workspace.read_base``) gather facts and pass through unchanged under
+    The **read** seams (``inspect`` / ``read_logs`` / ``read_manifest``,
+    ``read_pending_exit`` and ``workspace.read_base``) gather facts and pass through unchanged under
     dry-run; they perform no mutation, so they are real even in a dry run (the
     plan is meaningless without them, exactly as ``pid_alive`` was).
     ``commits_present`` is a read too, but of the quarantine ref the import
@@ -418,6 +569,12 @@ class TickSeams:
     remove_base_commit: Callable[[int, Path], None] = field(default=_remove_base_commit)
     write_claimed_at: Callable[[int, Path, str], None] = field(default=_write_claimed_at)
     write_fleet_stamp: Callable[[Path, str], None] = field(default=_write_fleet_stamp)
+    read_pending_exit: Callable[[int, Path], PendingExit | None] = field(default=_read_pending_exit)
+    write_pending_exit: Callable[[int, Path, PendingExit], None] = field(
+        default=_write_pending_exit
+    )
+    delete_pending_exit: Callable[[int, Path], None] = field(default=_delete_pending_exit)
+    write_exit_record: Callable[[int, Path, ExitRecord], None] = field(default=_write_exit_record)
 
 
 @contextmanager
@@ -453,6 +610,7 @@ class IncrementView:
     status: FleetStatus | None
     facts: LifecycleFacts
     decision: LifecycleDecision
+    pending_exit: PendingExit | None = None
 
     def branch(self, config: SquadraConfig) -> str:
         """Return the increment's current branch (status fast-path, else derived)."""
@@ -578,9 +736,9 @@ def _gather(seams: TickSeams, config: SquadraConfig, engine: LifecycleEngine) ->
     facts host-side, then the engine decides. Items are sorted by id for
     deterministic ordering (the legacy passes' ordering).
 
-    An item whose ``status.json`` is refused (a pre-SQ7g file, or malformed), or
-    whose claimed record names a workspace the exits must not touch, is set
-    aside as a :class:`RefusedIncrement` instead: no facts are read for it and
+    An item whose ``status.json`` or pending exit is refused (a pre-SQ7g file,
+    or malformed), or whose claimed record names a workspace the exits must not
+    touch, is set aside as a :class:`RefusedIncrement` instead: no facts are read for it and
     nothing is done to it, and the rest of the tick goes on.
     """
     items: dict[int, tuple[WorkItem, Lifecycle]] = {}
@@ -588,7 +746,9 @@ def _gather(seams: TickSeams, config: SquadraConfig, engine: LifecycleEngine) ->
         for item in seams.board.items_in_state(bucket):
             items[item.item_id] = (item, bucket)
     for item in seams.board.items_in_state(Lifecycle.WITHDRAWN):
-        if config.tags.claimed in item.tags:
+        # A relinquish drops ``claimed`` before its pending exit is deleted, so
+        # an unclaimed withdrawn item with a pending exit file is still the fleet's.
+        if config.tags.claimed in item.tags or _has_pending_exit_file(item.item_id, config):
             items[item.item_id] = (item, Lifecycle.WITHDRAWN)
     views: list[IncrementView] = []
     refused: list[RefusedIncrement] = []
@@ -603,7 +763,12 @@ def _gather(seams: TickSeams, config: SquadraConfig, engine: LifecycleEngine) ->
         if reason is not None:
             refused.append(RefusedIncrement(item, bucket, reason))
             continue
-        facts: LifecycleFacts = _build_facts(seams, config, item, bucket, status)
+        try:
+            pending: PendingExit | None = seams.read_pending_exit(item_id, config.fleet_root)
+        except PendingExitError as exc:
+            refused.append(RefusedIncrement(item, bucket, f"pending exit refused: {exc}"))
+            continue
+        facts: LifecycleFacts = _build_facts(seams, config, item, bucket, status, pending)
         views.append(
             IncrementView(
                 item=item,
@@ -611,19 +776,25 @@ def _gather(seams: TickSeams, config: SquadraConfig, engine: LifecycleEngine) ->
                 status=status,
                 facts=facts,
                 decision=engine.decide(facts),
+                pending_exit=pending,
             )
         )
     return TickGather(views=views, refused=refused)
 
 
-def _build_facts(
+def _build_facts(  # noqa: PLR0913 - the gathered inputs, one per source
     seams: TickSeams,
     config: SquadraConfig,
     item: WorkItem,
     lifecycle: Lifecycle,
     status: FleetStatus | None,
+    pending: PendingExit | None = None,
 ) -> LifecycleFacts:
-    """Project one increment's observed reality onto the engine's ``LifecycleFacts``."""
+    """Project one increment's observed reality onto the engine's ``LifecycleFacts``.
+
+    With a pending exit nothing is imported or read from the workspace: the
+    engine only resumes that exit, which does its own import (Juval, N50).
+    """
     tags: Tags = config.tags
     is_claimed: bool = tags.claimed in item.tags
     branch: str = _branch_for(item, status, config)
@@ -645,7 +816,7 @@ def _build_facts(
     egress_denied: str | None = (
         _read_egress_denied_host(seams.sandbox, spec) if inflight and present else None
     )
-    exited: bool = inflight and present and not running
+    exited: bool = inflight and present and not running and pending is None
     manifest: ManifestRead = seams.read_manifest(workspace) if exited else _absent_manifest()
     # The one source of the attempt number until SQ14 (N50): passed down, never re-read.
     attempt: int = status.attempt if status is not None else 1
@@ -679,7 +850,7 @@ def _build_facts(
         ),
         build_failed=False,
         egress_denied_host=egress_denied,
-        teardown_failed=False,
+        pending_exit=pending is not None,
         attempt=attempt,
         max_attempts=config.max_attempts,
     )
@@ -872,16 +1043,36 @@ def _run_action(
             _park_needs_decision(seams, config, view)
         case StopContainer():
             _teardown(seams, view.item.item_id, _spec(view, config).project)
-        case RetryIncrement(edge=_, attempt=attempt):
-            _retry(seams, config, view, attempt)
-        case EscalateExhausted(edge=_, attempt=attempt, cap=cap):
-            _escalate(seams, config, view, attempt, cap)
+        case RetryIncrement(edge=edge, attempt=attempt):
+            _begin_exit(
+                seams, config, view, PendingExit(Ending.REAPED, attempt, edge, config.max_attempts)
+            )
+        case EscalateExhausted(edge=edge, attempt=attempt, attempt_budget=budget):
+            _begin_exit(seams, config, view, PendingExit(Ending.ESCALATED, attempt, edge, budget))
         case EscalateEgressDenied(denied_host=host):
-            _escalate_egress(seams, config, view, host)
-        case SweepLeak():
-            _teardown(seams, view.item.item_id, _spec(view, config).project)
+            # The denied host is the agent's choice: logged, never put on the board.
+            _log(f"escalate: #{view.item.item_id} egress-denied to {host} — security signal")
+            _begin_exit(
+                seams,
+                config,
+                view,
+                PendingExit(
+                    Ending.ESCALATED,
+                    view.facts.attempt,
+                    FailureEdge.EGRESS_DENIED,
+                    config.max_attempts,
+                ),
+            )
+        case ResumeExit():
+            if view.pending_exit is not None:
+                _run_exit(seams, config, view, view.pending_exit)
         case RelinquishClaim():
-            _relinquish(seams, config, view)
+            _begin_exit(
+                seams,
+                config,
+                view,
+                PendingExit(Ending.RELINQUISHED, view.facts.attempt, None, config.max_attempts),
+            )
         case SignalClaimable() | LaunchSandbox():
             return  # claim/launch handled in the budget pass
 
@@ -948,118 +1139,221 @@ def _park_needs_decision(seams: TickSeams, config: SquadraConfig, view: Incremen
     _teardown(seams, view.item.item_id, _spec(view, config).project)
 
 
-def _retry(seams: TickSeams, config: SquadraConfig, view: IncrementView, attempt: int) -> None:
-    """Requeue a failed increment for another attempt (tear down, remove workspace, requeue).
+def _begin_exit(
+    seams: TickSeams, config: SquadraConfig, view: IncrementView, pending: PendingExit
+) -> None:
+    """Start an exit the engine decided this tick: write its pending exit, then run it.
 
-    Mirrors the legacy reap's board-side outcome: the sandbox is torn down, the
-    dead Attempt's workspace is removed (never archived), the status records the
-    failure, the fleet ``claimed`` tag is dropped, and the item is moved back to
-    QUEUED with a ``Reaped`` comment — so the next claim derives ``attempt + 1``
-    from the status and runs from a fresh workspace. (SQ7g2 imports the
-    Attempt's handed-over commits before the removal.) A board that
-    refuses the requeue (a GitHub issue closed since the gather) gets no
-    comment: the refusal is reported for this item and the tick goes on.
+    The four triggers (retry → Reaped, escalate and egress-escalate → Escalated,
+    relinquish → Relinquished; a timeout reaches one of the first two) decide
+    the ending and nothing else. If the pending exit can't be written the exit
+    doesn't start: nothing is torn down, the item stays claimed, and the next
+    tick decides again.
     """
-    spec: SandboxSpec = _spec(view, config)
-    _teardown(seams, view.item.item_id, spec.project)
-    _remove_workspace(seams, view.item.item_id, spec.workspace)
-    if view.status is not None:
-        seams.update_status(
-            view.item.item_id,
-            StatusUpdate(
-                phase="parked",
-                parked_state="failed",
-                last_error=f"reaped: agent failed (attempt {attempt})",
-            ),
-            config.fleet_root,
+    try:
+        seams.write_pending_exit(view.item.item_id, config.fleet_root, pending)
+    except OSError as exc:
+        _log(
+            f"exit: could not write the pending exit of #{view.item.item_id} ({exc}); "
+            "exit not started, the item stays claimed"
         )
-    seams.board.remove_tag(view.item.item_id, config.tags.claimed)
-    if not _set_state_or_report(seams, view.item.item_id, Lifecycle.QUEUED, "requeue"):
         return
-    seams.board.add_comment(
-        view.item.item_id, Reaped(evidence="agent failed and container exited", attempt=attempt)
-    )
+    _run_exit(seams, config, view, pending)
 
 
-def _escalate(
-    seams: TickSeams, config: SquadraConfig, view: IncrementView, attempt: int, cap: int
+def _run_exit(
+    seams: TickSeams, config: SquadraConfig, view: IncrementView, pending: PendingExit
 ) -> None:
-    """Escalate an increment whose retries are exhausted: tag failed, drop claimed, comment.
+    """Run an Attempt's exit from its pending exit.
 
-    Parity with the legacy reap exhaustion path: the increment keeps its native state
-    (it is not requeued), gains the ``failed`` tag, loses the ``claimed`` tag, and
-    gets an ``Escalated`` comment. The dead Attempt's sandbox is torn down and its
-    workspace removed.
-    """
-    spec: SandboxSpec = _spec(view, config)
-    _teardown(seams, view.item.item_id, spec.project)
-    _remove_workspace(seams, view.item.item_id, spec.workspace)
-    seams.board.add_tag(view.item.item_id, config.tags.failed)
-    seams.board.add_comment(view.item.item_id, Escalated(attempt=attempt, cap=cap))
-    seams.board.remove_tag(view.item.item_id, config.tags.claimed)
-
-
-def _escalate_egress(
-    seams: TickSeams, config: SquadraConfig, view: IncrementView, host: str
-) -> None:
-    """Escalate immediately on an egress-denied security signal, naming the host.
-
-    Never retried (ADR-0002 decision 6): the increment is tagged failed and gets an
-    ``Escalated`` comment carrying the denied host in its evidence; the sandbox is
-    torn down. The fleet ``claimed`` tag is dropped so the item is no longer
-    fleet-owned in flight.
-    """
-    _teardown(seams, view.item.item_id, _spec(view, config).project)
-    seams.board.add_tag(view.item.item_id, config.tags.failed)
-    seams.board.add_comment(
-        view.item.item_id,
-        Escalated(attempt=view.facts.attempt, cap=config.max_attempts),
-    )
-    seams.board.remove_tag(view.item.item_id, config.tags.claimed)
-    _log(f"escalate: #{view.item.item_id} egress-denied to {host} — security signal, not retried")
-
-
-def _relinquish(seams: TickSeams, config: SquadraConfig, view: IncrementView) -> None:
-    """Relinquish the claim on an increment someone else withdrew in flight.
-
-    Writes no lifecycle state: squadra never moves an item out of WITHDRAWN, nor
-    into it from ACTIVE (ADR-0004). It tears the sandbox down, removes the
-    workspace, parks the status as ``withdrawn``, drops the other fleet
-    tags, posts one ``Relinquished`` comment, and drops ``claimed`` last. Each
-    step is idempotent and ``claimed`` is the commit: a tick that ends partway
-    leaves the item claimed, and the next tick relinquishes it again (at worst a
-    second comment); an unclaimed withdrawn item is not gathered, so it runs
-    once. The branch and any PR stay (finalize's, gated on a merge),
-    and so does the status file, whose attempt count holds the retry cap should
-    the item be reopened.
+    It runs the :class:`ExitStep`s the pending exit does not mark done, in
+    order (tear down, import the commits, write the exit record, remove the
+    workspace), each only after the one before it worked, recording each in the
+    pending exit. Then it writes the ending through :func:`_end_claim` and
+    deletes the pending exit. It takes nothing about why the Attempt is ending:
+    the steps never read the ending, which only travels to the exit record and
+    :func:`_end_claim`, so handoff (SQ20) and Rehosted (SQ14) can call it. A
+    step that fails leaves the pending exit for the next tick to resume, with
+    the same Attempt number.
     """
     item_id: int = view.item.item_id
+    for step in ExitStep:
+        if step in pending.completed:
+            continue
+        advanced: PendingExit | None = _run_exit_step(seams, config, view, pending, step)
+        if advanced is None:
+            _log(
+                f"exit: #{item_id} Attempt {pending.attempt} stopped at {step.value}; "
+                "its pending exit is kept and resumes next tick"
+            )
+            return
+        pending = advanced
+        try:
+            seams.write_pending_exit(item_id, config.fleet_root, pending)
+        except OSError as exc:
+            _log(f"exit: could not record {step.value} for #{item_id} ({exc}); resumes next tick")
+            return
+    _end_claim(seams, config, view, pending)
+    try:
+        seams.delete_pending_exit(item_id, config.fleet_root)
+    except OSError as exc:
+        _log(f"exit: could not delete the pending exit of #{item_id} ({exc})")
+
+
+def _run_exit_step(  # noqa: PLR0911 - one return per step and outcome
+    seams: TickSeams,
+    config: SquadraConfig,
+    view: IncrementView,
+    pending: PendingExit,
+    step: ExitStep,
+) -> PendingExit | None:
+    """Run one exit step; return the pending exit with it done, or ``None`` if it failed."""
+    item_id: int = view.item.item_id
     spec: SandboxSpec = _spec(view, config)
-    _teardown(seams, item_id, spec.project)
-    _remove_workspace(seams, item_id, spec.workspace)
-    if view.status is not None:
-        seams.update_status(
-            item_id, StatusUpdate(phase="parked", parked_state="withdrawn"), config.fleet_root
-        )
-    for tag in view.item.tags:
-        if config.tags.is_fleet_tag(tag) and tag != config.tags.claimed:
-            seams.board.remove_tag(item_id, tag)
+    done: tuple[ExitStep, ...] = (*pending.completed, step)
+    match step:
+        case ExitStep.TEAR_DOWN:
+            if not _teardown(seams, item_id, spec.project):
+                return None
+            return replace(pending, completed=done)
+        case ExitStep.IMPORT_COMMITS:
+            kept: CommitsKept = seams.workspace.import_commits(
+                item_id, pending.attempt, view.branch(config), spec.workspace
+            )
+            return replace(pending, completed=done, commits_kept=kept)
+        case ExitStep.WRITE_EXIT_RECORD:
+            if pending.commits_kept is None:
+                return None
+            record: ExitRecord = ExitRecord(
+                attempt=pending.attempt,
+                ending=pending.ending,
+                edge=pending.edge,
+                attempt_budget=pending.attempt_budget,
+                commits_kept=pending.commits_kept,
+                manifest_read=seams.read_manifest(spec.workspace),
+            )
+            try:
+                seams.write_exit_record(item_id, config.fleet_root, record)
+            except OSError as exc:
+                _log(f"exit: could not write the exit record of #{item_id} ({exc})")
+                return None
+            return replace(pending, completed=done)
+        case ExitStep.REMOVE_WORKSPACE:
+            if not _remove_workspace(seams, item_id, spec.workspace):
+                return None
+            return replace(pending, completed=done)
+
+
+EndingEvent = Reaped | Relinquished | Escalated
+
+
+def _ending_event(pending: PendingExit, branch: str) -> EndingEvent:
+    """Build the ending's board record from the pending exit, as decided."""
+    kept: CommitsKept | None = pending.commits_kept
+    if kept is None:  # unreachable: the import step runs before the ending
+        raise ValueError("an ending is written only after the import")
+    match pending.ending:
+        case Ending.REAPED if pending.edge is not None:
+            return Reaped(attempt=pending.attempt, edge=pending.edge, commits_kept=kept)
+        case Ending.ESCALATED if pending.edge is not None:
+            return Escalated(
+                attempt=pending.attempt,
+                edge=pending.edge,
+                attempt_budget=pending.attempt_budget,
+                commits_kept=kept,
+            )
+        case Ending.RELINQUISHED:
+            return Relinquished(attempt=pending.attempt, branch=branch, commits_kept=kept)
+        case _:
+            raise ValueError(f"an exit never writes the ending {pending.ending.value!r}")
+
+
+def last_error_of(event: EndingEvent) -> str:
+    """Word the ending line in plain text, as ``last_error`` records it (Eric, N50)."""
+    match event:
+        case Reaped(attempt=attempt, edge=edge, commits_kept=kept):
+            return f"reaped: Attempt {attempt} {evidence_of(edge)}; {commits_clause(kept)}"
+        case Escalated(attempt=attempt, edge=edge, commits_kept=kept):
+            return (
+                f"escalated ({event.cause}): Attempt {attempt} {evidence_of(edge)}; "
+                f"{commits_clause(kept)}"
+            )
+        case Relinquished(attempt=attempt, commits_kept=kept):
+            return f"relinquished: Attempt {attempt} withdrawn in flight; {commits_clause(kept)}"
+
+
+def _end_claim(
+    seams: TickSeams, config: SquadraConfig, view: IncrementView, pending: PendingExit
+) -> None:
+    """Write an exit's ending, as decided: the one function that writes an ending.
+
+    Last in the exit, after the workspace is removed, because the texts state
+    what the steps did. Today its body is the status line, the tags, the state
+    and the comment; SQ14 swaps it for the board adapter's ``end_claim``. The
+    stored ending is written even if the board changed meanwhile; a board that
+    refuses the requeue (a GitHub issue closed since) gets no comment, and the
+    refusal is reported for this item.
+
+    - Reaped: requeued (``claimed`` dropped, the item moved to QUEUED).
+    - Escalated: tagged ``failed``, keeps its state, ``claimed`` dropped last.
+    - Relinquished: writes no lifecycle state (ADR-0004); the other fleet tags
+      dropped, ``claimed`` last. The branch, any PR and the status file stay.
+    """
+    item_id: int = view.item.item_id
     branch: str = view.branch(config)
-    attempt: int = view.facts.attempt
-    seams.board.add_comment(item_id, Relinquished(attempt=attempt, branch=branch))
-    seams.board.remove_tag(item_id, config.tags.claimed)
-    _log(
-        f"relinquish: #{item_id} withdrawn in flight (attempt {attempt}) — sandbox torn down, "
-        f"workspace removed; branch {branch} and any open PR left as they are"
+    event: EndingEvent = _ending_event(pending, branch)
+    match event:
+        case Reaped():
+            _record_last_error(seams, config, view, event, parked_state="failed")
+            seams.board.remove_tag(item_id, config.tags.claimed)
+            if not _set_state_or_report(seams, item_id, Lifecycle.QUEUED, "requeue"):
+                return
+            seams.board.add_comment(item_id, event)
+        case Escalated():
+            _record_last_error(seams, config, view, event, parked_state=None)
+            seams.board.add_tag(item_id, config.tags.failed)
+            seams.board.add_comment(item_id, event)
+            seams.board.remove_tag(item_id, config.tags.claimed)
+        case Relinquished():
+            _record_last_error(seams, config, view, event, parked_state="withdrawn")
+            for tag in view.item.tags:
+                if config.tags.is_fleet_tag(tag) and tag != config.tags.claimed:
+                    seams.board.remove_tag(item_id, tag)
+            seams.board.add_comment(item_id, event)
+            seams.board.remove_tag(item_id, config.tags.claimed)
+    _log(f"exit: #{item_id} {last_error_of(event)}")
+
+
+def _record_last_error(
+    seams: TickSeams,
+    config: SquadraConfig,
+    view: IncrementView,
+    event: EndingEvent,
+    *,
+    parked_state: ParkedState | None,
+) -> None:
+    """Write the ending's ``last_error`` (and park), wherever a status file exists.
+
+    In the contained flow there is none until SQ10; the exit record and the
+    board comment carry the same commits clause.
+    """
+    if view.status is None:
+        return
+    changes: StatusUpdate = (
+        StatusUpdate(last_error=last_error_of(event))
+        if parked_state is None
+        else StatusUpdate(
+            phase="parked", parked_state=parked_state, last_error=last_error_of(event)
+        )
     )
+    seams.update_status(view.item.item_id, changes, config.fleet_root)
 
 
 def _teardown(seams: TickSeams, item_id: int, project: str) -> bool:
     """Tear ``project`` down through the shared verb, logging a failure.
 
-    Each exit still runs once (``claimed`` is dropped whatever happens here):
-    SQ7g2 makes the exit sequence resumable. Until then a failure is at least
-    reported, not lost (Juval, ledger N45).
+    In an exit a failure leaves the pending exit for the next tick to resume
+    (SQ7g2b); elsewhere (handoff, park) it is reported, not lost (Juval, N45).
     """
     torn_down: bool = seams.sandbox.teardown(project)
     if not torn_down:
@@ -1097,7 +1391,7 @@ def _claim_up_to_budget(
             break
         attempt: int = _next_attempt(view.status)
         if attempt > config.max_attempts:
-            _escalate_at_claim(seams, config, view, attempt)
+            _decline_claim(seams, config, view, attempt)
             continue
         if _claim_and_launch(seams, config, view, attempt):
             budget -= 1
@@ -1114,18 +1408,23 @@ def _next_attempt(status: FleetStatus | None) -> int:
     return 1 if status is None else status.attempt + 1
 
 
-def _escalate_at_claim(
+def _decline_claim(
     seams: TickSeams, config: SquadraConfig, view: IncrementView, attempt: int
 ) -> None:
-    """Escalate a claimable increment whose next attempt would exceed the cap.
+    """Decline a claim whose Attempt ``attempt`` would exceed the attempt budget.
 
-    A defensive parity backstop for the legacy claim pass: in the engine-driven
-    tick a reap escalates at retry-time (tagging ``failed``, which makes the item
-    terminal and never claimable), so this fires only for a manually-requeued
-    over-cap increment — it must never silently claim past the budget.
+    Not an ending and not an Attempt (N47): no Attempt starts, so the record,
+    :class:`AttemptBudgetExhausted`, names none and carries no commits. It
+    fires only for a manually requeued item whose budget is spent (an exhausted
+    exit tags ``failed``, which is never claimable); it must never claim past
+    the budget. ``charged`` is the Attempts already charged, which until SQ14
+    is the status file's attempt number, one less than the claim would take.
     """
     seams.board.add_tag(view.item.item_id, config.tags.failed)
-    seams.board.add_comment(view.item.item_id, Escalated(attempt=attempt, cap=config.max_attempts))
+    seams.board.add_comment(
+        view.item.item_id,
+        AttemptBudgetExhausted(charged=attempt - 1, attempt_budget=config.max_attempts),
+    )
 
 
 def _claim_and_launch(
@@ -1294,7 +1593,13 @@ def _is_claim(view: IncrementView) -> bool:
 
 
 def _is_inflight(view: IncrementView, tags: Tags) -> bool:
-    """Whether an increment counts against the claim budget (fleet-claimed + ACTIVE)."""
+    """Whether an increment counts against the claim budget.
+
+    Fleet-claimed and ACTIVE, or with an exit pending: its containers may still
+    be up until the exit's teardown has worked.
+    """
+    if view.pending_exit is not None:
+        return True
     return view.lifecycle is Lifecycle.ACTIVE and tags.claimed in view.item.tags
 
 
@@ -1428,6 +1733,21 @@ def _dry_run_write_fleet_stamp(_fleet_root: Path, fleet_name: str) -> None:
     _log(f"[dry-run] WOULD stamp fleet_root with fleet name {fleet_name!r}")
 
 
+def _dry_run_write_pending_exit(item_id: int, _fleet_root: Path, _pending: PendingExit) -> None:
+    """Absorb the pending exit's write, logging it."""
+    _log(f"[dry-run] WOULD write the pending exit of #{item_id}")
+
+
+def _dry_run_delete_pending_exit(item_id: int, _fleet_root: Path) -> None:
+    """Absorb the pending exit's delete, logging it."""
+    _log(f"[dry-run] WOULD delete the pending exit of #{item_id}")
+
+
+def _dry_run_write_exit_record(item_id: int, _fleet_root: Path, _record: ExitRecord) -> None:
+    """Absorb the exit record's write, logging it."""
+    _log(f"[dry-run] WOULD write the exit record of #{item_id}")
+
+
 def _dry_run_commits_present(_fleet_home: FleetHome, base: BaseCommit, kept: CommitsKept) -> bool:
     """Approximate the verdict: the bundle lists the branch and its tip is not the base commit.
 
@@ -1444,9 +1764,11 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
     would-be actions — but every write (board, sandbox launch/teardown/exec,
     deterministic cleanup, the claim's fetch and workspace create and removal, the
     import of an exited Attempt's bundle, the remote + claude auth probes,
-    increment-context injection, local status/marker/stamp/base-commit files)
+    increment-context injection, local status/marker/stamp/base-commit files,
+    and the exit's pending exit and exit record)
     becomes a logged ``[dry-run] WOULD …`` no-op. The fact-gathering read seams
-    (``sandbox.inspect`` / ``logs``, ``read_manifest``, ``workspace.read_base``)
+    (``sandbox.inspect`` / ``logs``, ``read_manifest``, ``read_pending_exit``,
+    ``workspace.read_base``)
     stay real: they are pure reads and the plan is meaningless without them.
     ``commits_present`` reads the quarantine ref the absorbed import never wrote,
     so it becomes the dry-run approximation. The tick lock and supervisor log are
@@ -1467,6 +1789,9 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
         remove_base_commit=_dry_run_remove_base_commit,
         write_claimed_at=_dry_run_write_claimed_at,
         write_fleet_stamp=_dry_run_write_fleet_stamp,
+        write_pending_exit=_dry_run_write_pending_exit,
+        delete_pending_exit=_dry_run_delete_pending_exit,
+        write_exit_record=_dry_run_write_exit_record,
     )
 
 

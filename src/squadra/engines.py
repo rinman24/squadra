@@ -37,11 +37,11 @@ from squadra.domain import (
     ParkNeedsDecision,
     RelinquishClaim,
     RequestField,
+    ResumeExit,
     RetryIncrement,
     SignalClaimable,
     State,
     StopContainer,
-    SweepLeak,
 )
 
 _UNSAFE_WORKSPACE_NAMES: frozenset[str] = frozenset({"", ".", ".."})
@@ -368,7 +368,9 @@ class LifecycleEngine:
     source of truth; ADR-0002 decision 3).
 
     ``decide`` is **total**: every combination of facts yields a decision and
-    none raises. Guards are evaluated in a fixed priority order — a fleet-claimed
+    none raises. Guards are evaluated in a fixed priority order — a pending
+    exit first (an exit an earlier tick decided outranks every other fact; its
+    only action is to resume it, never a fresh classification), then a fleet-claimed
     withdrawn item first (withdrawn in flight: closure wins over the fleet's own
     parks, and the claim is relinquished),
     then already-decided board tags (escalated / decision parks are terminal),
@@ -376,9 +378,7 @@ class LifecycleEngine:
     await PR, stopping a sandbox still running on a hand-closed item),
     then the in-flight classification (the completion triple, the failure edges,
     liveness), then the queued bucket (out of scope, then a withdrawn
-    predecessor, then claimable vs. blocked). An orthogonal failed-teardown leak is appended to
-    whatever the primary lifecycle decision was, since a leak never blocks the
-    increment's board lifecycle (ADR-0002 decision 6).
+    predecessor, then claimable vs. blocked).
 
     This engine folds the legacy ``is_parked`` / ``is_failed_park`` predicates
     (now retired, ADR-0002 decision 3) into its fact-derivation
@@ -392,20 +392,17 @@ class LifecycleEngine:
     def decide(self, facts: LifecycleFacts) -> LifecycleDecision:
         """Return the increment's derived state and the orchestrator intents to run.
 
-        Total over the fact space (no input raises). The orthogonal teardown
-        leak is layered on top of the primary lifecycle decision so a leak is
-        swept without blocking the increment's lifecycle.
+        Total over the fact space (no input raises). A pending exit is checked
+        above every other guard: without it, the tick after a failed teardown
+        would re-classify an Attempt whose container is gone and land it in
+        PROVISIONING (Juval, N50).
         """
-        primary: LifecycleDecision = self._classify(facts)
-        if facts.teardown_failed:
-            return LifecycleDecision(
-                state=primary.state,
-                actions=(*primary.actions, SweepLeak()),
-            )
-        return primary
+        if facts.pending_exit:
+            return LifecycleDecision(state=State.PENDING_EXIT, actions=(ResumeExit(),))
+        return self._classify(facts)
 
     def _classify(self, facts: LifecycleFacts) -> LifecycleDecision:  # noqa: PLR0911 - guard ladder
-        """Derive the primary state + actions, ignoring the orthogonal leak sweep."""
+        """Derive the state + actions of an Increment with no pending exit."""
         # 0. Closure wins over the fleet's own parks: a fleet-claimed item someone
         #    else withdrew (a human, or withdraw_increment racing a claim, N10) is
         #    relinquished. Above the tag guards, so a decision park the human
@@ -543,18 +540,14 @@ class LifecycleEngine:
         return self._retry_or_escalate(facts, FailureEdge.AGENT_CRASH)
 
     def _timeout(self, facts: LifecycleFacts) -> LifecycleDecision:
-        """Stop a hung-but-alive container, then retry-or-escalate the timeout.
+        """Retry-or-escalate a hung-but-alive container on the timeout edge.
 
-        The state is :attr:`~squadra.domain.State.AGENT_TIMEOUT`; the actions
-        stop the container first, then carry the same retry/escalate decision the
-        timeout edge resolves to (so the orchestrator both reclaims the resources
-        and advances the attempt budget in one tick).
+        The state is :attr:`~squadra.domain.State.AGENT_TIMEOUT`. No separate
+        stop: the exit's own teardown is the only one (Juval, N50), so a
+        teardown that fails leaves the exit pending, to be resumed.
         """
         followup: LifecycleDecision = self._retry_or_escalate(facts, FailureEdge.AGENT_TIMEOUT)
-        return LifecycleDecision(
-            state=State.AGENT_TIMEOUT,
-            actions=(StopContainer(), *followup.actions),
-        )
+        return LifecycleDecision(state=State.AGENT_TIMEOUT, actions=followup.actions)
 
     def _retry_or_escalate(self, facts: LifecycleFacts, edge: FailureEdge) -> LifecycleDecision:
         """Resolve a retryable failure edge against the attempt budget.
@@ -562,14 +555,16 @@ class LifecycleEngine:
         Attempt accounting is expressed *as transitions*, not side-channel
         bookkeeping: the just-failed ``attempt`` is retried while
         ``attempt < max_attempts`` (the next claim runs ``attempt + 1``);
-        on exhaustion (``attempt >= max_attempts``) the increment escalates with the
-        ``attempt + 1`` it would have reached, mirroring the legacy reap pass.
+        on exhaustion (``attempt >= max_attempts``) the increment escalates naming
+        the Attempt that ended, n, never n + 1 (N47).
         """
         if facts.attempt >= facts.max_attempts:
             return LifecycleDecision(
                 state=State.ESCALATED,
                 actions=(
-                    EscalateExhausted(edge=edge, attempt=facts.attempt + 1, cap=facts.max_attempts),
+                    EscalateExhausted(
+                        edge=edge, attempt=facts.attempt, attempt_budget=facts.max_attempts
+                    ),
                 ),
             )
         return LifecycleDecision(

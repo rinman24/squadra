@@ -235,8 +235,13 @@ def test_exhausted_attempt_escalates_to_fleet_failed(
     assert any(isinstance(event, Escalated) for event in fake_board.comments[41])
 
 
-def test_a_failed_teardown_or_removal_is_logged_not_lost(
+def _pending_exit_file(fleet_root: Path, item_id: int) -> Path:
+    return fleet_root / str(item_id) / "pending-exit.json"
+
+
+def test_a_teardown_that_fails_once_leaves_the_exit_pending_and_the_next_tick_resumes(
     fleet_root: Path,
+    fake_board: FakeBoard,
     fake_sandbox: FakeSandbox,
     fake_cleanup: FakeCleanup,
     make_issue: Callable[..., FakeIssue],
@@ -245,20 +250,74 @@ def test_a_failed_teardown_or_removal_is_logged_not_lost(
     make_config: Callable[..., SquadraConfig],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # Findings 3 and 4, until SQ7g2 makes the exit resumable (N45).
+    # Juval's fail-once test (N50): each step runs only after the one before it
+    # worked, and the ending is written last.
     make_issue(41, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
     write(make_status(phase="tdd", last_heartbeat=_now()), fleet_root)
     fake_sandbox.seed(_project(41), SandboxExited(exit_code=1))
     fake_sandbox.fail_teardown.add(_project(41))
     config: SquadraConfig = make_config()
     workspace: Path = config.workspace_dir / "feat+increment-41-example"
+
+    assert run_tick(make_seams(), config) == 0
+    out: str = capsys.readouterr().out
+    assert f"teardown: compose down -v failed for #41 ({_project(41)})" in out
+    assert "exit: #41 Attempt 1 stopped at tear-down" in out
+    assert _pending_exit_file(fleet_root, 41).is_file()  # the exit survives the tick
+    assert fake_cleanup.removed_workspaces == []  # nothing after the failed step
+    assert "fleet:claimed" in fake_board.issues[41].tags  # still claimed
+    assert fake_board.comments.get(41, []) == []  # no ending yet
+    assert fake_board.item_state(41) == Lifecycle.ACTIVE
+
+    fake_sandbox.fail_teardown.clear()
+    assert run_tick(make_seams(), config) == 0
+    out = capsys.readouterr().out
+    assert "states={41: 'pending-exit'}" in out
+    assert fake_sandbox.teardowns == [_project(41), _project(41)]
+    assert fake_cleanup.removed_workspaces == [workspace]
+    assert not _pending_exit_file(fleet_root, 41).exists()
+    assert (fleet_root / "41" / "exit-1.json").is_file()
+    assert fake_board.item_state(41) == Lifecycle.QUEUED
+    comments = fake_board.comments[41]
+    assert len(comments) == 1
+    assert isinstance(comments[0], Reaped)
+    assert comments[0].attempt == 1  # the pending exit's n, not a recomputed one
+
+
+def test_a_removal_that_fails_once_is_resumed_from_the_removal(
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    fake_cleanup: FakeCleanup,
+    fake_workspace: FakeWorkspace,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    make_issue(41, state=Lifecycle.ACTIVE, tags=["fleet:claimed"])
+    write(make_status(phase="tdd", last_heartbeat=_now()), fleet_root)
+    fake_sandbox.seed(_project(41), SandboxExited(exit_code=1))
+    config: SquadraConfig = make_config()
+    workspace: Path = config.workspace_dir / "feat+increment-41-example"
     fake_cleanup.fail_workspaces.add(workspace)
 
     assert run_tick(make_seams(), config) == 0
-
     out: str = capsys.readouterr().out
-    assert f"teardown: compose down -v failed for #41 ({_project(41)})" in out
     assert f"cleanup: could not remove #41's workspace {workspace}; left on disk" in out
+    assert _pending_exit_file(fleet_root, 41).is_file()
+    assert fake_board.comments.get(41, []) == []
+    imports_after_tick_1: int = len(fake_workspace.imported)
+
+    fake_cleanup.fail_workspaces.clear()
+    assert run_tick(make_seams(), config) == 0
+    # Resumed at the removal: no second teardown, no second import.
+    assert fake_sandbox.teardowns == [_project(41)]
+    assert len(fake_workspace.imported) == imports_after_tick_1
+    assert fake_cleanup.removed_workspaces == [workspace, workspace]
+    assert not _pending_exit_file(fleet_root, 41).exists()
+    assert [type(event) for event in fake_board.comments[41]] == [Reaped]
 
 
 def test_deliberate_park_is_never_reaped(
@@ -438,7 +497,9 @@ def test_no_recorded_base_commit_reads_as_no_commits(
     )
     assert run_tick(seams, make_config()) == 0
     assert asked == []
-    assert [(item, attempt) for item, attempt, _, _ in fake_workspace.imported] == [(41, 1)]
+    # The gather imports to count the commits; the exit imports again (it only
+    # adds, so the same bundle keeps the same tip).
+    assert {(item, attempt) for item, attempt, _, _ in fake_workspace.imported} == {(41, 1)}
     assert "fleet:awaiting-pr-approval" not in fake_board.issues[41].tags
 
 

@@ -17,9 +17,10 @@ from a concrete board's native semantics at the boundary:
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Literal
+import re
+from typing import Literal, cast
 
 from squadra.constants import (
     DEFAULT_TAG_PREFIX,
@@ -177,6 +178,297 @@ class Increment:
     in_claim_scope: bool
 
 
+class FailureEdge(Enum):
+    """A classified failure of a contained run, each with a distinct policy.
+
+    The classification is the security-sensitive heart of the FSM (ADR-0002
+    decision 6 / plan §7). Three edges are *transient* and retry under the
+    attempt budget; one is a *security signal* that escalates immediately:
+
+    - :attr:`BUILD_FAILED` — the sandbox image build failed (often transient: a
+      cold pull or a flaky registry). Retry under ``max_attempts``.
+    - :attr:`AGENT_CRASH` — the container exited non-zero, or exited zero without
+      a present-and-valid manifest (crashed, OOM, or died mid-write). Retry under
+      ``max_attempts``.
+    - :attr:`AGENT_TIMEOUT` — the container is alive but its heartbeat is stale; a
+      hung run. Torn down by the exit, then retried under ``max_attempts``.
+    - :attr:`EGRESS_DENIED` — the egress proxy refused a ``CONNECT`` to a
+      non-allowlisted host. A security signal, likely deterministic — **escalate
+      immediately**; never retried. The denied host is logged, never put on the
+      board: the agent chose it.
+    """
+
+    BUILD_FAILED = "build-failed"
+    AGENT_CRASH = "agent-crash"
+    AGENT_TIMEOUT = "agent-timeout"
+    EGRESS_DENIED = "egress-denied"
+
+
+# Failure edges that retry under the attempt budget (escalate only on exhaustion)
+# vs. the edge that escalates on first sight. A teardown that fails is not an
+# edge: the exit stays pending and resumes next tick (SQ7g2b).
+RETRYABLE_FAILURE_EDGES: tuple[FailureEdge, ...] = (
+    FailureEdge.BUILD_FAILED,
+    FailureEdge.AGENT_CRASH,
+    FailureEdge.AGENT_TIMEOUT,
+)
+IMMEDIATE_ESCALATION_EDGES: tuple[FailureEdge, ...] = (FailureEdge.EGRESS_DENIED,)
+
+
+# --- what an Attempt's exit kept, and why (SQ7g2a's import, SQ7g2b's endings) ---
+
+_FULL_SHA: re.Pattern[str] = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+@dataclass(frozen=True, slots=True)
+class QuarantinedTip:
+    """An Attempt's commits, kept: the tip its import wrote to its quarantine ref.
+
+    A Whole Value: ``attempt`` is the Attempt's number, ``ref`` its quarantine ref
+    in ``FLEET_HOME`` (built by :func:`squadra.workspace.quarantine_ref`, never by
+    hand) and ``sha`` the full object name the ref held when the import read it
+    back. Kept is not verified: whether these are the Attempt's commits is
+    decided from the recorded base commit
+    (:func:`squadra.engines.verify_quarantined_tip`).
+    """
+
+    attempt: int
+    ref: str
+    sha: str
+
+    def __post_init__(self) -> None:
+        """Refuse anything but a full, lowercase object name."""
+        if _FULL_SHA.fullmatch(self.sha) is None:
+            raise ValueError(f"a quarantined tip is a full object name, got {self.sha!r}")
+
+
+class NoCommitsCause(StrEnum):
+    """Why an Attempt kept no commits: a closed set of host-written phrases.
+
+    A ``cause``, not a ``reason``: each value is fixed text the host writes, so
+    nothing the agent controls ever reaches the board through it (Eric, N50).
+    ``NO_BUNDLE``'s phrase is N43's search string for the in-run checkpoint's
+    trigger; it is never reworded.
+    """
+
+    NO_BUNDLE = "no bundle handed over"
+    BUNDLE_REFUSED = "bundle refused: not a regular file the host could open"
+    BUNDLE_TOO_LARGE = "bundle too large: over the size cap"
+    IMPORT_REFUSED = "import refused: running as root"
+    IMPORT_FAILED = "import failed: the bundle could not be fetched"
+
+
+@dataclass(frozen=True, slots=True)
+class NoCommitsKept:
+    """An Attempt's import kept no commits, for a ``cause`` the host names."""
+
+    cause: NoCommitsCause
+
+
+# What an Attempt's import kept: the quarantined tip, or no commits and why.
+# Every ending an Attempt reaches (Reaped, Relinquished, Escalated) requires one,
+# so a record written where no Attempt ran has nothing to pass (Juval, N50).
+CommitsKept = QuarantinedTip | NoCommitsKept
+
+
+def commits_clause(kept: CommitsKept) -> str:
+    """Word what an Attempt kept, in plain text: the commits clause.
+
+    The import's log line and ``last_error`` state it in these words; the board
+    dialects render the same clause with their own markup for the ref (Eric,
+    ``2026-12-14-eric-sq7g2-names-and-texts``).
+    """
+    if isinstance(kept, NoCommitsKept):
+        return f"no commits kept: {kept.cause}"
+    return f"commits kept in quarantine ref {kept.ref}"
+
+
+def commits_kept_as_json(kept: CommitsKept) -> dict[str, object]:
+    """Return what an Attempt kept as structured JSON data, never the rendered clause.
+
+    A quarantined tip's attempt, ref and sha, or no commits kept with its cause
+    as the enum's value, so the phrase stays greppable in the record (Juval,
+    ``2026-12-17-juval-sq7g2b-exit-record``).
+    """
+    if isinstance(kept, NoCommitsKept):
+        return {"kept": False, "cause": kept.cause.value}
+    return {"kept": True, "attempt": kept.attempt, "ref": kept.ref, "sha": kept.sha}
+
+
+def commits_kept_from_json(data: object) -> CommitsKept:
+    """Parse :func:`commits_kept_as_json`'s output back; raise ``ValueError`` on anything else."""
+    if not isinstance(data, dict):
+        raise ValueError("commits kept: not an object")
+    fields: dict[str, object] = {str(k): v for k, v in cast(dict[object, object], data).items()}
+    kept: object = fields.get("kept")
+    if kept is False:
+        cause: object = fields.get("cause")
+        if not isinstance(cause, str):
+            raise ValueError("commits kept: no cause")
+        return NoCommitsKept(NoCommitsCause(cause))
+    if kept is True:
+        attempt: object = fields.get("attempt")
+        ref: object = fields.get("ref")
+        sha: object = fields.get("sha")
+        if type(attempt) is not int or not isinstance(ref, str) or not isinstance(sha, str):
+            raise ValueError("commits kept: a quarantined tip needs attempt, ref and sha")
+        return QuarantinedTip(attempt=attempt, ref=ref, sha=sha)
+    raise ValueError("commits kept: 'kept' is neither true nor false")
+
+
+def evidence_of(edge: FailureEdge) -> str:
+    """Word what happened to an Attempt on ``edge``, following "Attempt n".
+
+    One wording per edge, shared by both board dialects and ``last_error``
+    (Eric, N50). ``AGENT_CRASH`` covers a non-zero exit, a missing or invalid
+    manifest and no commits alike.
+    """
+    match edge:
+        case FailureEdge.BUILD_FAILED:
+            return "failed to build its sandbox image"
+        case FailureEdge.AGENT_CRASH:
+            return "exited without completing"
+        case FailureEdge.AGENT_TIMEOUT:
+            return "timed out (its heartbeat went stale)"
+        case FailureEdge.EGRESS_DENIED:
+            return "was denied egress"
+
+
+class Ending(Enum):
+    """How a claim ends: N47's closed set of five, and nothing else.
+
+    The pending exit stores the one an exit decided, and :func:`squadra.supervisor`'s
+    ``_end_claim`` writes it last; SQ14's ``end_claim(…, ending)`` takes the
+    same type. Reaped and Escalated are charged to the attempt budget;
+    Finalized, Relinquished and Rehosted are not. A declined claim
+    (:class:`AttemptBudgetExhausted`) and a rolled-back claim are not endings.
+    """
+
+    FINALIZED = "finalized"
+    REAPED = "reaped"
+    ESCALATED = "escalated"
+    RELINQUISHED = "relinquished"
+    REHOSTED = "rehosted"
+
+
+class ExitStep(Enum):
+    """One step of an Attempt's exit, named for the seam it calls, in order.
+
+    Each runs only after the one before it worked; the pending exit records
+    each completed step, so a resumed exit starts at the first incomplete one.
+    """
+
+    TEAR_DOWN = "tear-down"
+    IMPORT_COMMITS = "import-commits"
+    WRITE_EXIT_RECORD = "write-exit-record"
+    REMOVE_WORKSPACE = "remove-workspace"
+
+
+# Endings an exit writes in this unit. Finalized has its own path (finalize) and
+# Rehosted is SQ14's, so a pending exit naming either is refused, not resumed.
+EXIT_ENDINGS: tuple[Ending, ...] = (Ending.REAPED, Ending.ESCALATED, Ending.RELINQUISHED)
+
+
+class PendingExitError(ValueError):
+    """A pending exit on disk that the tick can't read: its Increment is set aside."""
+
+
+@dataclass(frozen=True, slots=True)
+class PendingExit:
+    """An exit decided and not yet finished: ``fleet_root/<item>/pending-exit.json``.
+
+    It stores the decision, not a flag (Juval, N50): the ending as decided,
+    Attempt n, the failure edge (``None`` for Relinquished), the attempt budget
+    at the decision, each :class:`ExitStep` already done, and what the import
+    kept once it ran. A resume replays it from the first step not in
+    ``completed``, with this n, never a recomputed one, and writes this ending
+    even if the board changed meanwhile. It holds no path: the workspace to
+    remove is recomputed from ``workspace_dir`` and the branch. It holds nothing
+    the agent wrote. The file exists exactly while the exit is pending.
+    """
+
+    ending: Ending
+    attempt: int
+    edge: FailureEdge | None
+    attempt_budget: int
+    completed: tuple[ExitStep, ...] = ()
+    commits_kept: CommitsKept | None = None
+
+
+def pending_exit_as_json(pending: PendingExit) -> dict[str, object]:
+    """Return a pending exit as the JSON data its file holds."""
+    return {
+        "ending": pending.ending.value,
+        "attempt": pending.attempt,
+        "edge": pending.edge.value if pending.edge is not None else None,
+        "attempt_budget": pending.attempt_budget,
+        "completed": [step.value for step in pending.completed],
+        "commits_kept": (
+            commits_kept_as_json(pending.commits_kept) if pending.commits_kept is not None else None
+        ),
+    }
+
+
+def pending_exit_from_json(data: object) -> PendingExit:
+    """Parse a pending exit's JSON data; raise :class:`PendingExitError` on anything else.
+
+    Strict: unknown or missing keys, an ending this unit doesn't write, a step
+    out of order and an import result without its step are all refused, so a
+    resume never acts on a record it can't fully account for.
+    """
+    try:
+        return _pending_exit_from_json(data)
+    except (ValueError, TypeError) as exc:
+        raise PendingExitError(str(exc)) from exc
+
+
+_PENDING_EXIT_KEYS: frozenset[str] = frozenset(
+    {"ending", "attempt", "edge", "attempt_budget", "completed", "commits_kept"}
+)
+
+
+def _pending_exit_from_json(data: object) -> PendingExit:
+    """Parse without wrapping errors (see :func:`pending_exit_from_json`)."""
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    fields: dict[str, object] = {str(k): v for k, v in cast(dict[object, object], data).items()}
+    if frozenset(fields) != _PENDING_EXIT_KEYS:
+        raise ValueError(f"keys {sorted(fields)} are not {sorted(_PENDING_EXIT_KEYS)}")
+    ending: Ending = Ending(fields["ending"])
+    if ending not in EXIT_ENDINGS:
+        raise ValueError(f"an exit never writes the ending {ending.value!r}")
+    attempt: object = fields["attempt"]
+    budget: object = fields["attempt_budget"]
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("attempt is not a positive integer")
+    if type(budget) is not int or budget < 1:
+        raise ValueError("attempt_budget is not a positive integer")
+    raw_edge: object = fields["edge"]
+    edge: FailureEdge | None = None if raw_edge is None else FailureEdge(raw_edge)
+    if (edge is None) != (ending is Ending.RELINQUISHED):
+        raise ValueError("an edge is required exactly when the ending is not relinquished")
+    raw_steps: object = fields["completed"]
+    if not isinstance(raw_steps, list):
+        raise ValueError("completed is not a list")
+    completed: tuple[ExitStep, ...] = tuple(
+        ExitStep(step) for step in cast(list[object], raw_steps)
+    )
+    if completed != tuple(ExitStep)[: len(completed)]:
+        raise ValueError("completed steps are not a prefix of the exit's steps")
+    raw_kept: object = fields["commits_kept"]
+    kept: CommitsKept | None = None if raw_kept is None else commits_kept_from_json(raw_kept)
+    if (kept is not None) != (ExitStep.IMPORT_COMMITS in completed):
+        raise ValueError("commits_kept is present exactly when the import step is done")
+    return PendingExit(
+        ending=ending,
+        attempt=attempt,
+        edge=edge,
+        attempt_budget=budget,
+        completed=completed,
+        commits_kept=kept,
+    )
+
+
 # --- structured comment events (the adapter renders these to native markup) ---
 
 
@@ -206,31 +498,83 @@ class Finalized:
 
 @dataclass(frozen=True, slots=True)
 class Reaped:
-    """A stale, dead runner was requeued for retry."""
+    """Attempt ``attempt`` ended Reaped: it failed on ``edge`` and the item was requeued.
 
-    evidence: str
+    Charged to the attempt budget. ``edge`` is the model fact; the renderer words
+    it through :func:`evidence_of`.
+    """
+
     attempt: int
+    edge: FailureEdge
+    commits_kept: CommitsKept
 
 
 @dataclass(frozen=True, slots=True)
 class Relinquished:
-    """The fleet relinquished an increment withdrawn in flight; its branch and any PR stay."""
+    """Attempt ``attempt`` ended Relinquished: withdrawn in flight; its branch and any PR stay.
+
+    Not charged to the attempt budget.
+    """
 
     attempt: int
     branch: str
+    commits_kept: CommitsKept
+
+
+class EscalationCause(StrEnum):
+    """Why an Attempt was escalated: a closed set, derived from its failure edge."""
+
+    ATTEMPT_BUDGET_EXHAUSTED = "attempt budget exhausted"
+    EGRESS_DENIED = "egress denied"
 
 
 @dataclass(frozen=True, slots=True)
 class Escalated:
-    """An increment exhausted its retry budget and was escalated to the failed tag."""
+    """Attempt ``attempt`` ended Escalated: tagged failed for a human, never retried.
+
+    Charged to the attempt budget. Its cause is derived from ``edge``, never
+    stored beside it (Eric, N50): a retryable edge escalates only once the
+    attempt budget is exhausted, and an immediate edge (egress denied) on first
+    sight. ``attempt_budget`` is the budget as the exit decided it, so a config
+    change between ticks can't alter the text.
+    """
 
     attempt: int
-    cap: int
+    edge: FailureEdge
+    attempt_budget: int
+    commits_kept: CommitsKept
+
+    @property
+    def cause(self) -> EscalationCause:
+        """The escalation's cause, derived from ``edge``, as the headword and ``last_error`` name it.
+
+        An exhaustive match, so a new edge fails pyright until its cause is worded.
+        """
+        match self.edge:
+            case FailureEdge.BUILD_FAILED | FailureEdge.AGENT_CRASH | FailureEdge.AGENT_TIMEOUT:
+                return EscalationCause.ATTEMPT_BUDGET_EXHAUSTED
+            case FailureEdge.EGRESS_DENIED:
+                return EscalationCause.EGRESS_DENIED
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptBudgetExhausted:
+    """The fleet declined a claim: ``charged`` Attempts have used the attempt budget.
+
+    Not an ending and not an Attempt (N47): no Attempt started, so it names
+    none and carries no commits. ``charged`` is the number of Attempts charged
+    to the attempt budget (until SQ14, the status file's attempt number).
+    """
+
+    charged: int
+    attempt_budget: int
 
 
 # The closed set of discussion events core emits. The adapter pattern-matches
 # this union to render native markup — a cleaner surface than inline f-strings.
-CommentEvent = Claimed | RolledBack | Finalized | Reaped | Relinquished | Escalated
+CommentEvent = (
+    Claimed | RolledBack | Finalized | Reaped | Relinquished | Escalated | AttemptBudgetExhausted
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,10 +695,9 @@ class State(Enum):
     - :attr:`AGENT_DECISION` — exited 0 with a valid ``needs-decision`` manifest:
       push the WIP, open no PR, tag needs-decision (a dependency-change park).
     - :attr:`AGENT_FAILED` — a retry-eligible failure edge fired (build-failed,
-      agent-crash, or a stopped timed-out container) with retries remaining.
+      agent-crash, or a timed-out container) within the attempt budget.
     - :attr:`AGENT_TIMEOUT` — the container is still alive but its heartbeat is
-      stale; the agent is stopped (``docker stop``) before being treated as
-      failed.
+      stale; the exit's teardown is the only one, then it is treated as failed.
     - :attr:`AWAITING_PR` — the increment handed off and now waits for its PR to
       complete (a deliberate park, never reaped).
     - :attr:`FINALIZING` — the increment's PR has completed; deterministic cleanup
@@ -368,10 +711,15 @@ class State(Enum):
       relinquishes the claim and writes no lifecycle state. Reported for one
       tick: once the claim is dropped the item is not gathered, and reads
       :attr:`WITHDRAWN` (ADR-0004 decision 1).
-    - :attr:`ESCALATED` — terminal: retries exhausted, or an immediate-escalation
+    - :attr:`ESCALATED` — terminal: the attempt budget exhausted, or an immediate-escalation
       edge (egress-denied) fired; tagged failed for a human.
     - :attr:`PARKED_DECISION` — terminal-for-the-fleet: parked awaiting a human
       decision (the ``needs-decision`` park persisted on the board).
+    - :attr:`PENDING_EXIT` — an exit decided on an earlier tick has not finished:
+      its pending exit is on disk. The item stays claimed and counts against the
+      runner cap; the only action is :class:`ResumeExit`, from the exit's first
+      incomplete step. Never reported on the tick that decides an exit, which
+      reports the state that decided it.
     """
 
     BLOCKED = "blocked"
@@ -391,47 +739,7 @@ class State(Enum):
     WITHDRAWN_IN_FLIGHT = "withdrawn-in-flight"
     ESCALATED = "escalated"
     PARKED_DECISION = "parked-decision"
-
-
-class FailureEdge(Enum):
-    """A classified failure of a contained run, each with a distinct policy.
-
-    The classification is the security-sensitive heart of the FSM (ADR-0002
-    decision 6 / plan §7). Three edges are *transient* and retry under the
-    attempt budget; one is a *security signal* that escalates immediately; one is
-    *orthogonal* and never blocks the increment's board lifecycle:
-
-    - :attr:`BUILD_FAILED` — the sandbox image build failed (often transient: a
-      cold pull or a flaky registry). Retry under ``max_attempts``.
-    - :attr:`AGENT_CRASH` — the container exited non-zero, or exited zero without
-      a present-and-valid manifest (crashed, OOM, or died mid-write). Retry under
-      ``max_attempts``.
-    - :attr:`AGENT_TIMEOUT` — the container is alive but its heartbeat is stale; a
-      hung run. Stopped, then retried under ``max_attempts``.
-    - :attr:`EGRESS_DENIED` — the egress proxy refused a ``CONNECT`` to a
-      non-allowlisted host. A security signal, likely deterministic — **escalate
-      immediately**, naming the denied host; never retried.
-    - :attr:`TEARDOWN_FAILED` — ``compose down -v`` left resources behind. An
-      orthogonal leak, swept (retried) on later ticks and alerted if persistent;
-      it never blocks the increment's board lifecycle.
-    """
-
-    BUILD_FAILED = "build-failed"
-    AGENT_CRASH = "agent-crash"
-    AGENT_TIMEOUT = "agent-timeout"
-    EGRESS_DENIED = "egress-denied"
-    TEARDOWN_FAILED = "teardown-failed"
-
-
-# Failure edges that retry under the attempt budget (escalate only on exhaustion)
-# vs. the edge that escalates on first sight. ``TEARDOWN_FAILED`` is in neither —
-# it is orthogonal to the increment lifecycle and handled as a non-blocking sweep.
-RETRYABLE_FAILURE_EDGES: tuple[FailureEdge, ...] = (
-    FailureEdge.BUILD_FAILED,
-    FailureEdge.AGENT_CRASH,
-    FailureEdge.AGENT_TIMEOUT,
-)
-IMMEDIATE_ESCALATION_EDGES: tuple[FailureEdge, ...] = (FailureEdge.EGRESS_DENIED,)
+    PENDING_EXIT = "pending-exit"
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,9 +779,12 @@ class LifecycleFacts:  # noqa: PLR0902 - a fact projection is intentionally wide
       its recorded base commit and ``base_commit..tip`` holds at least one commit,
       counted in ``FLEET_HOME`` (the substance half of the completion triple).
     - ``completed_pr_url`` — the increment branch's completed-PR url, or ``None``.
-    - ``build_failed`` / ``egress_denied_host`` / ``teardown_failed`` — the
-      classified failure inputs: an image build that failed, the host named in an
-      egress-proxy denial (``None`` when none), and a teardown that left a leak.
+    - ``build_failed`` / ``egress_denied_host`` — the classified failure inputs:
+      an image build that failed, and the host named in an egress-proxy denial
+      (``None`` when none).
+    - ``pending_exit`` — an exit was decided on an earlier tick and has not
+      finished (its pending exit is on disk). It outranks every other fact: the
+      only action is to resume that exit.
     - ``attempt`` / ``max_attempts`` — the attempt-budget bookkeeping the engine
       reads to decide retry-vs-escalate on exhaustion.
     """
@@ -508,7 +819,8 @@ class LifecycleFacts:  # noqa: PLR0902 - a fact projection is intentionally wide
     # failure inputs
     build_failed: bool
     egress_denied_host: str | None
-    teardown_failed: bool
+    # a decided exit not yet finished
+    pending_exit: bool
     # attempt accounting
     attempt: int
     max_attempts: int
@@ -566,11 +878,14 @@ class RetryIncrement:
 
 @dataclass(frozen=True, slots=True)
 class EscalateExhausted:
-    """Escalate: the attempt budget is exhausted; tag failed for a human."""
+    """Escalate: Attempt ``attempt`` failed and the attempt budget is exhausted.
+
+    ``attempt`` is the Attempt that ended, n, never n + 1 (N47).
+    """
 
     edge: FailureEdge
     attempt: int
-    cap: int
+    attempt_budget: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,8 +896,8 @@ class EscalateEgressDenied:
 
 
 @dataclass(frozen=True, slots=True)
-class SweepLeak:
-    """Non-blocking leak sweep for a failed teardown (retried on later ticks)."""
+class ResumeExit:
+    """Resume the exit an earlier tick decided, from its first incomplete step."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -620,7 +935,7 @@ LifecycleAction = (
     | RetryIncrement
     | EscalateExhausted
     | EscalateEgressDenied
-    | SweepLeak
+    | ResumeExit
     | FinalizeCleanup
     | RelinquishClaim
     | NoAction
@@ -631,11 +946,8 @@ LifecycleAction = (
 class LifecycleDecision:
     """The engine's verdict for one increment this tick: a state and its actions.
 
-    ``actions`` is ordered — the orchestrator executes them in sequence (e.g. a
-    timed-out increment yields ``(StopContainer, RetryIncrement|EscalateExhausted)``, and
-    a leaked teardown appends a :class:`SweepLeak` to whatever the primary
-    lifecycle decision was). It is never empty: a state with nothing to do emits
-    a single :class:`NoAction`.
+    ``actions`` is ordered — the orchestrator executes them in sequence. It is
+    never empty: a state with nothing to do emits a single :class:`NoAction`.
     """
 
     state: State

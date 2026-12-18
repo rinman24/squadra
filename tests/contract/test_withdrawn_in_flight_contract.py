@@ -177,10 +177,10 @@ def test_closed_between_ticks_is_relinquished_once_and_never_written(
     assert "relinquished" in shape.comments()[0]
     assert BRANCH in shape.comments()[0]
     status: FleetStatus | None = load_or_none(ITEM, fleet.config.fleet_root)
-    assert status is not None  # kept: its attempt count holds the retry cap on a reopen
+    assert status is not None  # kept: its attempt count holds the attempt budget on a reopen
     assert (status.attempt, status.phase, status.parked_state) == (ATTEMPT, "parked", "withdrawn")
     assert _states(out) == f"{{{ITEM}: 'withdrawn-in-flight'}}"
-    assert f"relinquish: #{ITEM} withdrawn in flight (attempt {ATTEMPT})" in out
+    assert f"exit: #{ITEM} relinquished: Attempt {ATTEMPT} withdrawn in flight; " in out
     assert fleet.cleanup.deleted_quarantines == []  # finalize's, gated on a merge
 
     # Tick 2: no write of any kind, and the item is no longer gathered.

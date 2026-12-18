@@ -212,7 +212,7 @@ class AdoShapedFakeBoard:
 
     def add_comment(self, item_id: int, event: CommentEvent) -> None:
         """Render ``event`` to ADO HTML and record it."""
-        html: str = render_ado_html(event, self._tags)
+        html: str = render_ado_html(event, self._tags, item_id)
         self.comments.setdefault(item_id, []).append(html)
 
     def validate_config(self) -> None:
@@ -469,7 +469,7 @@ class GitHubShapedFakeBoard:
 
     def add_comment(self, item_id: int, event: CommentEvent) -> None:
         """Render ``event`` to Markdown and record it."""
-        markdown: str = render_github_markdown(event, self._tags)
+        markdown: str = render_github_markdown(event, self._tags, item_id)
         self.comments.setdefault(item_id, []).append(markdown)
 
     def validate_config(self) -> None:
