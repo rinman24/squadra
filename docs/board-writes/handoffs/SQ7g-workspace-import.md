@@ -553,9 +553,13 @@ board tests.
   (4) Write the ending through `_end_claim` (today tags, state and comment;
   SQ14 swaps its body for the adapter verb), then delete the pending exit.
   Board writes come after removal, because the texts state what the steps
-  did. The stored ending is written as decided, even if the board changed
-  meanwhile; a refused write is reported per item (N25). While an exit is
-  pending, the item stays claimed and counts against the runner cap.
+  did. The stored ending (its kind, n, commits and charge) is written as
+  decided, even if the board changed meanwhile. Its requeue is a
+  model-gated transition from the item's bucket now: written only from
+  ACTIVE or QUEUED, and otherwise refused and reported per item (N25), on
+  every adapter, with no Reaped comment (Juval, N57). While an exit is
+  pending, the item stays the fleet's (claimed, or with its pending-exit
+  file) and counts against the runner cap.
 - **The pending exit** (`pending-exit.json` in `fleet_root/<item>/`,
   `PendingExit`) stores the ending (`Ending`), n, the edge, `attempt_budget`,
   each completed `ExitStep` and the import's result. A resume starts at the

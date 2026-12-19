@@ -2682,6 +2682,47 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
     under the resumable exit. (3) Nothing removes `fleet_root/<item>/` when an
     Increment finalizes, so exit records accumulate per item, as `status.json`
     does; fine at today's volume, for SQ18's uninstall section to mention.
+  - **Review fixes** (`/code-review high` of PR #98, three findings; Juval,
+    board-knowledge `sessions/2026-12-19-juval-pr98-review-findings.md`; Rich,
+    2026-12-19: "Adopt as written"). All three were introduced by #98 and are
+    fixed in it.
+    1. *A resumed Reaped exit requeued an item withdrawn or delivered by hand
+       meanwhile* (ADO writes without a check; GitHub refuses). The ending stays
+       as decided; its requeue is a model-gated transition,
+       `engines.requeue_refusal(current)`: written only from ACTIVE or QUEUED,
+       refused for DONE ("delivered by hand", which `check_transition` allows)
+       and WITHDRAWN (its wording is `check_transition`'s). A refusal is
+       reported per item as N25, on every adapter, with no Reaped comment.
+       Rejected: ending it Relinquished (false on DONE, and turns a charged
+       ending into an uncharged one); making `AzCliAdo` refuse (a model rule in
+       the board, and N49 froze the ADO adapter). Escalated and Relinquished
+       write no state and need nothing. The pending exit stays first in
+       `decide`.
+    2. *An unclaimed item with a pending exit skipped `workspace_record_refusal`.*
+       One predicate, `_still_the_fleets` (claimed, or a pending-exit file),
+       decides both the gather's WITHDRAWN filter and the guard's trigger. Not
+       gathering such items was rejected: it would strand their pending exits
+       and running containers.
+    3. *A refused item with a pending exit didn't count against the runner
+       cap.* One predicate, `_may_be_up` (ACTIVE and claimed, or a pending-exit
+       file, readable or not), now backs both `_is_inflight` and
+       `_held_inflight`, so a refusal never changes the count.
+    - Found while testing 2, older than #98 and fixed here: a NUL in a status
+      file's branch or workspace raised from `Path.resolve()` before the guard
+      saw it, ending the tick for every Increment. `_refusal_for` now refuses it
+      per item first.
+    - Tests: the three-board-shape contract test (ending × bucket × ado, gh,
+      file; tick 3 never claims an item left DONE or WITHDRAWN), the
+      `requeue_refusal` table, the guard over bucket × claimed × five bad
+      branches with a sentinel, and the cap over bucket × claimed × readable.
+      Each was checked against a mutation of its fix.
+    - Residuals, not fixed: (a) on ADO a close landing between the gather and
+      `_end_claim`'s write still goes through (no conditional write, N10; not
+      new). (b) A refused, claimed DONE item with a running sandbox never gets
+      its `StopContainer` and isn't counted against the cap (from N45, ACTIVE
+      only; not new). (c) A requeue-refused variant of the Reaped text, so the
+      board says what was kept, is Eric's wording and SQ14's; until then the
+      commits clause is in `exit-<n>.json`, `last_error` and the log.
 
 ## Session log
 
@@ -2750,3 +2791,4 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
 | Handoff (SQ12) | 2026-12-16 | — | At Rich's request, after PR #95 merged (`8653e9c`). Read N47, N49, N50 and the advisor sessions SQ12 draws on. Wrote `handoffs/SQ12-glossary-and-adr-0007.md`. Found: a rehost revokes a credential N49 made per host; "every tick" against N47's must-not list; a PR-stage Attempt with no host against the Holder and Relinquish texts; four wording points. Nothing ruled | `handoffs/SQ12-glossary-and-adr-0007.md` |
 | SQ12 | 2026-12-17 | SQ12 | PR #97. Gate checked (PR #96 merged, `e9d8c1b`; only dependabot PRs open); `feat/board-writes` already at `origin/main`, recreated on push. Rich sent the three conflicts to Juval; three consults of Juval and three of Eric, all adopted (N56). Glossary, settled rows, ADR-0007, ADR-0004's amendment. No code. ruff, pyright, 1342 tests green | `handoffs/SQ7g-workspace-import.md` ("SQ7g2b"; check it for drift since SQ21 and SQ22 first) |
 | SQ7g2b | 2026-12-18 | SQ7g2b | PR #98. Gate checked (SQ7g2a, SQ21, SQ22, SQ12 merged; `8d5b075`, PR #97; only dependabot PRs open); `feat/board-writes` at `origin/main`, recreated on push. `/ask-juval` on the exit record, adopted by Rich; `/ask-eric` twice on its names and five more, confirmed by Rich (N57). Built: the resumable exit, the pending exit and its fact, the exit record, N47's ending records and Eric's texts in both dialects, the declined claim. New `tests/test_exit.py` (Juval's exit test over five triggers, one-tick and interrupted; the no-bundle exit; the planted record; the record surviving the next claim; refused and unwritable pending exits; dry run) and `tests/test_ending_texts.py`. ruff, pyright, 1412 tests green | `handoffs/SQ7g-workspace-import.md` ("SQ7g3") |
+| SQ7g2b review | 2026-12-19 | SQ7g2b | PR #98. `/code-review high` (Rich): three findings, all real; `/ask-juval` on all three, adopted by Rich (N57, review fixes). Built in #98: the model-gated requeue (`requeue_refusal`), one predicate for the workspace guard and one for the runner cap, and the NUL refusal found while testing. New `tests/contract/test_resumed_exit_contract.py` and `tests/test_exit_guards.py`, the `requeue_refusal` table; each checked against a mutation of its fix. Handoff, ADR-0004 decision 1 amended. ruff, pyright, 1485 tests green | `handoffs/SQ7g-workspace-import.md` ("SQ7g3") |
