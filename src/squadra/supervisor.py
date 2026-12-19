@@ -135,6 +135,7 @@ from squadra.engines import (
     LifecycleEngine,
     fleet_stamp_refusal,
     increment_branch,
+    requeue_refusal,
     verify_quarantined_tip,
     workspace_record_refusal,
 )
@@ -663,7 +664,7 @@ def run_tick(seams: TickSeams, config: SquadraConfig) -> int:
         views: list[IncrementView] = gathered.views
         for refused in gathered.refused:
             _log(f"#{refused.item.item_id} left alone this tick — {refused.reason}")
-        held: tuple[int, ...] = _held_inflight(gathered.refused, config.tags)
+        held: tuple[int, ...] = _held_inflight(gathered.refused, config)
         if _claim_work_pending(views, config, held):
             # Both probes guard the claim/launch path only (finalize + reap never
             # claim and never touch this auth). The remote probe runs first and
@@ -684,23 +685,55 @@ def run_tick(seams: TickSeams, config: SquadraConfig) -> int:
     return 0
 
 
-def _held_inflight(refused: Sequence[RefusedIncrement], tags: Tags) -> tuple[int, ...]:
-    """Return the refused Increments still counting against the claim budget."""
-    return tuple(
-        r.item.item_id
-        for r in refused
-        if r.lifecycle is Lifecycle.ACTIVE and tags.claimed in r.item.tags
-    )
+def _held_inflight(refused: Sequence[RefusedIncrement], config: SquadraConfig) -> tuple[int, ...]:
+    """Return the refused Increments still counting against the claim budget.
+
+    The same rule as a gathered view's (:func:`_may_be_up`), so a refusal never
+    changes the count: an unreadable pending exit is refused before it is
+    parsed, and its containers may still be up.
+    """
+    return tuple(r.item.item_id for r in refused if _may_be_up(r.item, r.lifecycle, config))
+
+
+def _still_the_fleets(item: WorkItem, config: SquadraConfig) -> bool:
+    """Whether the exits may still act on ``item``: claimed, or with an exit pending.
+
+    A relinquish and a reap drop ``claimed`` before their pending exit is
+    deleted, so a pending-exit file keeps an item the fleet's until its exit
+    ends. The gather's WITHDRAWN filter and the workspace guard both key on
+    this one rule (Juval, ledger N57).
+    """
+    return config.tags.claimed in item.tags or _has_pending_exit_file(item.item_id, config)
+
+
+def _may_be_up(item: WorkItem, lifecycle: Lifecycle, config: SquadraConfig) -> bool:
+    """Whether an Increment's containers may still be up, so it counts against the cap.
+
+    Fleet-claimed and ACTIVE, or with a pending-exit file (readable or not):
+    an exit's containers may be up until its teardown has worked.
+    """
+    if _has_pending_exit_file(item.item_id, config):
+        return True
+    return lifecycle is Lifecycle.ACTIVE and config.tags.claimed in item.tags
 
 
 def _refusal_for(item: WorkItem, status: FleetStatus | None, config: SquadraConfig) -> str | None:
-    """Why the tick leaves one fleet-claimed Increment's record alone, or ``None``.
+    """Why the tick leaves one of the fleet's Increments' records alone, or ``None``.
 
     Checks the path the exits would remove (from the recorded branch) as well
-    as the recorded ``workspace`` field: the guard covers what is deleted.
+    as the recorded ``workspace`` field: the guard covers what is deleted. It
+    runs for every item the exits may act on (:func:`_still_the_fleets`),
+    claimed or with an exit pending (N45; Juval, N57).
     """
-    if status is None or config.tags.claimed not in item.tags:
+    if status is None or not _still_the_fleets(item, config):
         return None
+    if "\x00" in status.branch or "\x00" in status.workspace:
+        # Refused before any path is resolved: resolving a NUL raises, which
+        # would end the tick for every Increment, not set this one aside (N45).
+        return (
+            f"#{item.item_id}'s recorded branch or workspace holds a NUL byte; nothing is "
+            "removed for it. Clean the Increment up by hand"
+        )
     workspace_dir: Path = config.workspace_dir.resolve()
     return workspace_record_refusal(
         item.item_id,
@@ -730,8 +763,9 @@ def _gather(seams: TickSeams, config: SquadraConfig, engine: LifecycleEngine) ->
 
     The fleet-relevant set is the union of the ACTIVE and DONE buckets (in-flight
     and finalize-eligible), the QUEUED bucket (claim candidates) and the
-    WITHDRAWN items still carrying the fleet's ``claimed`` tag (someone else
-    withdrew them in flight; the engine relinquishes them, ADR-0004 decision 1). An unclaimed
+    WITHDRAWN items still the fleet's (:func:`_still_the_fleets`: claimed, so
+    someone else withdrew them in flight and the engine relinquishes them,
+    ADR-0004 decision 1; or with a pending exit to finish). Any other
     withdrawn item is not the fleet's and is left out. Each item is projected to
     facts host-side, then the engine decides. Items are sorted by id for
     deterministic ordering (the legacy passes' ordering).
@@ -746,9 +780,7 @@ def _gather(seams: TickSeams, config: SquadraConfig, engine: LifecycleEngine) ->
         for item in seams.board.items_in_state(bucket):
             items[item.item_id] = (item, bucket)
     for item in seams.board.items_in_state(Lifecycle.WITHDRAWN):
-        # A relinquish drops ``claimed`` before its pending exit is deleted, so
-        # an unclaimed withdrawn item with a pending exit file is still the fleet's.
-        if config.tags.claimed in item.tags or _has_pending_exit_file(item.item_id, config):
+        if _still_the_fleets(item, config):
             items[item.item_id] = (item, Lifecycle.WITHDRAWN)
     views: list[IncrementView] = []
     refused: list[RefusedIncrement] = []
@@ -1010,7 +1042,7 @@ def _execute(
     ``held`` are refused Increments still in flight: they count against the cap.
     """
     inflight: tuple[int, ...] = (
-        *(v.item.item_id for v in views if _is_inflight(v, config.tags)),
+        *(v.item.item_id for v in views if _is_inflight(v, config)),
         *held,
     )
     claimable: list[IncrementView] = []
@@ -1290,9 +1322,12 @@ def _end_claim(
     Last in the exit, after the workspace is removed, because the texts state
     what the steps did. Today its body is the status line, the tags, the state
     and the comment; SQ14 swaps it for the board adapter's ``end_claim``. The
-    stored ending is written even if the board changed meanwhile; a board that
-    refuses the requeue (a GitHub issue closed since) gets no comment, and the
-    refusal is reported for this item.
+    stored ending (its kind, n, commits and charge) is written even if the board
+    changed meanwhile, but its requeue is gated by the model from the item's
+    bucket now (:func:`squadra.engines.requeue_refusal`): written only from
+    ACTIVE or QUEUED. A requeue the model or the board refuses gets no Reaped
+    comment (its text says "Requeued."), and the refusal is reported for this
+    item (N25; Juval, N57).
 
     - Reaped: requeued (``claimed`` dropped, the item moved to QUEUED).
     - Escalated: tagged ``failed``, keeps its state, ``claimed`` dropped last.
@@ -1306,6 +1341,14 @@ def _end_claim(
         case Reaped():
             _record_last_error(seams, config, view, event, parked_state="failed")
             seams.board.remove_tag(item_id, config.tags.claimed)
+            # The ending stays as decided; its requeue is a model-gated transition
+            # from the item's bucket now, refused alike on every board, with no
+            # Reaped comment, whose text says "Requeued." (Juval, N57).
+            refusal: str | None = requeue_refusal(view.lifecycle)
+            if refusal is not None:
+                _log(f"requeue refused for #{item_id}: {refusal}; left as the board has it")
+                _log(f"exit: #{item_id} {last_error_of(event)}")
+                return
             if not _set_state_or_report(seams, item_id, Lifecycle.QUEUED, "requeue"):
                 return
             seams.board.add_comment(item_id, event)
@@ -1581,7 +1624,7 @@ def _claim_work_pending(
     Finalize cleanup is deterministic now, so only a claim within budget pays for
     the auth probe. Idle and saturated ticks never probe (budget <= 0 ⇒ no claim).
     """
-    inflight: int = sum(1 for v in views if _is_inflight(v, config.tags)) + len(held)
+    inflight: int = sum(1 for v in views if _is_inflight(v, config)) + len(held)
     if config.cap - inflight <= 0:
         return False
     return any(_is_claim(v) for v in views)
@@ -1592,15 +1635,9 @@ def _is_claim(view: IncrementView) -> bool:
     return any(isinstance(action, SignalClaimable) for action in view.decision.actions)
 
 
-def _is_inflight(view: IncrementView, tags: Tags) -> bool:
-    """Whether an increment counts against the claim budget.
-
-    Fleet-claimed and ACTIVE, or with an exit pending: its containers may still
-    be up until the exit's teardown has worked.
-    """
-    if view.pending_exit is not None:
-        return True
-    return view.lifecycle is Lifecycle.ACTIVE and tags.claimed in view.item.tags
+def _is_inflight(view: IncrementView, config: SquadraConfig) -> bool:
+    """Whether an increment counts against the claim budget (:func:`_may_be_up`)."""
+    return _may_be_up(view.item, view.lifecycle, config)
 
 
 def _spec(view: IncrementView, config: SquadraConfig) -> SandboxSpec:

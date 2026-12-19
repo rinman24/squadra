@@ -189,6 +189,29 @@ def check_transition(current: Lifecycle, target: Lifecycle) -> None:
         )
 
 
+def requeue_refusal(current: Lifecycle) -> str | None:
+    """Why an exit's requeue must not be written from ``current``, or ``None``.
+
+    A requeue undoes the fleet's own claim, so it is narrower than
+    :func:`check_transition`: it is written only from ACTIVE, or from QUEUED,
+    where a human already requeued the item. A DONE item was delivered by hand
+    (ADR-0004: delivery, not withdrawal), and WITHDRAWN is terminal. The ending
+    itself stays as decided; only its state write is refused, by the model, on
+    every board (Juval, ledger N57).
+    """
+    match current:
+        case Lifecycle.ACTIVE | Lifecycle.QUEUED:
+            return None
+        case Lifecycle.DONE:
+            return "the increment is done: it was delivered by hand"
+        case Lifecycle.WITHDRAWN:
+            try:
+                check_transition(current, Lifecycle.QUEUED)
+            except TransitionRefusedError as exc:
+                return str(exc)
+            return None  # pragma: no cover - check_transition refuses every exit from WITHDRAWN
+
+
 # --- the increment verbs' rules (squadra.increments applies them) -------------
 
 
