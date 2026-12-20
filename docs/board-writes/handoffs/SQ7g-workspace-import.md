@@ -110,6 +110,12 @@ writing it in.
     seam `write_exit_record`, with no read or delete seam. It holds the
     manifest read as its field `manifest_read`. Defined once, in
     `ExitRecord`'s docstring.
+  - **The gather's import** (Juval, 2026-12-19, Finding A; Eric named it):
+    `IncrementView.gather_import: CommitsKept | None`, `None` when the gather
+    didn't import. Observed this tick; only an exit begun this tick reads it,
+    and only a `QuarantinedTip` is carried into `PendingExit.commits_kept`,
+    before the import step. Never "gathered commits kept": `commits_kept`
+    names the exit's record, which only grows.
   - `CommitsKept = QuarantinedTip | NoCommitsKept(cause: NoCommitsCause)`; the
     field on every ending record is `commits_kept`. `NoCommitsCause` is a
     closed enum of host-written phrases: `NO_BUNDLE` "no bundle handed over"
@@ -549,7 +555,7 @@ board tests.
   | `_decline_claim` | none: `AttemptBudgetExhausted` | — | its own record, charged = `status.attempt` | charged count from the board |
 
 - **The exit, in four steps** (Juval). (1) Decide the ending. (2) Write the
-  pending exit. (3) Teardown → import → write the exit record → remove the workspace, each only after the previous one worked.
+  pending exit. (3) Teardown → import → write the exit record → remove the workspace, each only after the previous one worked. An Attempt's exit imports only while nothing is kept: a tip the gather kept is carried in (N57).
   (4) Write the ending through `_end_claim` (today tags, state and comment;
   SQ14 swaps its body for the adapter verb), then delete the pending exit.
   Board writes come after removal, because the texts state what the steps

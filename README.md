@@ -584,7 +584,8 @@ last. It writes no lifecycle state, and keeps the branch, any PR and the status
 file (whose attempt count holds the attempt budget if the item is reopened). From then on the
 item is unclaimed and the tick leaves it out. An in-flight item a human moves to
 `done` by hand (on GitHub, closed as completed) instead stays `awaiting-pr` with
-its sandbox stopped, and finalizes when its PR merges.
+its sandbox stopped, and finalizes when its PR merges, unless its Attempt ended
+Escalated, which hands the item and its quarantine refs to a human.
 
 ### Host-side git hardening (sandbox-escape control)
 
