@@ -356,6 +356,8 @@ class ExitStep(Enum):
 
     Each runs only after the one before it worked; the pending exit records
     each completed step, so a resumed exit starts at the first incomplete one.
+    ``IMPORT_COMMITS`` calls no seam when the pending exit already carries a
+    kept tip; the step is marked done and records that tip (Juval, Eric, N57).
     """
 
     TEAR_DOWN = "tear-down"
@@ -379,8 +381,12 @@ class PendingExit:
 
     It stores the decision, not a flag (Juval, N50): the ending as decided,
     Attempt n, the failure edge (``None`` for Relinquished), the attempt budget
-    at the decision, each :class:`ExitStep` already done, and what the import
-    kept once it ran. A resume replays it from the first step not in
+    at the decision, each :class:`ExitStep` already done, and what is kept: a
+    quarantined tip from the start, when the gather's import kept one in the
+    tick that decided the exit, or else the exit's import's result once that
+    step has run. What it records as kept only grows, like the quarantine ref:
+    once a tip is kept, nothing later in the exit records less (Juval, N57). A
+    resume replays it from the first step not in
     ``completed``, with this n, never a recomputed one, and writes this ending
     even if the board changed meanwhile. It holds no path: the workspace to
     remove is recomputed from ``workspace_dir`` and the branch. It holds nothing
@@ -413,7 +419,8 @@ def pending_exit_from_json(data: object) -> PendingExit:
     """Parse a pending exit's JSON data; raise :class:`PendingExitError` on anything else.
 
     Strict: unknown or missing keys, an ending this unit doesn't write, a step
-    out of order and an import result without its step are all refused, so a
+    out of order, a missing import result after its step, or a no-commits
+    result before it, and a kept tip of another Attempt are all refused, so a
     resume never acts on a record it can't fully account for.
     """
     try:
@@ -457,8 +464,15 @@ def _pending_exit_from_json(data: object) -> PendingExit:
         raise ValueError("completed steps are not a prefix of the exit's steps")
     raw_kept: object = fields["commits_kept"]
     kept: CommitsKept | None = None if raw_kept is None else commits_kept_from_json(raw_kept)
-    if (kept is not None) != (ExitStep.IMPORT_COMMITS in completed):
-        raise ValueError("commits_kept is present exactly when the import step is done")
+    if kept is None and ExitStep.IMPORT_COMMITS in completed:
+        raise ValueError("commits_kept is missing though the import step is done")
+    if isinstance(kept, NoCommitsKept) and ExitStep.IMPORT_COMMITS not in completed:
+        raise ValueError(
+            "before the import step only a kept tip is carried; no commits kept is the "
+            "import's own result"
+        )
+    if isinstance(kept, QuarantinedTip) and kept.attempt != attempt:
+        raise ValueError(f"the kept tip is Attempt {kept.attempt}'s, not Attempt {attempt}'s")
     return PendingExit(
         ending=ending,
         attempt=attempt,

@@ -242,7 +242,12 @@ def _mutated(**changes: object) -> dict[str, object]:
         _mutated(ending="relinquished"),
         _mutated(edge="teardown-failed"),
         _mutated(completed=["import-commits"]),
-        _mutated(completed=["tear-down"]),
+        # Before the import step only a kept tip may be carried (Juval, Eric, N57):
+        _mutated(completed=["tear-down"], commits_kept=commits_kept_as_json(_NONE)),
+        _mutated(
+            completed=["tear-down"],
+            commits_kept={"kept": True, "attempt": 1, "ref": _REF, "sha": "c" * 40},
+        ),
         _mutated(completed="tear-down"),
         _mutated(commits_kept={"kept": True, "attempt": 2, "ref": _REF, "sha": "short"}),
         _mutated(commits_kept={"kept": False, "cause": "made up by the agent"}),
@@ -251,3 +256,20 @@ def _mutated(**changes: object) -> dict[str, object]:
 def test_pending_exit_refuses_anything_it_cannot_account_for(data: object) -> None:
     with pytest.raises(PendingExitError):
         pending_exit_from_json(data)
+
+
+@pytest.mark.parametrize("completed", [(), (ExitStep.TEAR_DOWN,)])
+def test_a_tip_the_gather_kept_is_carried_before_the_import_step(
+    completed: tuple[ExitStep, ...],
+) -> None:
+    carried: PendingExit = PendingExit(
+        ending=Ending.REAPED,
+        attempt=2,
+        edge=FailureEdge.AGENT_CRASH,
+        attempt_budget=3,
+        completed=completed,
+        commits_kept=_KEPT,
+    )
+    assert pending_exit_from_json(json.loads(json.dumps(pending_exit_as_json(carried)))) == (
+        carried
+    )

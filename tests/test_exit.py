@@ -28,10 +28,13 @@ import re
 import pytest
 
 from squadra.board import render_ado_html, render_github_markdown
+from squadra.cleanup import DeterministicCleanup
 from squadra.config import SquadraConfig
 from squadra.domain import (
+    CommitsKept,
     Escalated,
     Lifecycle,
+    NoCommitsCause,
     NoCommitsKept,
     QuarantinedTip,
     Reaped,
@@ -41,10 +44,11 @@ from squadra.domain import (
     SandboxStatus,
     Tags,
     commits_clause,
+    commits_kept_as_json,
 )
 from squadra.status import FleetStatus, write
-from squadra.supervisor import TickSeams, dry_run_seams, run_tick
-from squadra.workspace import quarantine_ref
+from squadra.supervisor import TickSeams, dry_run_seams, last_error_of, run_tick
+from squadra.workspace import BundleWorkspaceAccess, quarantine_ref
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
 from tests.test_workspace_import import (
@@ -413,3 +417,72 @@ def test_a_dry_run_exit_writes_no_pending_exit_and_no_exit_record(
     assert fleet.workspace.is_dir()
     assert not fleet.resolves(quarantine_ref(_ITEM, 1))
     assert fake_board.comments.get(_ITEM, []) == []
+
+
+# --- what an exit records as kept is monotone, like the ref (Juval, N57) --------
+
+_ImportCall = Callable[[int, int, str, Path], CommitsKept]
+
+
+@pytest.mark.parametrize("teardown_fails_once", [False, True], ids=["one-tick", "resumed"])
+@pytest.mark.parametrize("exit_import", ["works", "fails"])
+@pytest.mark.parametrize("gather", ["tip", "no-bundle", "import-failed"])
+def test_no_commits_kept_is_said_exactly_when_the_ref_is_absent(
+    gather: str,
+    exit_import: str,
+    teardown_fails_once: bool,
+    fleet: _Fleet,
+    fleet_root: Path,
+    fake_board: FakeBoard,
+    fake_sandbox: FakeSandbox,
+    make_issue: Callable[..., FakeIssue],
+    make_status: Callable[..., FleetStatus],
+    make_seams: Callable[..., TickSeams],
+    make_config: Callable[..., SquadraConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The gather imports first (the container exited); the exit's own import may
+    # follow, in this tick or the next. A failed import never touches the ref,
+    # so a record of "none" after an earlier kept tip would lie (review, round two).
+    tip: str = fleet.commit()
+    if gather != "no-bundle":
+        fleet.hand_over()
+    _seed(_TRIGGERS["retry"], fleet, fleet_root, fake_sandbox, make_issue, make_status)
+    config: SquadraConfig = make_config(fleet_home=fleet.home, workspace_dir=fleet.workspace.parent)
+    access: BundleWorkspaceAccess = fleet.access(fleet_root=fleet_root)
+    real: _ImportCall = access.import_commits
+    calls: list[str] = []
+
+    def _scripted(item_id: int, attempt: int, branch: str, workspace: Path) -> CommitsKept:
+        first: bool = not calls
+        calls.append("gather" if first else "exit")
+        failing: bool = (first and gather == "import-failed") or (
+            not first and exit_import == "fails"
+        )
+        if failing:
+            return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)  # transient: the ref untouched
+        return real(item_id, attempt, branch, workspace)
+
+    monkeypatch.setattr(access, "import_commits", _scripted)
+    seams: TickSeams = make_seams(
+        workspace=access, cleanup=DeterministicCleanup(fleet.home, teardown=lambda _p: True)
+    )
+    if teardown_fails_once:
+        fake_sandbox.fail_teardown.add(_PROJECT)
+        assert run_tick(seams, config) == 0
+        fake_sandbox.fail_teardown.clear()
+    assert run_tick(seams, config) == 0
+
+    ref: str = quarantine_ref(_ITEM, 1)
+    event: EndingEvent = _the_ending(fake_board)
+    record: dict[str, object] = _exit_record(fleet_root, 1)
+    kept: bool = gather == "tip" or (gather == "import-failed" and exit_import == "works")
+    assert fleet.resolves(ref) is kept
+    assert isinstance(event.commits_kept, QuarantinedTip) is kept
+    assert record["commits_kept"] == commits_kept_as_json(event.commits_kept)
+    assert ("no commits kept: " in last_error_of(event)) is (not fleet.resolves(ref))
+    _assert_renders_what_happened(fleet, event)
+    if kept:
+        assert _out("rev-parse", ref, cwd=fleet.home) == tip
+    if gather == "tip":
+        assert calls == ["gather"]  # carried into the pending exit: never re-imported

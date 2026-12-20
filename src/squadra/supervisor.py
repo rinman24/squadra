@@ -612,6 +612,12 @@ class IncrementView:
     facts: LifecycleFacts
     decision: LifecycleDecision
     pending_exit: PendingExit | None = None
+    # What the gather's import kept this tick, or ``None`` when the gather didn't
+    # import (no exited container, or an exit already pending). Observed now,
+    # never decided: only an exit begun this tick reads it, and only a
+    # ``QuarantinedTip`` is carried into the pending exit. A resumed exit never
+    # reads it; what is kept is already in its pending exit (Eric, N57).
+    gather_import: CommitsKept | None = None
 
     def branch(self, config: SquadraConfig) -> str:
         """Return the increment's current branch (status fast-path, else derived)."""
@@ -800,7 +806,7 @@ def _gather(seams: TickSeams, config: SquadraConfig, engine: LifecycleEngine) ->
         except PendingExitError as exc:
             refused.append(RefusedIncrement(item, bucket, f"pending exit refused: {exc}"))
             continue
-        facts: LifecycleFacts = _build_facts(seams, config, item, bucket, status, pending)
+        facts, gather_import = _build_facts(seams, config, item, bucket, status, pending)
         views.append(
             IncrementView(
                 item=item,
@@ -809,6 +815,7 @@ def _gather(seams: TickSeams, config: SquadraConfig, engine: LifecycleEngine) ->
                 facts=facts,
                 decision=engine.decide(facts),
                 pending_exit=pending,
+                gather_import=gather_import,
             )
         )
     return TickGather(views=views, refused=refused)
@@ -821,11 +828,13 @@ def _build_facts(  # noqa: PLR0913 - the gathered inputs, one per source
     lifecycle: Lifecycle,
     status: FleetStatus | None,
     pending: PendingExit | None = None,
-) -> LifecycleFacts:
+) -> tuple[LifecycleFacts, CommitsKept | None]:
     """Project one increment's observed reality onto the engine's ``LifecycleFacts``.
 
-    With a pending exit nothing is imported or read from the workspace: the
-    engine only resumes that exit, which does its own import (Juval, N50).
+    Returns the facts and the gather's import (``None`` when it didn't import),
+    which an exit begun this tick carries if it kept a tip. With a pending exit
+    nothing is imported or read from the workspace: the engine only resumes that
+    exit, which imports only if it carries no kept tip (Juval, N50, N57).
     """
     tags: Tags = config.tags
     is_claimed: bool = tags.claimed in item.tags
@@ -852,11 +861,12 @@ def _build_facts(  # noqa: PLR0913 - the gathered inputs, one per source
     manifest: ManifestRead = seams.read_manifest(workspace) if exited else _absent_manifest()
     # The one source of the attempt number until SQ14 (N50): passed down, never re-read.
     attempt: int = status.attempt if status is not None else 1
-    commits: bool = (
-        _import_and_verify(seams, config, item.item_id, attempt, branch) if exited else False
-    )
+    gather_import: CommitsKept | None = None
+    commits: bool = False
+    if exited:
+        commits, gather_import = _import_and_verify(seams, config, item.item_id, attempt, branch)
 
-    return LifecycleFacts(
+    facts: LifecycleFacts = LifecycleFacts(
         lifecycle=lifecycle,
         is_fleet_claimed=is_claimed,
         predecessors_done=gates.predecessors_done,
@@ -886,6 +896,7 @@ def _build_facts(  # noqa: PLR0913 - the gathered inputs, one per source
         attempt=attempt,
         max_attempts=config.max_attempts,
     )
+    return facts, gather_import
 
 
 def _import_and_verify(
@@ -894,8 +905,8 @@ def _import_and_verify(
     item_id: int,
     attempt: int,
     branch: str,
-) -> bool:
-    """Import an exited Attempt's bundle into its quarantine ref, then verify it.
+) -> tuple[bool, CommitsKept]:
+    """Import an exited Attempt's bundle into its quarantine ref; return the verdict and it.
 
     The import only adds to the quarantine ref; the claim deleted whatever an
     earlier claim left under this number (Juval, ledger N52). The import logs
@@ -908,8 +919,8 @@ def _import_and_verify(
     kept: CommitsKept = seams.workspace.import_commits(item_id, attempt, branch, workspace)
     base: BaseCommit | None = _read_base_commit(item_id, config.fleet_root)
     if base is None:
-        return False
-    return seams.commits_present(FleetHome(config.fleet_home), base, kept)
+        return False, kept
+    return seams.commits_present(FleetHome(config.fleet_home), base, kept), kept
 
 
 def _absent_manifest() -> ManifestRead:
@@ -1181,7 +1192,14 @@ def _begin_exit(
     the ending and nothing else. If the pending exit can't be written the exit
     doesn't start: nothing is torn down, the item stays claimed, and the next
     tick decides again.
+
+    A tip the gather's import kept this tick is carried into the pending exit,
+    so the exit never re-imports and records less: what an exit records as kept
+    is monotone, like the ref (Juval, N57). Only a tip: a no-commits result is
+    retried by the exit's own import, which may still keep the commits.
     """
+    if isinstance(view.gather_import, QuarantinedTip):
+        pending = replace(pending, commits_kept=view.gather_import)
     try:
         seams.write_pending_exit(view.item.item_id, config.fleet_root, pending)
     except OSError as exc:
@@ -1207,6 +1225,24 @@ def _run_exit(
     :func:`_end_claim`, so handoff (SQ20) and Rehosted (SQ14) can call it. A
     step that fails leaves the pending exit for the next tick to resume, with
     the same Attempt number.
+
+    A resumed exit acts in a later tick than the one that decided it, so every
+    read of the view here and in :func:`_end_claim` is either decided then
+    (stored in the pending exit) or observed now, on purpose (Juval, N57):
+
+    - the ending, n, the edge, the budget and what is kept: decided then, in
+      the pending exit; never re-derived.
+    - ``view.gather_import``: observed now, read only by :func:`_begin_exit`,
+      in the tick that decided the exit.
+    - ``view.branch(config)``: observed now, from the status file's branch,
+      which no write changes during a claim; the workspace guard checked it
+      this tick (N45).
+    - ``view.lifecycle``: observed now: the requeue is a transition from the
+      bucket the item is in now, and DONE keeps ``claimed`` for finalize.
+    - ``view.item.tags``: observed now: Relinquished drops the fleet tags the
+      item carries now.
+    - ``view.status``: observed now: ``last_error`` is written wherever a status
+      file exists now.
     """
     item_id: int = view.item.item_id
     for step in ExitStep:
@@ -1249,6 +1285,8 @@ def _run_exit_step(  # noqa: PLR0911 - one return per step and outcome
                 return None
             return replace(pending, completed=done)
         case ExitStep.IMPORT_COMMITS:
+            if isinstance(pending.commits_kept, QuarantinedTip):
+                return replace(pending, completed=done)  # kept already; never less
             kept: CommitsKept = seams.workspace.import_commits(
                 item_id, pending.attempt, view.branch(config), spec.workspace
             )
@@ -1329,6 +1367,12 @@ def _end_claim(
     comment (its text says "Requeued."), and the refusal is reported for this
     item (N25; Juval, N57).
 
+    An ending drops ``claimed`` only when it hands the item to a successor: the
+    queue (a written requeue), or a human (Escalated's ``failed`` tag and text;
+    Relinquished's text). A Reaped ending on an item a human delivered by hand
+    (DONE) has only finalize, so ``claimed`` stays and finalize runs when the
+    PR merges (Juval, N57, round two).
+
     - Reaped: requeued (``claimed`` dropped, the item moved to QUEUED).
     - Escalated: tagged ``failed``, keeps its state, ``claimed`` dropped last.
     - Relinquished: writes no lifecycle state (ADR-0004); the other fleet tags
@@ -1339,12 +1383,21 @@ def _end_claim(
     event: EndingEvent = _ending_event(pending, branch)
     match event:
         case Reaped():
-            _record_last_error(seams, config, view, event, parked_state="failed")
-            seams.board.remove_tag(item_id, config.tags.claimed)
             # The ending stays as decided; its requeue is a model-gated transition
             # from the item's bucket now, refused alike on every board, with no
             # Reaped comment, whose text says "Requeued." (Juval, N57).
             refusal: str | None = requeue_refusal(view.lifecycle)
+            if view.lifecycle is Lifecycle.DONE:
+                # Delivered by hand: finalize is the only successor, so the claim
+                # passes to it and ``claimed`` stays. No ``failed`` park either: a
+                # later DONE -> ACTIVE would read it as crash evidence and start a
+                # second exit for this Attempt (Juval, N57, round two).
+                _record_last_error(seams, config, view, event, parked_state=None)
+                _log(f"requeue refused for #{item_id}: {refusal}; left to finalize")
+                _log(f"exit: #{item_id} {last_error_of(event)}")
+                return
+            _record_last_error(seams, config, view, event, parked_state="failed")
+            seams.board.remove_tag(item_id, config.tags.claimed)
             if refusal is not None:
                 _log(f"requeue refused for #{item_id}: {refusal}; left as the board has it")
                 _log(f"exit: #{item_id} {last_error_of(event)}")

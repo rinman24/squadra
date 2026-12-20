@@ -34,7 +34,7 @@ from tests.helpers.board_fakes import (
     RecordingFileBoard,
 )
 from tests.helpers.cleanup_fakes import FakeCleanup
-from tests.helpers.github_stub import StubbedGitHubBoard, StubIssue
+from tests.helpers.github_stub import REPOSITORY, StubbedGitHubBoard, StubIssue, StubPull
 from tests.helpers.sandbox_fakes import FakeSandbox
 from tests.helpers.workspace_fakes import FakeWorkspace
 
@@ -43,6 +43,7 @@ ITEM: int = 7
 TITLE: str = "feat: ship it"
 PROJECT: str = f"squadra-test-fleet-increment-{ITEM}"
 BUDGET: int = 3
+PR_URL: str = "https://example.invalid/pr/9"
 
 
 @dataclass
@@ -54,6 +55,7 @@ class Shape:
     labels: Callable[[], tuple[str, ...]]
     comments: Callable[[], list[str]]
     state_writes: Callable[[], list[Lifecycle]]
+    merge: Callable[[str], None]  # the branch's PR completes
 
 
 def _ado(start: Lifecycle) -> Shape:
@@ -76,6 +78,7 @@ def _ado(start: Lifecycle) -> Shape:
         labels=lambda: tuple(board.items[ITEM].tags_raw.replace(" ", "").split(";")),
         comments=lambda: list(board.comments.get(ITEM, [])),
         state_writes=lambda: [by_native[name] for _, name in board.state_writes],
+        merge=lambda branch: board.seed_pr(branch, PR_URL),
     )
 
 
@@ -93,6 +96,9 @@ def _gh(start: Lifecycle) -> Shape:
                 issue.is_open, issue.state_reason = False, "COMPLETED"
             case Lifecycle.WITHDRAWN:
                 issue.is_open, issue.state_reason = False, "NOT_PLANNED"
+        # The adapter memoizes its listing until its own next write; each real tick
+        # runs in a fresh process, so an outsider's change must not hide behind it.
+        board._listing = None  # pyright: ignore[reportPrivateUsage]
 
     move(start)
     return Shape(
@@ -101,6 +107,9 @@ def _gh(start: Lifecycle) -> Shape:
         labels=lambda: tuple(issue.labels),
         comments=lambda: list(issue.comments),
         state_writes=lambda: [state for _, state in board.state_writes],
+        merge=lambda branch: board.github.pulls.append(
+            StubPull(f"{REPOSITORY.split('/')[0]}:{branch}", "main", PR_URL, merged=True)
+        ),
     )
 
 
@@ -119,6 +128,7 @@ def _file(start: Lifecycle, path: Path) -> Shape:
         ),
         comments=lambda: list(board.comments.get(ITEM, [])),
         state_writes=lambda: [state for _, state in board.state_writes],
+        merge=lambda branch: board.seed_pr(branch, PR_URL),
     )
 
 
@@ -173,6 +183,8 @@ def _run(
     config: SquadraConfig,
     make_status: Callable[..., FleetStatus],
     capsys: pytest.CaptureFixture[str],
+    *,
+    merge: bool = True,
 ) -> Outcome:
     branch: str = f"feat/increment-{ITEM}-ship-it" + (
         f"-a{trigger.attempt}" if trigger.attempt > 1 else ""
@@ -226,7 +238,22 @@ def _run(
         claimed=TAGS.claimed in shape.labels(),
     )
 
+    record: Path = config.fleet_root / str(ITEM) / f"exit-{trigger.attempt}.json"
+    written: bytes = record.read_bytes()
+    handed_to_finalize: bool = merge and trigger.requeues and bucket is Lifecycle.DONE
+    if handed_to_finalize:
+        shape.merge(branch)
+
     assert run_tick(seams, config) == 0  # tick 3
+    assert not pending.exists()  # no second exit, for any case
+    assert record.read_bytes() == written  # rule 5: kept, never rewritten
+    if handed_to_finalize:
+        # The claim passed to finalize, which runs once the PR merges (Juval, round two).
+        assert cleanup.deleted_quarantines == [ITEM]
+        assert not any(TAGS.is_fleet_tag(tag) for tag in shape.labels())
+    elif bucket in (Lifecycle.DONE, Lifecycle.WITHDRAWN):
+        # Escalated and Relinquished hand the refs to a human; nothing finalizes them.
+        assert cleanup.deleted_quarantines == []
     if bucket in (Lifecycle.DONE, Lifecycle.WITHDRAWN):
         assert shape.board.item_state(ITEM) is bucket
         assert sandbox.launches == []
@@ -260,6 +287,54 @@ def test_a_resumed_ending_is_the_same_on_every_board(
         bucket=Lifecycle.QUEUED if requeued else bucket,
         state_writes=(Lifecycle.QUEUED,) if requeued else (),
         comments=0 if trigger.requeues and not requeued else 1,
-        claimed=False,
+        # Only a Reaped ending on a hand-delivered item keeps it: finalize is its
+        # only successor (Juval, N57, round two; his 12-19 cell was wrong).
+        claimed=trigger.requeues and bucket is Lifecycle.DONE,
     )
     assert outcomes == dict.fromkeys(SHAPES, expected)
+
+
+@pytest.mark.parametrize("name", SHAPES)
+def test_a_hand_delivered_reaped_item_moved_back_to_active_starts_no_second_exit(
+    name: str,
+    tmp_path: Path,
+    make_config: Callable[..., SquadraConfig],
+    make_status: Callable[..., FleetStatus],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The park hazard: a Reaped ending kept on DONE writes no ``failed`` park, so a
+    # later DONE -> ACTIVE (the model allows it) is not crash evidence for a second
+    # exit that would re-import from a removed workspace and rewrite the record.
+    trigger: Trigger = TRIGGERS["reaped"]
+    config: SquadraConfig = make_config(
+        fleet_root=tmp_path / "fleet-root", workspace_dir=tmp_path / "workspaces"
+    )
+    shape: Shape = _shape(name, trigger.start, tmp_path)
+    _run(trigger, Lifecycle.DONE, shape, config, make_status, capsys, merge=False)
+    assert TAGS.claimed in shape.labels()  # awaiting its PR, still the fleet's
+    record: Path = config.fleet_root / str(ITEM) / "exit-1.json"
+    written: bytes = record.read_bytes()
+    comments: list[str] = shape.comments()
+    shape.move(Lifecycle.ACTIVE)
+
+    _run_tick_over(shape, config)
+
+    # No second exit: it would end in the same tick, requeue the item and comment.
+    assert shape.board.item_state(ITEM) is Lifecycle.ACTIVE
+    assert shape.comments() == comments
+    assert TAGS.claimed in shape.labels()
+    assert not (config.fleet_root / str(ITEM) / "pending-exit.json").exists()
+    assert record.read_bytes() == written
+
+
+def _run_tick_over(shape: Shape, config: SquadraConfig) -> None:
+    sandbox = FakeSandbox()
+    seams = TickSeams(
+        board=shape.board,
+        sandbox=sandbox,
+        cleanup=FakeCleanup(),
+        workspace=FakeWorkspace(),
+        remote_auth=lambda: RemoteAuthProbe(ok=True),
+        auth_ok=lambda: True,
+    )
+    assert run_tick(seams, config) == 0
