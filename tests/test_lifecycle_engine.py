@@ -36,11 +36,11 @@ from squadra.domain import (
     NoAction,
     ParkNeedsDecision,
     RelinquishClaim,
+    ResumeExit,
     RetryIncrement,
     SignalClaimable,
     State,
     StopContainer,
-    SweepLeak,
 )
 from squadra.engines import LifecycleEngine
 
@@ -87,6 +87,7 @@ def test_state_enum_has_the_full_derived_table() -> None:
         "withdrawn-in-flight",
         "escalated",
         "parked-decision",
+        "pending-exit",
     }
 
 
@@ -481,20 +482,18 @@ def test_agent_crash_exit_zero_valid_manifest_but_no_commits_retries(
     assert decision.actions == (RetryIncrement(edge=FailureEdge.AGENT_CRASH, attempt=1),)
 
 
-def test_agent_timeout_stops_then_retries(engine: LifecycleEngine, make_facts: MakeFacts) -> None:
-    # A live container with a stale heartbeat is hung: stop it, then retry.
+def test_agent_timeout_retries(engine: LifecycleEngine, make_facts: MakeFacts) -> None:
+    # A live container with a stale heartbeat is hung: retried, and the exit's
+    # teardown (the only one) takes the container down.
     facts = make_facts(
         container_present=True, container_running=True, heartbeat_stale=True, attempt=1
     )
     decision = _decide(engine, facts)
     assert decision.state is State.AGENT_TIMEOUT
-    assert decision.actions == (
-        StopContainer(),
-        RetryIncrement(edge=FailureEdge.AGENT_TIMEOUT, attempt=1),
-    )
+    assert decision.actions == (RetryIncrement(edge=FailureEdge.AGENT_TIMEOUT, attempt=1),)
 
 
-def test_agent_timeout_on_exhaustion_stops_then_escalates(
+def test_agent_timeout_on_exhaustion_escalates(
     engine: LifecycleEngine, make_facts: MakeFacts
 ) -> None:
     facts = make_facts(
@@ -506,9 +505,9 @@ def test_agent_timeout_on_exhaustion_stops_then_escalates(
     )
     decision = _decide(engine, facts)
     assert decision.state is State.AGENT_TIMEOUT
+    # No separate stop: the exit's teardown is the only one (Juval, N50).
     assert decision.actions == (
-        StopContainer(),
-        EscalateExhausted(edge=FailureEdge.AGENT_TIMEOUT, attempt=4, cap=3),
+        EscalateExhausted(edge=FailureEdge.AGENT_TIMEOUT, attempt=3, attempt_budget=3),
     )
 
 
@@ -532,31 +531,39 @@ def test_egress_denied_escalates_immediately_naming_the_host(
     assert decision.actions == (EscalateEgressDenied(denied_host="evil.example.com"),)
 
 
-def test_teardown_failed_appends_a_nonblocking_leak_sweep(
-    engine: LifecycleEngine, default_facts: LifecycleFacts
-) -> None:
-    # teardown_failed is orthogonal: it never changes the primary state, only
-    # appends a SweepLeak the orchestrator runs out-of-band.
-    facts = dataclasses.replace(default_facts, teardown_failed=True)
-    decision = _decide(engine, facts)
-    assert decision.state is State.RUNNING  # unchanged primary state
-    assert decision.actions == (AwaitAgent(), SweepLeak())
-
-
-def test_teardown_failed_layers_on_top_of_a_real_lifecycle_action(
+def test_a_pending_exit_outranks_every_other_fact(
     engine: LifecycleEngine, make_facts: MakeFacts
 ) -> None:
-    facts = make_facts(
-        teardown_failed=True,
-        container_running=False,
-        container_exit_code=0,
-        manifest_present=True,
-        manifest_valid=True,
-        commits_present=True,
-    )
-    decision = _decide(engine, facts)
-    assert decision.state is State.AGENT_DONE
-    assert decision.actions == (HandoffAgentDone(), SweepLeak())
+    # Above step 0: a withdrawn-in-flight item, a failed tag and a clean
+    # completion triple all lose to an exit an earlier tick decided.
+    for facts in (
+        make_facts(pending_exit=True),
+        make_facts(pending_exit=True, lifecycle=Lifecycle.WITHDRAWN, is_fleet_claimed=True),
+        make_facts(pending_exit=True, failed_tagged=True),
+        make_facts(pending_exit=True, egress_denied_host="evil.example.com"),
+        make_facts(
+            pending_exit=True,
+            container_running=False,
+            container_exit_code=0,
+            manifest_present=True,
+            manifest_valid=True,
+            commits_present=True,
+        ),
+    ):
+        decision = _decide(engine, facts)
+        assert decision.state is State.PENDING_EXIT
+        assert decision.actions == (ResumeExit(),)
+
+
+def test_after_a_failed_timeout_teardown_the_resume_is_not_a_provisioning(
+    engine: LifecycleEngine, make_facts: MakeFacts
+) -> None:
+    # The tick after a timeout whose teardown failed may see no container and no
+    # status: without the pending exit that classifies as PROVISIONING.
+    facts = make_facts(container_present=False, container_running=False)
+    assert _decide(engine, facts).state is State.PROVISIONING
+    resumed = _decide(engine, dataclasses.replace(facts, pending_exit=True))
+    assert resumed.actions == (ResumeExit(),)
 
 
 # --- #153: attempt / escalation accounting expressed as transitions ------------
@@ -574,12 +581,14 @@ def test_crash_retries_while_attempt_below_max(
 def test_crash_escalates_on_the_final_attempt(
     engine: LifecycleEngine, make_facts: MakeFacts
 ) -> None:
-    # attempt == max_attempts is exhaustion: escalate with the attempt+1 it would
-    # have reached (mirrors the legacy reap pass's accounting).
+    # attempt == max_attempts is exhaustion: escalate naming the Attempt that
+    # ended, n, never n + 1 (N47).
     facts = make_facts(container_running=False, container_exit_code=2, attempt=3, max_attempts=3)
     decision = _decide(engine, facts)
     assert decision.state is State.ESCALATED
-    assert decision.actions == (EscalateExhausted(edge=FailureEdge.AGENT_CRASH, attempt=4, cap=3),)
+    assert decision.actions == (
+        EscalateExhausted(edge=FailureEdge.AGENT_CRASH, attempt=3, attempt_budget=3),
+    )
 
 
 def test_build_failed_escalates_on_exhaustion(
@@ -588,7 +597,9 @@ def test_build_failed_escalates_on_exhaustion(
     facts = make_facts(build_failed=True, attempt=3, max_attempts=3)
     decision = _decide(engine, facts)
     assert decision.state is State.ESCALATED
-    assert decision.actions == (EscalateExhausted(edge=FailureEdge.BUILD_FAILED, attempt=4, cap=3),)
+    assert decision.actions == (
+        EscalateExhausted(edge=FailureEdge.BUILD_FAILED, attempt=3, attempt_budget=3),
+    )
 
 
 def test_attempt_beyond_max_still_escalates_not_retries(
@@ -598,7 +609,9 @@ def test_attempt_beyond_max_still_escalates_not_retries(
     facts = make_facts(container_running=False, container_exit_code=1, attempt=5, max_attempts=3)
     decision = _decide(engine, facts)
     assert decision.state is State.ESCALATED
-    assert decision.actions == (EscalateExhausted(edge=FailureEdge.AGENT_CRASH, attempt=6, cap=3),)
+    assert decision.actions == (
+        EscalateExhausted(edge=FailureEdge.AGENT_CRASH, attempt=5, attempt_budget=3),
+    )
 
 
 def test_higher_max_attempts_keeps_retrying(engine: LifecycleEngine, make_facts: MakeFacts) -> None:
@@ -653,6 +666,7 @@ def test_every_state_is_reachable_by_some_fact_combination(
         ),
         State.ESCALATED: make_facts(failed_tagged=True),
         State.PARKED_DECISION: make_facts(needs_decision_tagged=True),
+        State.PENDING_EXIT: make_facts(pending_exit=True),
     }
     assert set(cases) == set(State)  # every state has a case
     for expected_state, facts in cases.items():
@@ -672,7 +686,7 @@ _ALLOWED_ACTIONS = (
     RetryIncrement,
     EscalateExhausted,
     EscalateEgressDenied,
-    SweepLeak,
+    ResumeExit,
     FinalizeCleanup,
     RelinquishClaim,
     NoAction,
@@ -733,7 +747,7 @@ def _facts_from_row(row: tuple[object, ...]) -> LifecycleFacts:
         pr,
         build_failed,
         host,
-        teardown,
+        pending,
         attempt,
     ) = row
     return LifecycleFacts(
@@ -758,7 +772,7 @@ def _facts_from_row(row: tuple[object, ...]) -> LifecycleFacts:
         completed_pr_url=cast("str | None", pr),
         build_failed=cast(bool, build_failed),
         egress_denied_host=cast("str | None", host),
-        teardown_failed=cast(bool, teardown),
+        pending_exit=cast(bool, pending),
         attempt=cast(int, attempt),
         max_attempts=3,
     )
@@ -789,7 +803,7 @@ _FIELD_DOMAINS: tuple[tuple[object, ...], ...] = (
     _PRS,  # completed_pr_url
     _BOOLS,  # build_failed
     _HOSTS,  # egress_denied_host
-    _BOOLS,  # teardown_failed
+    _BOOLS,  # pending_exit
     _ATTEMPTS,  # attempt
 )
 
@@ -819,7 +833,7 @@ def test_decide_is_total_over_branch_driving_dimensions(engine: LifecycleEngine)
     tags, claim/predecessor/claim-scope status, the park-folding (phase/parked_state), the
     container triple (present/running/exit), liveness, the completion triple, the
     failure inputs, and the attempt-vs-budget boundary. The orthogonal
-    ``predecessor_withdrawn``, ``parked_tagged`` and ``teardown_failed`` flags (each handled by a dedicated
+    ``predecessor_withdrawn``, ``parked_tagged`` and ``pending_exit`` flags (each handled by a dedicated
     short-circuit, not interacting with the deep ladder) are held fixed here and
     exercised by their own tests plus the random sample. ``manifest_present`` and
     ``manifest_valid`` move together (the present-but-invalid split has its own
@@ -890,7 +904,7 @@ def test_decide_is_total_over_branch_driving_dimensions(engine: LifecycleEngine)
             pr,
             build_failed,
             host,
-            False,  # teardown_failed (held fixed; covered elsewhere)
+            False,  # pending_exit (held fixed; covered elsewhere)
             attempt,
         )
         _assert_decision_well_formed(engine.decide(_facts_from_row(row)))

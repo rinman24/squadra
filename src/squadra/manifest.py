@@ -83,6 +83,32 @@ class ManifestRead:
     manifest: OutcomeManifest | None
 
 
+def manifest_read_as_json(read: ManifestRead) -> dict[str, object]:
+    """Return what the host read of an ``outcome.json`` as JSON data, for the exit record.
+
+    Owned here so a change to the agent's outcome contract stops at this module
+    (Juval, ``2026-12-17-juval-sq7g2b-exit-record``). The agent's text is carried
+    as data, JSON-escaped and within the manifest's size cap; the tick never
+    reads it back.
+    """
+    manifest: OutcomeManifest | None = read.manifest
+    return {
+        "present": read.present,
+        "valid": read.valid,
+        "needs_decision": read.needs_decision,
+        "manifest": (
+            None
+            if manifest is None
+            else {
+                "parked_state": manifest.parked_state,
+                "pr_title": manifest.pr_title,
+                "pr_body": manifest.pr_body,
+                "qa_path": manifest.qa_path,
+            }
+        ),
+    }
+
+
 def manifest_path(workspace: Path) -> Path:
     """Return the Attempt's workspace's ``.squadra/outcome.json`` path."""
     return workspace / _SQUADRA_DIR / MANIFEST_FILENAME

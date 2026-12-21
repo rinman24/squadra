@@ -191,6 +191,10 @@ def test_build_seams_wraps_every_mutating_seam_in_dry_run(
     assert dry.remove_base_commit is not real.remove_base_commit
     assert dry.write_claimed_at is not real.write_claimed_at
     assert dry.write_fleet_stamp is not real.write_fleet_stamp
+    # The exit's host records (SQ7g2b): the pending exit and the exit record.
+    assert dry.write_pending_exit is not real.write_pending_exit
+    assert dry.delete_pending_exit is not real.delete_pending_exit
+    assert dry.write_exit_record is not real.write_exit_record
     # The import (a write during the gather, SQ7g2a) is the wrapped workspace's:
     # the decorator's own import, never the real adapter's.
     assert type(dry.workspace).import_commits is DryRunWorkspace.import_commits
@@ -199,6 +203,7 @@ def test_build_seams_wraps_every_mutating_seam_in_dry_run(
     assert dry.commits_present is not real.commits_present
     # ...while the fact-gathering READ seams stay real (pure reads, plan needs them).
     assert dry.read_manifest is real.read_manifest
+    assert dry.read_pending_exit is real.read_pending_exit
 
 
 def test_read_only_board_passes_reads_through(

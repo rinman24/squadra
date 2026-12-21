@@ -47,7 +47,6 @@ tick kept.
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 import os
 from pathlib import Path
 import re
@@ -56,6 +55,13 @@ import subprocess
 from typing import BinaryIO, Final, Protocol
 
 from squadra.constants import BUNDLE_SIZE_CAP_BYTES
+from squadra.domain import (
+    CommitsKept,
+    NoCommitsCause,
+    NoCommitsKept,
+    QuarantinedTip,
+    commits_clause,
+)
 from squadra.git_host import host_git_argv
 from squadra.manifest import BUNDLE_FILENAME, OverSizeCapError, open_agent_written_file
 from squadra.remote_auth import RemoteCredential, remote_git_argv
@@ -125,54 +131,6 @@ def import_scratch_repository_path(fleet_root: Path, item_id: int) -> Path:
     Workspace: no agent ever sees it.
     """
     return (fleet_root / str(item_id) / "import-scratch.git").absolute()
-
-
-@dataclass(frozen=True, slots=True)
-class QuarantinedTip:
-    """An Attempt's commits, kept: the tip its import wrote to its quarantine ref.
-
-    A Whole Value: ``attempt`` is the Attempt's number, ``ref`` its quarantine ref
-    in ``FLEET_HOME`` (built by :func:`quarantine_ref`, never by hand) and ``sha``
-    the full object name the ref held when the import read it back. Kept is not
-    verified: whether these are the Attempt's commits is decided from the
-    recorded base commit (:func:`squadra.engines.verify_quarantined_tip`).
-    """
-
-    attempt: int
-    ref: str
-    sha: str
-
-    def __post_init__(self) -> None:
-        """Refuse anything but a full, lowercase object name."""
-        if _FULL_SHA.fullmatch(self.sha) is None:
-            raise ValueError(f"a quarantined tip is a full object name, got {self.sha!r}")
-
-
-class NoCommitsCause(StrEnum):
-    """Why an Attempt kept no commits: a closed set of host-written phrases.
-
-    A ``cause``, not a ``reason``: each value is fixed text the host writes, so
-    nothing the agent controls ever reaches the board through it (Eric, N50).
-    ``NO_BUNDLE``'s phrase is N43's search string for the in-run checkpoint's
-    trigger; it is never reworded.
-    """
-
-    NO_BUNDLE = "no bundle handed over"
-    BUNDLE_REFUSED = "bundle refused: not a regular file the host could open"
-    BUNDLE_TOO_LARGE = "bundle too large: over the size cap"
-    IMPORT_REFUSED = "import refused: running as root"
-    IMPORT_FAILED = "import failed: the bundle could not be fetched"
-
-
-@dataclass(frozen=True, slots=True)
-class NoCommitsKept:
-    """An Attempt's import kept no commits, for a ``cause`` the host names."""
-
-    cause: NoCommitsCause
-
-
-# What an Attempt's import kept: the quarantined tip, or no commits and why.
-CommitsKept = QuarantinedTip | NoCommitsKept
 
 
 @dataclass(frozen=True, slots=True)
@@ -543,8 +501,8 @@ class BundleWorkspaceAccess:
         re-import on a later tick, with the bundle gone, leaves an earlier
         tick's tip kept (Juval, ledger N52).
 
-        Logs one line naming what was kept (the only record of a no-bundle exit
-        until SQ7g2b's board texts): this access knows whether the ref is real,
+        Logs one line naming what was kept (an exit's board text and exit
+        record state it too, from its pending exit): this access knows whether the ref is real,
         so the claim is made here, not by the tick. No git runs with the
         workspace as its working directory or as a repository argument: the
         bundle is read as a file, so the workspace's config, hooks and
@@ -724,13 +682,6 @@ class BundleWorkspaceAccess:
         if kept.returncode != 0:
             return NoCommitsKept(NoCommitsCause.IMPORT_FAILED)
         return QuarantinedTip(attempt=attempt, ref=ref, sha=sha)
-
-
-def commits_clause(kept: CommitsKept) -> str:
-    """Word what an import kept, as the import's log line states it."""
-    if isinstance(kept, NoCommitsKept):
-        return f"no commits kept: {kept.cause}"
-    return f"commits kept in quarantine ref {kept.ref}"
 
 
 def _log(message: str) -> None:

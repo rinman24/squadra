@@ -50,6 +50,7 @@ Juval's tests 1–5).
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 import fcntl
 import json
 import os
@@ -246,7 +247,9 @@ class JsonFileBoard:
 
     def add_comment(self, item_id: int, event: CommentEvent) -> None:
         """Record ``event`` as one JSON object: its kind and fields."""
-        rendered: str = json.dumps({"event": type(event).__name__, **asdict(event)})
+        rendered: str = json.dumps(
+            {"event": type(event).__name__, **asdict(event)}, default=_enum_value
+        )
 
         def write(board: _Board) -> None:
             self._item(board, item_id).comments.append(rendered)
@@ -583,3 +586,10 @@ def _int(raw: object, where: str) -> int:
     if not isinstance(raw, int) or isinstance(raw, bool):
         raise TypeError(f"{where} must be an integer, got {raw!r}")
     return raw
+
+
+def _enum_value(value: object) -> object:
+    """Serialize an enum field (a ``FailureEdge``) by its value; refuse anything else."""
+    if isinstance(value, Enum):
+        return value.value
+    raise TypeError(f"not JSON serializable: {type(value).__name__}")

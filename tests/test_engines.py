@@ -34,6 +34,7 @@ from squadra.engines import (
     parent_in_claim_scope,
     partial_item_disagreements,
     refusal_to_finish,
+    requeue_refusal,
 )
 
 
@@ -288,3 +289,27 @@ def test_a_partial_item_reports_queue_from_requested_and_refusal(
 ) -> None:
     report: PartialItemReport = PartialItemReport(7, "A:I1", requested, (), refusal)
     assert report.queue == queue
+
+
+# --- requeue_refusal: an exit's requeue, gated by the model (Juval, N57) ------
+
+
+@pytest.mark.parametrize(
+    ("current", "refused"),
+    [
+        (Lifecycle.ACTIVE, False),
+        (Lifecycle.QUEUED, False),  # a human already requeued it
+        (Lifecycle.DONE, True),  # delivered by hand, never undone
+        (Lifecycle.WITHDRAWN, True),  # terminal
+    ],
+)
+def test_an_exits_requeue_is_written_only_from_active_or_queued(
+    current: Lifecycle, refused: bool
+) -> None:
+    assert (requeue_refusal(current) is not None) is refused
+
+
+def test_a_withdrawn_requeue_refusal_is_the_models_own_wording() -> None:
+    with pytest.raises(TransitionRefusedError) as raised:
+        check_transition(Lifecycle.WITHDRAWN, Lifecycle.QUEUED)
+    assert requeue_refusal(Lifecycle.WITHDRAWN) == str(raised.value)

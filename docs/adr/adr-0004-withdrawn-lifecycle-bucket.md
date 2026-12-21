@@ -46,7 +46,10 @@ tick; the second never does.
    **relinquishes** the claim, a third thing.
    - The tick gathers WITHDRAWN items that still carry the fleet's `claimed`
      tag, alongside QUEUED, ACTIVE and DONE. An unclaimed withdrawn item is
-     not the fleet's and is not gathered.
+     not the fleet's and is not gathered. *(Amended 2026-12-19, board-writes
+     SQ7g2b, ledger N57.)* An unclaimed withdrawn item with a pending exit
+     stays the fleet's until its exit ends, and its resumed exit writes no
+     lifecycle state: a requeue is written only from ACTIVE or QUEUED.
    - The engine's first guard (step 0, above the tag guards) derives
      `withdrawn-in-flight` with `RelinquishClaim` for a fleet-claimed WITHDRAWN
      item, whatever its `failed`, `needs-decision` and parked facts: closure

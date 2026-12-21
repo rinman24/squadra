@@ -538,7 +538,7 @@ class GhApiGitHub:
                 "POST",
                 f"repos/{self._board.repository}/issues/{item_id}/comments",
                 "-f",
-                f"body={render_github_markdown(event, self._tags)}",
+                f"body={render_github_markdown(event, self._tags, item_id)}",
             ]
         )
 

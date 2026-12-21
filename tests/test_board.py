@@ -27,10 +27,8 @@ from squadra.board import (
 from squadra.config import ClaimScope
 from squadra.domain import (
     Claimed,
-    Escalated,
     Finalized,
     Lifecycle,
-    Reaped,
     RolledBack,
     Tags,
     WorkItem,
@@ -380,7 +378,9 @@ def test_completed_pr_url_returns_none_when_there_is_no_completed_pr() -> None:
 
 def test_render_claimed() -> None:
     html: str = render_ado_html(
-        Claimed(runner_id="r3", branch="feat/increment-7-x", when="2026-06-12T00:00:00Z"), _TAGS
+        Claimed(runner_id="r3", branch="feat/increment-7-x", when="2026-06-12T00:00:00Z"),
+        _TAGS,
+        7,
     )
     assert "claimed by supervisor" in html
     assert "<code>r3</code>" in html
@@ -388,34 +388,22 @@ def test_render_claimed() -> None:
 
 
 def test_render_rolled_back() -> None:
-    html: str = render_ado_html(RolledBack(reason="runner launch failed"), _TAGS)
+    html: str = render_ado_html(RolledBack(reason="runner launch failed"), _TAGS, 7)
     assert "runner launch failed" in html
     assert "claim rolled back" in html
 
 
 def test_render_finalized() -> None:
     html: str = render_ado_html(
-        Finalized(pr_url="https://x/pr/9", branch="feat/increment-7-x"), _TAGS
+        Finalized(pr_url="https://x/pr/9", branch="feat/increment-7-x"), _TAGS, 7
     )
     assert "finalized" in html
     assert '<a href="https://x/pr/9">https://x/pr/9</a>' in html
     assert "<code>feat/increment-7-x</code>" in html
 
 
-def test_render_reaped() -> None:
-    html: str = render_ado_html(Reaped(evidence="no heartbeat for 30m", attempt=2), _TAGS)
-    assert "reaped" in html
-    assert "no heartbeat for 30m" in html
-    assert "attempt 2" in html
-
-
-def test_render_escalated_references_the_failed_tag() -> None:
-    html: str = render_ado_html(Escalated(attempt=4, cap=3), _TAGS)
-    assert "retry cap exhausted" in html
-    assert "cap 3" in html
-    # The escalation message names the configured failed tag.
-    assert f"<code>{_TAGS.failed}</code>" in html
-    assert "fleet:failed" in html
+# The ending texts (Reaped, Relinquished, Escalated, the declined claim) are
+# pinned word for word in both dialects in tests/test_ending_texts.py.
 
 
 def test_add_comment_renders_the_event_and_posts_via_discussion() -> None:
@@ -424,7 +412,7 @@ def test_add_comment_renders_the_event_and_posts_via_discussion() -> None:
     call: list[str] = runner.calls[-1]
     assert "--discussion" in call
     posted: str = call[call.index("--discussion") + 1]
-    assert posted == render_ado_html(RolledBack(reason="boom"), _TAGS)
+    assert posted == render_ado_html(RolledBack(reason="boom"), _TAGS, 70)
 
 
 # --- validate_config ----------------------------------------------------------

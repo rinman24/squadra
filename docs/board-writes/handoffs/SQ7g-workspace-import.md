@@ -104,17 +104,25 @@ writing it in.
     in this code): `fleet_root/<item>/pending-exit.json`,
     `PENDING_EXIT_FILENAME`, `PendingExit`, seams `write_pending_exit` /
     `read_pending_exit` / `delete_pending_exit`; the fact is `pending_exit`.
-  - The **manifest read** (the class is already `ManifestRead`):
-    `manifest-read-<n>.json` from `manifest_read_filename(attempt)`, seam
-    `write_manifest_read`. Whether it carries `commits_kept` and becomes the
-    exit record, `exit-<n>.json`, is SQ7g2b's question for Juval (Rich, N50).
+  - The **exit record** (Juval, 2026-12-17; Rich adopted it on 12-18):
+    `fleet_root/<item>/exit-<n>.json`, from `exit_record_filename(attempt)` (no
+    constant; the name is keyed, like the quarantine ref), type `ExitRecord`,
+    seam `write_exit_record`, with no read or delete seam. It holds the
+    manifest read as its field `manifest_read`. Defined once, in
+    `ExitRecord`'s docstring.
+  - **The gather's import** (Juval, 2026-12-19, Finding A; Eric named it):
+    `IncrementView.gather_import: CommitsKept | None`, `None` when the gather
+    didn't import. Observed this tick; only an exit begun this tick reads it,
+    and only a `QuarantinedTip` is carried into `PendingExit.commits_kept`,
+    before the import step. Never "gathered commits kept": `commits_kept`
+    names the exit's record, which only grows.
   - `CommitsKept = QuarantinedTip | NoCommitsKept(cause: NoCommitsCause)`; the
     field on every ending record is `commits_kept`. `NoCommitsCause` is a
     closed enum of host-written phrases: `NO_BUNDLE` "no bundle handed over"
     (verbatim: it is N43's search string), `BUNDLE_REFUSED`, `IMPORT_REFUSED`,
     `IMPORT_FAILED`. A closed set is a `cause`; `reason` means free text.
   - `Ending` (N47's five), `_end_claim` (the one function that writes an
-    ending), `ExitStep` (`TEAR_DOWN`, `IMPORT_COMMITS`, `WRITE_MANIFEST_READ`,
+    ending), `ExitStep` (`TEAR_DOWN`, `IMPORT_COMMITS`, `WRITE_EXIT_RECORD`,
     `REMOVE_WORKSPACE`), `evidence_of(edge)` with `Reaped.edge: FailureEdge`.
   - `_escalate_at_claim` → `_decline_claim`, writing N47's
     `AttemptBudgetExhausted(charged, attempt_budget)`.
@@ -531,7 +539,9 @@ board tests.
 - **First: `/ask-juval` by hand on the exit record** (Rich, N50): does the
   persisted file carry `commits_kept` and become the Attempt's exit record,
   `exit-<n>.json`, or stay the manifest read, `manifest-read-<n>.json`?
-  Record the answer and Rich's Choice before writing the file.
+  Record the answer and Rich's Choice before writing the file. *Answered
+  (N57):* the exit record, `exit-<n>.json`, under Juval's five rules; Rich
+  adopted it as written on 2026-12-18.
 - **The triggers onto N47's endings** (Juval's table):
 
   | Trigger | Ending | Charged | SQ7g2b | Left for SQ14 |
@@ -545,14 +555,17 @@ board tests.
   | `_decline_claim` | none: `AttemptBudgetExhausted` | — | its own record, charged = `status.attempt` | charged count from the board |
 
 - **The exit, in four steps** (Juval). (1) Decide the ending. (2) Write the
-  pending exit. (3) Teardown → import → write the manifest read (or exit
-  record) → remove the workspace, each only after the previous one worked.
+  pending exit. (3) Teardown → import → write the exit record → remove the workspace, each only after the previous one worked. An Attempt's exit imports only while nothing is kept: a tip the gather kept is carried in (N57).
   (4) Write the ending through `_end_claim` (today tags, state and comment;
   SQ14 swaps its body for the adapter verb), then delete the pending exit.
   Board writes come after removal, because the texts state what the steps
-  did. The stored ending is written as decided, even if the board changed
-  meanwhile; a refused write is reported per item (N25). While an exit is
-  pending, the item stays claimed and counts against the runner cap.
+  did. The stored ending (its kind, n, commits and charge) is written as
+  decided, even if the board changed meanwhile. Its requeue is a
+  model-gated transition from the item's bucket now: written only from
+  ACTIVE or QUEUED, and otherwise refused and reported per item (N25), on
+  every adapter, with no Reaped comment (Juval, N57). While an exit is
+  pending, the item stays the fleet's (claimed, or with its pending-exit
+  file) and counts against the runner cap.
 - **The pending exit** (`pending-exit.json` in `fleet_root/<item>/`,
   `PendingExit`) stores the ending (`Ending`), n, the edge, `attempt_budget`,
   each completed `ExitStep` and the import's result. A resume starts at the
@@ -587,15 +600,17 @@ board tests.
   or "no commits kept: <cause>"); the `last_error` lines wherever a status
   file exists. Gone: n + 1, "retry cap", "triage via the status file" and the
   clean-restart recipe. The egress text names no host.
-- **Retention of the manifest read:** as `status.json` beside it; nothing
-  deletes it.
+- **Retention of the exit record:** as `status.json` beside it; nothing
+  deletes it; a later Attempt with the same n overwrites it.
 - ADR-0002 addendum §2: "every exit short of finalize removes the workspace"
   becomes true (egress-escalate didn't); remove its SQ7g1-interim sentence.
 - Tests: Juval's exit test (plant a marker as the workspace's
   `core.fsmonitor` and `core.pager` and a symlink pointing out of it; run each
   of the five triggers plus one interrupted and rerun exit; the marker never
-  fired, the ref resolves to the Attempt's tip, the manifest read is
-  persisted, the workspace is gone, the symlink's target is intact). Juval's
+  fired, the ref resolves to the Attempt's tip, the exit record is
+  persisted, and `commits_clause` of its `commits_kept` equals the board
+  text's commits clause; plus Juval's planted-record test, and the record
+  survives the next claim's delete of `<item>/n`; the workspace is gone, the symlink's target is intact). Juval's
   fail-once tests: a fake sandbox whose teardown fails once (workspace and
   pending exit survive that tick; the next tick resumes, tears down and
   removes; the pending exit goes), then the same with `remove_workspace`
@@ -606,7 +621,7 @@ board tests.
   with a kept ref and without, after a real exit; the number after "Attempt"
   equals the ref's n, the named ref resolves in `FLEET_HOME`, and "no commits
   kept: " appears exactly when the ref doesn't exist. The dry-run
-  exhaustiveness test covers the pending-exit and manifest-read seams.
+  exhaustiveness test covers the pending-exit and exit-record seams.
 
 Cut line: the pending exit carrying the decided ending, the `pending_exit`
 fact, the ordered exit with the ending last, the four callers plus timeout,
