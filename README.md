@@ -453,7 +453,10 @@ board, naming Attempt n and what was kept ("commits kept in quarantine ref …"
 or "no commits kept: <cause>"). The decided ending is first written to
 `fleet_root/<item>/pending-exit.json`; if a step fails, that file stays, the
 item stays claimed (and counts against the runner cap), the tick reports it
-`pending-exit`, and the next tick resumes from the step that failed. Each
+`pending-exit`, and the next tick resumes from the step that failed. A pending
+exit whose item has left every board listing (deleted, or moved off the
+project) still counts against the runner cap and is reported every tick; tear
+its containers down and delete the file by hand. Each
 finished exit leaves `fleet_root/<item>/exit-<n>.json` for a human to triage:
 the ending, the edge, the attempt budget, what the import kept (a quarantined
 tip's sha survives the next claim's delete of its ref) and what the host read of
