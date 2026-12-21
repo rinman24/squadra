@@ -338,3 +338,35 @@ def _run_tick_over(shape: Shape, config: SquadraConfig) -> None:
         auth_ok=lambda: True,
     )
     assert run_tick(seams, config) == 0
+
+
+def test_on_ado_a_close_landing_during_the_requeue_is_overwritten_residual_a(
+    tmp_path: Path,
+    make_config: Callable[..., SquadraConfig],
+    make_status: Callable[..., FleetStatus],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Residual (a), pinned so it isn't forgotten (Juval, N57, round three): ADO has
+    # no conditional write (N10), so a close landing between the gather and the
+    # requeue's write is overwritten. GitHub refuses it instead (the N25 contract).
+    shape: Shape = _ado(Lifecycle.ACTIVE)
+    board = shape.board
+    assert isinstance(board, AdoShapedFakeBoard)
+    write_state: Callable[[int, Lifecycle], None] = board.set_state
+
+    def _closed_first(item_id: int, state: Lifecycle) -> None:
+        shape.move(Lifecycle.DONE)  # a human, in the window
+        write_state(item_id, state)
+
+    config: SquadraConfig = make_config(
+        fleet_root=tmp_path / "fleet-root", workspace_dir=tmp_path / "workspaces"
+    )
+    board.set_state = _closed_first  # type: ignore[method-assign]
+    outcome: Outcome = _run(
+        TRIGGERS["reaped"], Lifecycle.ACTIVE, shape, config, make_status, capsys
+    )
+
+    # The requeue overwrote the human's Done, and the Reaped text was posted.
+    assert outcome.state_writes == (Lifecycle.QUEUED,)
+    assert outcome.bucket is Lifecycle.QUEUED
+    assert outcome.comments == 1

@@ -390,7 +390,10 @@ class PendingExit:
     ``completed``, with this n, never a recomputed one, and writes this ending
     even if the board changed meanwhile. It holds no path: the workspace to
     remove is recomputed from ``workspace_dir`` and the branch. It holds nothing
-    the agent wrote. The file exists exactly while the exit is pending.
+    the agent wrote. The file exists while the exit is pending, and until its
+    deletion works. The ending is written at least once: every write in it is
+    idempotent except the comment, which repeats once per tick in which the
+    delete failed. SQ14 makes it once (Juval, N57, round three).
     """
 
     ending: Ending

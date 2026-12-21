@@ -670,7 +670,14 @@ def run_tick(seams: TickSeams, config: SquadraConfig) -> int:
         views: list[IncrementView] = gathered.views
         for refused in gathered.refused:
             _log(f"#{refused.item.item_id} left alone this tick — {refused.reason}")
-        held: tuple[int, ...] = _held_inflight(gathered.refused, config)
+        orphans: tuple[int, ...] = _orphaned_pending_exits(gathered, config)
+        for orphan in orphans:
+            _log(
+                f"#{orphan} has a pending exit but is in no board listing; its containers may "
+                "still be up; counted against the runner cap. Tear it down and delete the "
+                "file by hand"
+            )
+        held: tuple[int, ...] = _held_inflight(gathered.refused, config) + orphans
         if _claim_work_pending(views, config, held):
             # Both probes guard the claim/launch path only (finalize + reap never
             # claim and never touch this auth). The remote probe runs first and
@@ -699,6 +706,32 @@ def _held_inflight(refused: Sequence[RefusedIncrement], config: SquadraConfig) -
     parsed, and its containers may still be up.
     """
     return tuple(r.item.item_id for r in refused if _may_be_up(r.item, r.lifecycle, config))
+
+
+def _orphaned_pending_exits(gathered: TickGather, config: SquadraConfig) -> tuple[int, ...]:
+    """Ids with a pending-exit file whose item is in no board listing this tick.
+
+    A pending exit's containers may be up until its teardown has worked, so it
+    counts against the runner cap whether or not its item is still listed
+    (deleted, moved off the project, its state mapped away). Nothing else is
+    done for it: the import and the removal need the branch, and the ending a
+    board item; SQ10's claim record lets its exit finish host-side (Juval, N57,
+    round three). Counting more only narrows claiming.
+    """
+    if not config.fleet_root.is_dir():
+        return ()
+    seen: set[int] = {v.item.item_id for v in gathered.views} | {
+        r.item.item_id for r in gathered.refused
+    }
+    return tuple(
+        sorted(
+            int(child.name)
+            for child in config.fleet_root.iterdir()
+            if child.name.isdigit()
+            and int(child.name) not in seen
+            and os.path.lexists(child / PENDING_EXIT_FILENAME)
+        )
+    )
 
 
 def _still_the_fleets(item: WorkItem, config: SquadraConfig) -> bool:
@@ -1234,9 +1267,11 @@ def _run_exit(
       the pending exit; never re-derived.
     - ``view.gather_import``: observed now, read only by :func:`_begin_exit`,
       in the tick that decided the exit.
-    - ``view.branch(config)``: observed now, from the status file's branch,
-      which no write changes during a claim; the workspace guard checked it
-      this tick (N45).
+    - ``view.branch(config)``: observed now. It comes from the status file where
+      one exists. Without one (the contained flow until SQ10) it is derived
+      from the item's title now, which a human can edit after the claim, so the
+      import and the removal can miss the Attempt's workspace. SQ10's claim
+      record closes this (Juval, N57, round three).
     - ``view.lifecycle``: observed now: the requeue is a transition from the
       bucket the item is in now, and DONE keeps ``claimed`` for finalize.
     - ``view.item.tags``: observed now: Relinquished drops the fleet tags the
@@ -1261,7 +1296,12 @@ def _run_exit(
         except OSError as exc:
             _log(f"exit: could not record {step.value} for #{item_id} ({exc}); resumes next tick")
             return
-    _end_claim(seams, config, view, pending)
+    if not _end_claim(seams, config, view, pending):
+        _log(
+            f"exit: #{item_id} Attempt {pending.attempt}'s ending was not written; its pending "
+            "exit is kept and next tick's bucket decides it"
+        )
+        return
     try:
         seams.delete_pending_exit(item_id, config.fleet_root)
     except OSError as exc:
@@ -1354,7 +1394,7 @@ def last_error_of(event: EndingEvent) -> str:
 
 def _end_claim(
     seams: TickSeams, config: SquadraConfig, view: IncrementView, pending: PendingExit
-) -> None:
+) -> bool:
     """Write an exit's ending, as decided: the one function that writes an ending.
 
     Last in the exit, after the workspace is removed, because the texts state
@@ -1363,9 +1403,16 @@ def _end_claim(
     stored ending (its kind, n, commits and charge) is written even if the board
     changed meanwhile, but its requeue is gated by the model from the item's
     bucket now (:func:`squadra.engines.requeue_refusal`): written only from
-    ACTIVE or QUEUED. A requeue the model or the board refuses gets no Reaped
-    comment (its text says "Requeued."), and the refusal is reported for this
-    item (N25; Juval, N57).
+    ACTIVE or QUEUED. A requeue the model refuses gets no Reaped comment (its
+    text says "Requeued."), and the refusal is reported for this item (N25;
+    Juval, N57). The requeue is written before anything else: if the board
+    refuses it, its bucket changed since the gather and the refusal doesn't say
+    to what, so nothing more is written and this returns ``False``; the pending
+    exit stays and next tick's bucket decides (Juval, N57, round three).
+
+    The ending is written at least once: every write in it is idempotent except
+    the comment, which repeats once per tick in which the pending exit's delete
+    failed. SQ14's board-held claim makes it once.
 
     An ending drops ``claimed`` only when it hands the item to a successor: the
     queue (a written requeue), or a human (Escalated's ``failed`` tag and text;
@@ -1373,7 +1420,7 @@ def _end_claim(
     (DONE) has only finalize, so ``claimed`` stays and finalize runs when the
     PR merges (Juval, N57, round two).
 
-    - Reaped: requeued (``claimed`` dropped, the item moved to QUEUED).
+    - Reaped: requeued (the item moved to QUEUED, then ``claimed`` dropped).
     - Escalated: tagged ``failed``, keeps its state, ``claimed`` dropped last.
     - Relinquished: writes no lifecycle state (ADR-0004); the other fleet tags
       dropped, ``claimed`` last. The branch, any PR and the status file stay.
@@ -1395,15 +1442,20 @@ def _end_claim(
                 _record_last_error(seams, config, view, event, parked_state=None)
                 _log(f"requeue refused for #{item_id}: {refusal}; left to finalize")
                 _log(f"exit: #{item_id} {last_error_of(event)}")
-                return
+                return True
+            if refusal is None and not _set_state_or_report(
+                seams, item_id, Lifecycle.QUEUED, "requeue"
+            ):
+                # The board refused: its bucket changed since the gather, and the
+                # refusal doesn't say to what. Write nothing more; next tick's
+                # bucket decides (Juval, N57, round three).
+                return False
             _record_last_error(seams, config, view, event, parked_state="failed")
             seams.board.remove_tag(item_id, config.tags.claimed)
             if refusal is not None:
                 _log(f"requeue refused for #{item_id}: {refusal}; left as the board has it")
                 _log(f"exit: #{item_id} {last_error_of(event)}")
-                return
-            if not _set_state_or_report(seams, item_id, Lifecycle.QUEUED, "requeue"):
-                return
+                return True
             seams.board.add_comment(item_id, event)
         case Escalated():
             _record_last_error(seams, config, view, event, parked_state=None)
@@ -1418,6 +1470,7 @@ def _end_claim(
             seams.board.add_comment(item_id, event)
             seams.board.remove_tag(item_id, config.tags.claimed)
     _log(f"exit: #{item_id} {last_error_of(event)}")
+    return True
 
 
 def _record_last_error(
