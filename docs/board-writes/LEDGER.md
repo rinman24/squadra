@@ -82,7 +82,7 @@ Statuses start with `todo`, `in progress`, `in review`, `done`, `blocked`,
 | SQ11 | The fleet-host's layout, now that it may host many fleets (Rich, 2026-12-06: provisioned "a long time ago, before squadra", for one application, gswa-backend, called `app-backend` in squadra's docs; squadra "may be working across many repos and projects at a time"). As provisioned: `FLEET_HOME=/opt/squadra/app-backend`, `/opt/squadra` an ordinary directory cloud-init creates and hands to `azureuser`, no data disk, mount or symlink, app-backend cloned in place by the first `fleet-tick`, the default workspaces at `/opt/squadra/app-backend.workspaces` on the OS disk (N45, second review, C). One `fleet-host.env` naming one fleet, one venv and one `PINNED_VERSION` for the host, though the units are already per fleet (SQ5g, SQ5g2). `/ask-juval` on the layout (per-fleet vs host-wide, a data disk, what changes in squadra vs provisioning, and when), then `/ask-eric` on its names; Rich rules; ledger, rows and build rows follow. No code, no VM start | — (N34–N36, N42, N45, N47, N49) | The ledger-sync session (`handoffs/SQ11-pre-ledger-sync.md`) done; not alongside another board-writes unit; its note is N49 (the sync took N48) |  |  | done (PR #88); N49 (ruled 2026-12-11). Build rows SQ17–SQ19 |
 | SQ12 | Glossary and ADR-0007 for N47, before any code. GLOSSARY.md: Eric's entries Host, Holder, Claim, Fleet lease and Rehost; the Attempt amendment (charged = ran and failed; declined and rolled-back claims are not Attempts; the five endings); Relinquish's three fixes; "claim budget" and "attempt budget" in full. ADR-0007, parallel hosts (i′): one host at a time through the fleet lease, the contract, the closed ending set and the records that are not endings, the charge rule, the must-do and must-not lists, deferral (ii) with its triggers, (iii) deferred indefinitely. `/domain-modeling` for the glossary, Eric reviews. No code. **N49 adds:** Eric's revised Host entry, and Fleet home and Fleet root (Fleet root with Juval's note: until SQ7i, the default on hosts without an explicit `FLEET_ROOT` is inside the fleet home); strike Fleet's last sentence ("fleet host" retires for Host; "fleet-host" names only the VM kind `docs/fleet-host/` provisions); ADR-0007 calls fleet_root "host-local, never shared, never copied by a rehost", not "cache". **N50 adds (Eric):** one Attempt entry merged from three sources: Eric's 2026-10-29 text (confirmed by Rich, never entered: the quarantine ref among its parts, "once pushed, its branch and PR", "ends the same way", "unless the fleet escalates it"), N47's (charged = Reaped or Escalated; Eric's 12-07 "Reaped" draft is superseded) and "declined"; decide whether config's `max_attempts` keeps its name | — (N47, N49, N50) | N47; after SQ7g2a and before SQ7g2b (Rich, N50) |  |  | done (PR #97); N56 |
 | SQ13 | Credential, per N47 and claude-skills T2-D13, scoped by N48 (Juval, adopted 2026-12-11). **One change before the first run on any machine logged in to `gh` as `rinman24`:** (c1) the static credential Utility `token(repository) -> (token, expires_at)`, its source configured on the host; (a) no fallback to `gh`'s own login, at the transport: every `gh` and git call gets an explicit environment built from the Utility, never a copy of `os.environ`; the token never enters squadra's own environment; github.com's git helper reads an environment variable like ADO's (`remote_auth.py:89`), not `gh auth git-credential` (`remote_auth.py:92-97`); `gh`'s stored login is unreachable (e.g. its config directory pointed at an empty one); with no credential, nothing calls `gh`. It covers every squadra process that touches GitHub: `start`, the tick, `init --check` and every `squadra board` verb; (b) docker's environment as an allowlist (what `docker` needs, established by running it, plus `FLEET_WORKSPACE`), not a strip list (`sandbox.py:158-164`); (e) refuse a fleet whose `repository` owner and `project_owner` differ, case-folded (claude-skills T2-D13 (1); `config.py:148-149`); (f) the loader refuses a credential key in `squadra.toml` (it lives in the repo agents write). Fix the text that instructs the fallback: `supervisor.py:247`, `scaffold.py:182`, `github_board.py:6`, `remote_auth.py:17-19`. **Acceptance** (claude-skills T2-D15 (4) (b1) cites it): hermetic, rows 1–6 of Juval's table (board-knowledge `sessions/2026-12-11-juval-sq13-credential-gate-scope.md`, Q3), a stub `gh` logged in as `rinman24` and a recording `DockerRun`; rows 1–3 are the security gate. Live, (b1) as T2-r5's first observation: the fleet's first board edit and first PR are recorded as the App, and with the credential removed `squadra start` refuses. **After the first run:** (c2) the App-minted Utility, before T2-r5 runs unattended only if one squadra process outlives a token (Juval's 12-06 blocking question 2, unanswered); (d) README Install, one line: create an agent PR author for your trust domain before installing. **N49:** the credential source and the host id live in the unit user's `~/.config/squadra/config.toml` (`[host] id`), so goss's smoke runs as that user (SQ18); SQ7h's allowlist lands beside SQ13 before gswa-backend's first live run, and Rich adds CODEOWNERS for `/.squadra/` and `/squadra.toml` on gswa-backend's `main` (GitHub `genshift`) before it; SQ19 follows (e) | — (N47, N48, N49) |  | Before the first run on a machine logged in to `gh` as Rich |  | split into SQ13a, SQ13b and SQ13c |
-| SQ13a | SQ13's (b) and (e): docker's environment as an allowlist, and the loader refuses a fleet whose `repository` owner and `project_owner` differ, case-folded. The details are in SQ13's row and the handoff. ~0.5 d | — (N38, N47, N48) |  | Before the first run on a machine logged in to `gh` as Rich. Decision 1 in the handoff ruled first | SQ13-credential-gate.md#SQ13a | todo |
+| SQ13a | SQ13's (b) and (e): docker's environment as an allowlist, and the loader refuses a fleet whose `repository` owner and `project_owner` differ, case-folded. The details are in SQ13's row and the handoff. ~0.5 d | — (N38, N47, N48) |  | Before the first run on a machine logged in to `gh` as Rich. Decision 1 in the handoff ruled first | SQ13-credential-gate.md#SQ13a | built, in review; N58 |
 | SQ13b | SQ13's (c1), (a), (f), the stale texts and (d): the credential Utility and its host config, and no fallback to `gh`'s login, at the transport. The details are in SQ13's row and the handoff. ~1.5–2 d | — (N47, N48, N49) | SQ13a | Before the first run on a machine logged in to `gh` as Rich. Decisions 2 to 4 in the handoff ruled first | SQ13-credential-gate.md#SQ13b | todo |
 | SQ13c | SQ13's (c2): the App-minted Utility. Not needed if the credential command (the handoff's decision 2) can mint a token itself. Not priced | — (N47, N48) | SQ13b | After the first run; only if the credential command can't mint |  | todo |
 | SQ14 | The claim contract (i′), per N47: must-do items 1–7; the charged count and `AttemptBudgetExhausted`; endings name Attempt n; Escalated's cause; `Escalated.cap` → `attempt_budget`; the property test. Answer Juval's conditional-write question before the lease record's format is frozen. **N49:** the ADO board adapter is frozen until here. If no ADO-board fleet is planned within SQ14's horizon, unregister `ado` from `PROVIDERS` and remove `AzCliAdo` and its conformance tests (the seam, the registry and the contract suite stay); otherwise ADO gets the claim contract, priced at SQ14's handoff. The host id stamp is `fleet_root/host-id`, beside `fleet-name`. **N50:** PR-stage Attempts ruled (Rich): a review answer is a fresh Attempt, so once its PR opens a PR-stage Attempt is held by the fleet with no host (SQ20 designs the path). `end_claim` becomes `_end_claim`'s body (SQ7g2b). A rehost drains the source's pending exits, then runs the same exit on the source before `end_claim(…, Rehosted)`. The Escalated and declined-claim texts name the holder's host beside `FLEET_HOME` (Eric) **N56:** build ADR-0007's contract, which replaces N47's `hold_fleet`, `surrender_fleet` and two-outcome `claim`, and its must-do list, which adds to N47's seven. A rehost never touches the credential. Renewal starting values (Juval): every tick, expiring after 10 tick intervals; refuse a tick interval too long for the expiry. PR-stage Attempts stop counting against the runner cap in the same change that adds the PR-stage cap. Rename `max_attempts` → `attempt_budget` and `FLEET_MAX_ATTEMPTS` → `FLEET_ATTEMPT_BUDGET`, refusing the old variable. Board texts: Relinquished's PR-stage form (Eric); a Rehosted text with a forced form; the host in the shared commits clause, not only in Escalated and the declined claim; where a text points at `<item>/*`, say that each Attempt's own comment names its host. Juval at the handoff: ADR-0007's open list. His and Eric's test lists are in their 2026-12-16 sessions **N57 (Juval, PR #98's second review):** `end_claim` must not end a claim without a successor: a Reaped ending whose requeue is refused on DONE keeps the holder (`claimed`) for finalize, or SQ14 reintroduces the defect. Price a review allowance of about 20% for a unit whose state survives across ticks (SQ7g2b's two rounds). **N57 round three (Juval):** correct that allowance to ~35% (SQ7g2b's three rounds came to ~38%), and apply the three-part admission rule from SQ14's first review round. Acceptance: an exit whose pending-exit delete fails for k ticks writes its ending once (board-held claim; all three board shapes). Must-do 4 adds: represent "Attempt n has ended; the Increment awaits finalize" apart from "Attempt n is in flight" (test: Reaped on DONE, then DONE → ACTIVE: no cap slot, no exit, `exit-n.json` byte-identical, a state that names it). Eric: qualify the Quarantine ref entry's merge deletion to Increments the fleet still holds when the PR merges; an Escalated Attempt hands its refs to a human. `end_claim` takes no `IncrementView` | — (N47, N49, N50) | SQ12, SQ7g2b |  |  | todo |
@@ -1348,6 +1348,8 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
   `docker compose` a scrubbed environment built from `agent_environ`) is a
   separate decision; no row until Rich asks for one. Found by Juval in SQ7b,
   checked on `main` `4a80ed5`.
+  **Closed by SQ13a (N58):** `ComposeSandbox` hands `up` the injected
+  `agent_environ` and every docker call an allowlist of the host's environment.
 - N39 (claude-skills DB-D18–DB-D21, rulings after T1): **squadra builds
   structure; it doesn't design it.** Rich ruled four of Juval's answers on
   Löwy's decomposition (board-knowledge `sessions/2026-10-28-juval-where-enforce-service-decomposition.md`,
@@ -2841,6 +2843,66 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
     - Schedule: SQ7g2b came to ~2.55 d against the ~2 d ceiling (~28% over);
       review fixes ran ~38% of the build. SQ14 and SQ10 carry a ~35% allowance.
 
+- N58 (SQ13a, docker's environment and the owner check, 2026-12-28): **every
+  docker call gets an allowlist of the host's environment; only `up` adds the
+  agent's secrets, injected from `agent_environ`; a fleet's repository and board
+  share an owner.** Source: board-knowledge
+  `sessions/2026-12-28-juval-sq13a-docker-api-key.md` (uncommitted).
+  - **Decision 1** (Juval, method; Rich, 2026-12-28: "Go with option B"). The
+    API key is not in docker's allowlist. The allowlist is what the docker client
+    needs; the agent's secrets are a separate projection that changes for other
+    reasons. `ComposeSandbox(agent_env=...)` merges it into `up`'s environment
+    only, beside `FLEET_WORKSPACE`. Option A (`launch` reading
+    `os.environ["ANTHROPIC_API_KEY"]`) was rejected: it leaves `agent_environ`
+    dead and N38 open. A compose `secrets:` file or an env file was rejected: a
+    new Resource, a changed consumer contract, a secret on disk.
+  - **Juval's blocking question, answered from the code.** `squadra tick` and
+    the tmux ticker (`start` → `fleet-tick.sh` → `python -m squadra.supervisor`)
+    launch real sandboxes without Key Vault. So there are two sources:
+    `fleet-tick` passes `secrets.agent_environ(fleet_secrets)` to
+    `supervisor.main(agent_env=...)`; with none, `main` uses
+    `secrets.agent_environ_from_host()`, the same projection over the operator's
+    environment (the key alone, `{}` when unset). Juval's shape was a secrets
+    ResourceAccess with two adapters both returning `FleetSecrets`; that type
+    requires the ADO PAT, which a GitHub or fake fleet doesn't have, so both
+    projections live in `secrets.py` instead and return the agent's environment
+    directly. **Flagged for Rich's review.** The supervisor's own environment is
+    unchanged (Juval: reducing it is a separate row; the host-side `claude`
+    preflight may need the key).
+  - **Built.** `DOCKER_ENV_ALLOWLIST` (`PATH`, `HOME`, `DOCKER_HOST`,
+    `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`, `DOCKER_TLS`,
+    `DOCKER_TLS_VERIFY`, `DOCKER_API_VERSION`, `DOCKER_DEFAULT_PLATFORM`, the
+    three proxy variables, from the docker CLI's reference) and
+    `docker_environ(host)`; `_COMPOSE_FILE_ENV` is gone, every `COMPOSE_*`
+    dropped. The seam: `DockerRun` now receives docker's whole environment, built
+    by `ComposeSandbox._environ` above it (`host_env` injectable, default
+    `os.environ` read per call); `_run_docker` inherits nothing. (e):
+    `config.same_trust_domain` and `trust_domain_refusal` (for SQ19), called by
+    `_resolve_github`; the `ConfigError` names both owners and says a fleet
+    serves one trust domain. ADR-0002 §11 now says what enforces the projection.
+  - **Tests.** Acceptance row 3 (`GH_TOKEN`, `GITHUB_TOKEN`, a made-up name,
+    the PAT, `DOCKER_CUSTOM_HEADERS` and the host's own API key: no value in any
+    call's environment, keys within the allowlist, `up` adds exactly
+    `FLEET_WORKSPACE` and the key). Juval's layer 1 (the agent's key in exactly
+    one call, `up`) and layer 2 (`_run_docker` hands `subprocess.run` exactly
+    its `env`). Row 5 (refused; accepted when only case differs). The wiring:
+    `fleet-tick` passes `{ANTHROPIC_API_KEY}` alone, `main` projects the host,
+    `build_seams` gives it to `ComposeSandbox`.
+  - **Not checked live.** No docker on Rich's Mac (SQ10). Juval's correction:
+    a missing allowlist variable fails `up` safe (claim rolled back) but fails
+    `down -v` as `teardown-failed`, a non-blocking leak; SQ10's VM start must run
+    `down -v` under the allowlist as well as `up`.
+  - **Consumers' compose files, for Rich (not added to the allowlist).**
+    gswa-backend `.squadra/compose.yaml` (`origin/main` `03b8e53`, 2026-06-24)
+    interpolates `${CLAUDE_VERSION:-stable}`, `${AGENT_UID:-1000}`,
+    `${AGENT_GID:-1000}` and `${FLEET_WORKTREE:-..}`. All have defaults, so the
+    allowlist changes nothing for them unless a host set them. Two findings
+    there, older than this unit: it mounts `${FLEET_WORKTREE:-..}`, but squadra
+    sets `FLEET_WORKSPACE`, so `/work` is the repository root, not the Attempt's
+    workspace; and its `agent` service names no `ANTHROPIC_API_KEY`, so the
+    agent gets no key either way. `~/Code/squadra-sandbox` has no `.squadra/`.
+    No row; Rich's call before gswa-backend's first run (beside SQ7h1).
+
 ## Session log
 
 | Session | Date | Unit | Outcome | Handoff written |
@@ -2913,3 +2975,4 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
 | SQ7g2b review 3 | 2026-12-21 | SQ7g2b | PR #98. A third `/code-review high` (Rich): eight findings; `/ask-juval` on all, adopted by Rich, with an admission rule and a stopping rule (N57, round three). Built in #98: the requeue written first (a board refusal writes nothing and keeps the pending exit), orphaned pending exits counted and logged, two narrowings, the between-ticks test with SQ10's strict xfail. New row SQ23; SQ10 and SQ14 rows extended. ruff, pyright, 1511 tests green, 1 xfailed | `handoffs/SQ7g-workspace-import.md` ("SQ7g3") |
 | SQ7g2b review 4 | 2026-12-21 | SQ7g2b | PR #98. A fourth `/code-review high` (Rich), scoped by the stopping rule: one finding (a non-ASCII digit directory name in `fleet_root` crashes the orphan scan). It fails the admission rule's reachability test (a hand edit of `fleet_root`); Rich: ledger line on SQ23, no code change. #98 ready to merge | `handoffs/SQ7g-workspace-import.md` ("SQ7g3") |
 | Handoff (SQ13) | 2026-12-28 | — | At Rich's request, after PR #99 merged (`5901024`). Read N37, N38, N40, N47 to N49 and Juval's 12-11 and 12-06 sessions. Wrote `handoffs/SQ13-credential-gate.md`. Rich: split SQ13 into SQ13a, SQ13b and SQ13c; SQ19 now waits for SQ13a. Found: read literally, the docker allowlist drops the agent's `ANTHROPIC_API_KEY`; an SSH remote to github.com uses the host's own key; an empty `gh` config directory doesn't hide a keychain login (gh 2.101.0 source, not run); nothing in `src/` pushes or opens a PR, and no row covers wiring it. Four decisions left for Rich, in the handoff. No code | `handoffs/SQ13-credential-gate.md` (SQ13a) |
+| SQ13a | 2026-12-28 | SQ13a | Gate checked (PR #100 merged; only dependabot #13, #14 open). Decision 1 put to Juval (`sessions/2026-12-28-juval-sq13a-docker-api-key.md`); Rich ruled option B. Built: docker's environment as an allowlist with the full environment built above `DockerRun`; the agent's key on `up` only, injected from `agent_environ` (fleet-tick) or `agent_environ_from_host` (tick); (e) as `same_trust_domain`. ADR-0002 §11 updated, N38 closed (N58). Found: gswa-backend's compose mounts `FLEET_WORKTREE` and names no API key. ruff, pyright, 1530 tests green | `handoffs/SQ13-credential-gate.md` (SQ13b) |
