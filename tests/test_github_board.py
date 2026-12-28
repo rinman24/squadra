@@ -19,6 +19,8 @@ from squadra.config import (
     GitHubBoardConfig,
     SquadraConfig,
     load_config,
+    same_trust_domain,
+    trust_domain_refusal,
 )
 from squadra.domain import IncrementRequest, Lifecycle, Tags
 from squadra.github_board import (
@@ -531,6 +533,40 @@ def test_a_missing_board_github_key_names_it(tmp_path: Path, table: str, missing
 def test_a_malformed_board_github_fails(tmp_path: Path, table: str) -> None:
     with pytest.raises(ConfigError, match=r"\[board.github\]"):
         _load(tmp_path, table)
+
+
+def test_a_board_in_another_trust_domain_is_refused(tmp_path: Path) -> None:
+    # Acceptance row 5 (SQ13 (e)): the repository's owner and project_owner differ.
+    with pytest.raises(ConfigError) as caught:
+        _load(
+            tmp_path,
+            '[board.github]\nrepository = "acme/widgets"\nproject_owner = "rinman24"\n'
+            "project_number = 7\n",
+        )
+    message: str = str(caught.value)
+    assert "'acme'" in message
+    assert "'rinman24'" in message
+    assert "one trust domain" in message
+
+
+def test_owners_differing_only_by_case_are_one_trust_domain(tmp_path: Path) -> None:
+    # Acceptance row 5, second half: GitHub owner names are case-insensitive.
+    config = _load(
+        tmp_path,
+        '[board.github]\nrepository = "Acme/widgets"\nproject_owner = "aCME"\nproject_number = 7\n',
+    )
+    assert config.github == GitHubBoardConfig("Acme/widgets", "aCME", 7)
+
+
+@pytest.mark.parametrize(
+    ("repository_owner", "project_owner", "same"),
+    [("acme", "acme", True), ("ACME", "acme", True), ("acme", "acme-corp", False)],
+)
+def test_same_trust_domain_compares_owners_case_folded(
+    repository_owner: str, project_owner: str, same: bool
+) -> None:
+    assert same_trust_domain(repository_owner, project_owner) is same
+    assert (trust_domain_refusal(repository_owner, project_owner) is None) is same
 
 
 def test_board_github_is_not_required_for_another_provider(tmp_path: Path) -> None:

@@ -542,10 +542,35 @@ def _resolve_github(board: Mapping[str, object], provider: str) -> GitHubBoardCo
         raise ConfigError(
             f"[board.github].project_number must be a positive integer, got {number!r}"
         )
+    project_owner: str = _required_str(table, "project_owner")
+    refusal: str | None = trust_domain_refusal(owner, project_owner)
+    if refusal is not None:
+        raise ConfigError(f"[board.github]: {refusal}")
     return GitHubBoardConfig(
         repository=repository,
-        project_owner=_required_str(table, "project_owner"),
+        project_owner=project_owner,
         project_number=number,
+    )
+
+
+def same_trust_domain(repository_owner: str, project_owner: str) -> bool:
+    """Whether a repository and a board belong to one trust domain: one owner, case-folded.
+
+    GitHub owner names are case-insensitive, so ``Acme`` and ``acme`` are one
+    owner. A fleet serves one trust domain (ADR-0007), so its repository and its
+    board must share an owner (SQ13 (e), claude-skills T2-D13 (1)).
+    """
+    return repository_owner.casefold() == project_owner.casefold()
+
+
+def trust_domain_refusal(repository_owner: str, project_owner: str) -> str | None:
+    """Why a repository and a board are in different trust domains, or ``None``."""
+    if same_trust_domain(repository_owner, project_owner):
+        return None
+    return (
+        f"the repository's owner {repository_owner!r} and project_owner {project_owner!r} "
+        "differ; a fleet serves one trust domain, so its repository and its board "
+        "must have the same owner"
     )
 
 
