@@ -59,7 +59,7 @@ Run one tick: ``python -m squadra.supervisor`` (normally via ``squadra tick``).
 """
 
 import argparse
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -149,7 +149,7 @@ from squadra.manifest import (
 from squadra.remote_auth import CredentialKind, RemoteAuthProbe, RemoteCredential
 from squadra.repo import TargetRemote
 from squadra.sandbox import ComposeSandbox, DryRunSandbox, SandboxAccess
-from squadra.secrets import secret_names_from_env
+from squadra.secrets import agent_environ_from_host, secret_names_from_env
 from squadra.status import (
     FleetStatus,
     FleetStatusError,
@@ -1938,12 +1938,21 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
     )
 
 
-def build_seams(config: SquadraConfig, *, dry_run: bool = False) -> TickSeams:
-    """Build the production seams; with ``dry_run``, wrap them so nothing can mutate."""
+def build_seams(
+    config: SquadraConfig,
+    *,
+    dry_run: bool = False,
+    agent_env: Mapping[str, str] | None = None,
+) -> TickSeams:
+    """Build the production seams; with ``dry_run``, wrap them so nothing can mutate.
+
+    ``agent_env`` is the agent's secrets (``secrets.agent_environ``), handed to
+    the sandbox's ``up`` and to no other call (ADR-0002 §11).
+    """
     remote: TargetRemote = TargetRemote(config.fleet_home)
     # One ComposeSandbox backs both: finalize's compose_down is the same
     # project-keyed teardown verb the exits use (N45).
-    sandbox: ComposeSandbox = ComposeSandbox()
+    sandbox: ComposeSandbox = ComposeSandbox(agent_env=agent_env)
     seams = TickSeams(
         board=build_board(config),
         sandbox=sandbox,
@@ -1964,8 +1973,13 @@ def build_seams(config: SquadraConfig, *, dry_run: bool = False) -> TickSeams:
     return dry_run_seams(seams)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run one supervisor tick against the configured board and sandbox substrate."""
+def main(argv: Sequence[str] | None = None, *, agent_env: Mapping[str, str] | None = None) -> int:
+    """Run one supervisor tick against the configured board and sandbox substrate.
+
+    ``agent_env`` is the agent's secrets, from ``fleet-tick``'s Key Vault fetch;
+    ``None`` (``squadra tick``, the tmux ticker) projects them from this host's
+    environment (:func:`squadra.secrets.agent_environ_from_host`).
+    """
     parser = argparse.ArgumentParser(
         prog="squadra-supervisor",
         description="One AFK-fleet supervisor tick (ADR-0002 / ADR-0001).",
@@ -1990,7 +2004,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"supervisor: configuration invalid: {exc}", file=sys.stderr)
         return 1
     dry_run: bool = bool(args.dry_run) or FLEET_DRY_RUN
-    seams: TickSeams = build_seams(config, dry_run=dry_run)
+    agent_secrets: Mapping[str, str] = agent_environ_from_host() if agent_env is None else agent_env
+    seams: TickSeams = build_seams(config, dry_run=dry_run, agent_env=agent_secrets)
     try:
         seams.board.validate_config()
         return run_tick(seams, config)

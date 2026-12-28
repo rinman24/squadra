@@ -318,7 +318,9 @@ def _cmd_fleet_tick(extra: Sequence[str]) -> int:
 
     from squadra import supervisor  # noqa: PLC0415
 
-    return supervisor.main(list(extra))
+    # The agent's secrets come from the fetch, not from this process's
+    # environment: the sandbox gets ``agent_environ``'s projection (ADR-0002 §11).
+    return supervisor.main(list(extra), agent_env=secrets.agent_environ(fleet_secrets))
 
 
 def _installed_name_refusal() -> str | None:

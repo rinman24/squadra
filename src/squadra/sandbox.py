@@ -112,11 +112,13 @@ def status_from_inspect(state: object) -> SandboxStatus:
 
 # --- compose-backed adapter ---------------------------------------------------
 
-# The command-runner seam type: a docker argv and the variables to set on top of
-# the host's environment in, the completed process out. The adapter needs both
-# the exit code (launch/teardown success, exec status) and the captured stdout
-# (inspect JSON, logs, exec output), so the seam returns the whole
-# ``CompletedProcess`` (cf. the auth-probe runner in ``supervisor.py``).
+# The command-runner seam type: a docker argv and the *whole* environment docker
+# runs with in, the completed process out. The adapter builds the environment
+# above the seam (:meth:`ComposeSandbox._environ`), so a test's runner sees exactly
+# what docker would inherit. The adapter needs both the exit code (launch/teardown
+# success, exec status) and the captured stdout (inspect JSON, logs, exec output),
+# so the seam returns the whole ``CompletedProcess`` (cf. the auth-probe runner in
+# ``supervisor.py``).
 DockerRun = Callable[[Sequence[str], Mapping[str, str]], "subprocess.CompletedProcess[str]"]
 
 # The variable a consumer's compose file bind-mounts as ``/work``: the absolute
@@ -124,15 +126,44 @@ DockerRun = Callable[[Sequence[str], Mapping[str, str]], "subprocess.CompletedPr
 # call that reads the compose file, so it is the one call that interpolates it.
 WORKSPACE_ENV: Final[str] = "FLEET_WORKSPACE"
 
-# The environment variable that names a compose file when no ``-f`` is given.
-# Dropped from every docker call, so a project-scoped call reads no file at all.
-_COMPOSE_FILE_ENV: Final[str] = "COMPOSE_FILE"
+# The host variables the docker client may inherit (SQ13 (b)), and no others: an
+# allowlist, not a strip list, so a credential the host exports under any name
+# (``GH_TOKEN``, ``AZURE_DEVOPS_EXT_PAT``, ``ANTHROPIC_API_KEY``) never reaches a
+# compose file's interpolation. Every ``COMPOSE_*`` variable is dropped, so a
+# project-scoped call can't be pointed at a compose file by ``COMPOSE_FILE``.
+# Taken from the docker CLI's reference, not yet from a run (SQ10's VM start
+# checks it; a missing one fails ``up`` safe, a claim rollback, but fails
+# ``down -v`` as a non-blocking leak). ``DOCKER_CUSTOM_HEADERS`` stays out: it can
+# carry a credential. The agent's own secrets reach ``up`` only, injected as
+# ``agent_env`` (ADR-0002 §11), never through this list.
+DOCKER_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
+    {
+        "PATH",
+        "HOME",  # docker's config, contexts and CLI plugins live under it
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "DOCKER_CONFIG",
+        "DOCKER_CERT_PATH",
+        "DOCKER_TLS",
+        "DOCKER_TLS_VERIFY",
+        "DOCKER_API_VERSION",
+        "DOCKER_DEFAULT_PLATFORM",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+    }
+)
 
 # Every docker call runs from the filesystem root. Without ``-f``, compose looks
 # for a compose file in the working directory and its parents; ``/`` has none,
 # so a project-scoped call can't pick up ``FLEET_HOME``'s. With ``-f`` (``up``),
 # relative paths resolve against the compose file's directory, not the cwd.
 _DOCKER_CWD: Final[str] = "/"
+
+
+def docker_environ(host: Mapping[str, str]) -> dict[str, str]:
+    """Return the part of ``host`` the docker client may inherit: the allowlist's keys."""
+    return {key: value for key, value in host.items() if key in DOCKER_ENV_ALLOWLIST}
 
 
 def compose_project_argv(project: str, *args: str) -> list[str]:
@@ -144,24 +175,21 @@ def compose_project_argv(project: str, *args: str) -> list[str]:
     return ["compose", "-p", project, *args]
 
 
-def _run_docker(
-    args: Sequence[str], extra_env: Mapping[str, str]
-) -> "subprocess.CompletedProcess[str]":
+def _run_docker(args: Sequence[str], env: Mapping[str, str]) -> "subprocess.CompletedProcess[str]":
     """Run a ``docker`` command, capturing output; never raises on a non-zero exit.
 
-    ``extra_env`` is set on top of the host's environment, less
-    ``COMPOSE_FILE``; the call runs from ``/`` (see ``_DOCKER_CWD``). Non-zero is
-    information the adapter needs (a failed build, a leaked teardown, an exec
-    exit status), not an exception — the engine classifies the failure edge from
-    the returned code, so ``check=False`` is deliberate.
+    ``env`` is docker's whole environment, built by the adapter; nothing is
+    inherited from this process. The call runs from ``/`` (see ``_DOCKER_CWD``).
+    Non-zero is information the adapter needs (a failed build, a leaked teardown,
+    an exec exit status), not an exception — the engine classifies the failure
+    edge from the returned code, so ``check=False`` is deliberate.
     """
-    env: dict[str, str] = {k: v for k, v in os.environ.items() if k != _COMPOSE_FILE_ENV}
     return subprocess.run(
         ["docker", *args],
         capture_output=True,
         text=True,
         check=False,
-        env={**env, **extra_env},
+        env=dict(env),
         cwd=_DOCKER_CWD,
     )
 
@@ -181,21 +209,43 @@ class ComposeSandbox:
     ``teardown`` removes the whole project with its volumes. The command runner
     is injected (the DI seam, like ``AzCliAdo``'s ``run``) so unit tests use a
     canned runner — no live Docker.
+
+    Every call's environment is :func:`docker_environ` of the host's. ``up``
+    alone adds ``FLEET_WORKSPACE`` and ``agent_env``, the secrets the agent may
+    see (``secrets.agent_environ``, ADR-0002 §11), so a consumer's compose file can
+    interpolate those and nothing else the host holds.
     """
 
-    def __init__(self, run: DockerRun = _run_docker) -> None:
-        """Wire the adapter to its docker command runner (the test seam)."""
+    def __init__(
+        self,
+        run: DockerRun = _run_docker,
+        *,
+        agent_env: Mapping[str, str] | None = None,
+        host_env: Mapping[str, str] | None = None,
+    ) -> None:
+        """Wire the adapter to its docker runner, the agent's secrets and the host env.
+
+        ``host_env`` defaults to this process's environment, read at each call;
+        only its allowlisted keys pass (:func:`docker_environ`).
+        """
         self._run = run
+        self._agent_env: dict[str, str] = dict(agent_env or {})
+        self._host_env = host_env
+
+    def _environ(self, launch: Mapping[str, str] | None = None) -> dict[str, str]:
+        """Return one docker call's whole environment; ``launch`` is ``up``'s additions."""
+        host: Mapping[str, str] = os.environ if self._host_env is None else self._host_env
+        return {**docker_environ(host), **(launch or {})}
 
     def _run_project(self, project: str, *args: str) -> "subprocess.CompletedProcess[str]":
         """Run one compose call scoped by project name alone (no file, no workspace env)."""
-        return self._run(compose_project_argv(project, *args), {})
+        return self._run(compose_project_argv(project, *args), self._environ())
 
     def launch(self, spec: SandboxSpec) -> bool:
         """Build + ``compose up -d`` the project; ``False`` if the build/up failed.
 
         The one call that reads the compose file, with ``FLEET_WORKSPACE`` set
-        to the Attempt's workspace for its interpolation.
+        to the Attempt's workspace and the agent's secrets for its interpolation.
         """
         argv: list[str] = [
             "compose",
@@ -207,7 +257,9 @@ class ComposeSandbox:
             "-d",
             "--build",
         ]
-        completed = self._run(argv, {WORKSPACE_ENV: str(spec.workspace)})
+        completed = self._run(
+            argv, self._environ({**self._agent_env, WORKSPACE_ENV: str(spec.workspace)})
+        )
         return completed.returncode == 0
 
     def inspect(self, spec: SandboxSpec) -> SandboxStatus:
@@ -222,7 +274,7 @@ class ComposeSandbox:
         container_id: str = ps.stdout.strip()
         if not container_id:
             return SandboxAbsent()
-        inspected = self._run(["inspect", container_id], {})
+        inspected = self._run(["inspect", container_id], self._environ())
         return status_from_inspect(_first_state(inspected.stdout))
 
     def logs(self, spec: SandboxSpec) -> str:

@@ -7,7 +7,7 @@ mid-migration state demands: importing :mod:`squadra.cli` must NOT import
 ``squadra.supervisor`` (the tick handler imports it lazily).
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 import subprocess
 import sys
@@ -272,7 +272,9 @@ def test_tick_delegates_to_supervisor_lazily(monkeypatch: pytest.MonkeyPatch) ->
     # swapping sys.modules — this also proves no real tick (and no az call) runs.
     recorded: list[list[str]] = []
 
-    def _fake_main(argv: Sequence[str] | None = None) -> int:
+    def _fake_main(
+        argv: Sequence[str] | None = None, *, agent_env: Mapping[str, str] | None = None
+    ) -> int:
         recorded.append(list(argv or []))
         return 0
 
@@ -309,8 +311,13 @@ def test_fleet_tick_bootstraps_secrets_then_ticks(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(repo_module, "ensure_app_repo_from_env", _sync)
 
-    def _fake_main(argv: Sequence[str] | None = None) -> int:
+    agent_envs: list[Mapping[str, str] | None] = []
+
+    def _fake_main(
+        argv: Sequence[str] | None = None, *, agent_env: Mapping[str, str] | None = None
+    ) -> int:
         recorded.append(list(argv or []))
+        agent_envs.append(agent_env)
         return 0
 
     monkeypatch.setattr(real_supervisor, "main", _fake_main)
@@ -320,6 +327,8 @@ def test_fleet_tick_bootstraps_secrets_then_ticks(monkeypatch: pytest.MonkeyPatc
     assert applied == [fleet_secrets]
     assert sync_mutate == [False]  # --dry-run => no reset --hard
     assert recorded == [["--dry-run"]]
+    # the sandbox gets agent_environ's projection of the fetch: no PAT (ADR-0002 §11)
+    assert agent_envs == [{"ANTHROPIC_API_KEY": "k"}]
 
 
 def test_fleet_tick_requires_key_vault(

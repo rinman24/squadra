@@ -14,6 +14,7 @@ import subprocess
 
 import pytest
 
+from squadra import sandbox as sandbox_module
 from squadra.domain import (
     ExecResult,
     SandboxAbsent,
@@ -22,7 +23,14 @@ from squadra.domain import (
     SandboxSpec,
     SandboxStatus,
 )
-from squadra.sandbox import ComposeSandbox, DryRunSandbox, status_from_inspect
+from squadra.sandbox import (
+    DOCKER_ENV_ALLOWLIST,
+    WORKSPACE_ENV,
+    ComposeSandbox,
+    DryRunSandbox,
+    docker_environ,
+    status_from_inspect,
+)
 from tests.helpers.sandbox_fakes import FakeSandbox
 
 
@@ -49,11 +57,11 @@ class _CannedDocker:
         self.envs: list[dict[str, str]] = []
 
     def __call__(
-        self, args: Sequence[str], extra_env: Mapping[str, str]
+        self, args: Sequence[str], env: Mapping[str, str]
     ) -> subprocess.CompletedProcess[str]:
         arglist: list[str] = list(args)
         self.calls.append(arglist)
-        self.envs.append(dict(extra_env))
+        self.envs.append(dict(env))
         # the docker verb is the first token after the global compose flags; key
         # on whichever recognized verb appears in the argv.
         joined: str = " ".join(arglist)
@@ -175,7 +183,7 @@ def test_only_launch_reads_the_compose_file() -> None:
     # reads it, with FLEET_WORKSPACE set for its interpolation; every later call
     # is scoped by project name alone: no -f, no workspace path, no workspace env.
     docker = _CannedDocker(results={"ps": (0, "cid\n"), "inspect": (0, "[]")})
-    sandbox = ComposeSandbox(run=docker)
+    sandbox = ComposeSandbox(run=docker, host_env={})
     spec: SandboxSpec = _spec()
     sandbox.launch(spec)
     sandbox.inspect(spec)
@@ -197,6 +205,152 @@ def test_only_launch_reads_the_compose_file() -> None:
         assert "-f" not in call
         assert not any(arg.startswith(str(spec.workspace)) for arg in call)
         assert env == {}
+
+
+# --- docker's environment: the allowlist and the agent's secrets (SQ13a) -------
+
+_PAT: str = "ado-pat-value-1"
+_GH_TOKEN: str = "gh-token-value-2"
+_GITHUB_TOKEN: str = "github-token-value-3"
+_DISGUISED: str = "disguised-token-value-4"
+_HOST_API_KEY: str = "host-api-key-value-5"
+_HEADERS: str = "Authorization=Bearer header-token-value-6"
+_AGENT_KEY: str = "agent-api-key-sentinel-7"
+
+_HOST_SECRETS: tuple[str, ...] = (_PAT, _GH_TOKEN, _GITHUB_TOKEN, _DISGUISED, _HEADERS)
+
+# What docker may inherit, beside what it must not.
+_ALLOWED_HOST: dict[str, str] = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": "/home/fleet",
+    "DOCKER_HOST": "unix:///run/docker.sock",
+    "HTTPS_PROXY": "http://proxy:3128",
+}
+_HOSTILE_HOST: dict[str, str] = {
+    **_ALLOWED_HOST,
+    "AZURE_DEVOPS_EXT_PAT": _PAT,
+    "GH_TOKEN": _GH_TOKEN,
+    "GITHUB_TOKEN": _GITHUB_TOKEN,
+    "TOTALLY_HARMLESS": _DISGUISED,  # a token under a made-up name
+    "ANTHROPIC_API_KEY": _HOST_API_KEY,
+    "COMPOSE_FILE": "/attacker/compose.yaml",
+    "DOCKER_CUSTOM_HEADERS": _HEADERS,
+}
+
+
+def _every_verb(sandbox: ComposeSandbox) -> None:
+    """Drive all five verbs: launch, inspect (ps + docker inspect), logs, exec, teardown."""
+    spec: SandboxSpec = _spec()
+    sandbox.launch(spec)
+    sandbox.inspect(spec)
+    sandbox.logs(spec)
+    sandbox.exec(spec, ("true",))
+    sandbox.teardown(spec.project)
+
+
+def _is_up(call: list[str]) -> bool:
+    return "-f" in call and "up" in call
+
+
+def test_no_host_credential_reaches_any_docker_call() -> None:
+    # Acceptance row 3: assert on values, not names. No host credential, under
+    # any name, is anywhere in any docker call's environment, ``up``'s included.
+    docker = _CannedDocker(results={"ps": (0, "cid\n"), "inspect": (0, "[]")})
+    sandbox = ComposeSandbox(
+        run=docker, agent_env={"ANTHROPIC_API_KEY": _AGENT_KEY}, host_env=_HOSTILE_HOST
+    )
+    _every_verb(sandbox)
+    assert len(docker.envs) == 6
+    for env in docker.envs:
+        for secret in (*_HOST_SECRETS, _HOST_API_KEY):
+            assert secret not in env.values()
+            assert not any(secret in value for value in env.values())
+
+
+def test_every_docker_call_passes_the_allowlist_and_nothing_else() -> None:
+    docker = _CannedDocker(results={"ps": (0, "cid\n"), "inspect": (0, "[]")})
+    sandbox = ComposeSandbox(
+        run=docker, agent_env={"ANTHROPIC_API_KEY": _AGENT_KEY}, host_env=_HOSTILE_HOST
+    )
+    _every_verb(sandbox)
+    for call, env in zip(docker.calls, docker.envs, strict=True):
+        inherited: dict[str, str] = {k: v for k, v in env.items() if k in DOCKER_ENV_ALLOWLIST}
+        # what docker needs still arrives, from the host, unchanged
+        assert inherited == _ALLOWED_HOST
+        extra: set[str] = set(env) - DOCKER_ENV_ALLOWLIST
+        assert extra == ({WORKSPACE_ENV, "ANTHROPIC_API_KEY"} if _is_up(call) else set())
+
+
+def test_only_up_carries_the_agents_secret() -> None:
+    # Juval, SQ13a decision 1: the agent's key (from ``secrets.agent_environ``)
+    # is on ``up`` and on no other call; ``exec`` runs in the agent's container
+    # but the client call has no need for it.
+    docker = _CannedDocker(results={"ps": (0, "cid\n"), "inspect": (0, "[]")})
+    sandbox = ComposeSandbox(
+        run=docker, agent_env={"ANTHROPIC_API_KEY": _AGENT_KEY}, host_env=_HOSTILE_HOST
+    )
+    _every_verb(sandbox)
+    carrying: list[list[str]] = [
+        call
+        for call, env in zip(docker.calls, docker.envs, strict=True)
+        if _AGENT_KEY in env.values()
+    ]
+    assert len(carrying) == 1
+    assert _is_up(carrying[0])
+
+
+def test_up_carries_no_api_key_when_the_agent_has_none() -> None:
+    # The host's own ANTHROPIC_API_KEY never stands in for the injected one.
+    docker = _CannedDocker()
+    ComposeSandbox(run=docker, host_env=_HOSTILE_HOST).launch(_spec())
+    assert "ANTHROPIC_API_KEY" not in docker.envs[0]
+
+
+def test_the_workspace_wins_over_an_agent_env_that_names_it() -> None:
+    docker = _CannedDocker()
+    sandbox = ComposeSandbox(run=docker, agent_env={WORKSPACE_ENV: "/elsewhere"}, host_env={})
+    sandbox.launch(_spec())
+    assert docker.envs[0] == {WORKSPACE_ENV: "/ws/feat+x-a1"}
+
+
+def test_the_default_host_env_is_this_process_filtered_at_each_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", _GH_TOKEN)
+    monkeypatch.setenv("COMPOSE_FILE", "/attacker/compose.yaml")
+    monkeypatch.setenv("PATH", "/usr/bin")
+    docker = _CannedDocker()
+    sandbox = ComposeSandbox(run=docker)
+    sandbox.teardown("squadra-increment-141")
+    monkeypatch.setenv("PATH", "/opt/bin")
+    sandbox.teardown("squadra-increment-141")
+    assert [env.get("PATH") for env in docker.envs] == ["/usr/bin", "/opt/bin"]
+    for env in docker.envs:
+        assert _GH_TOKEN not in env.values()
+        assert "COMPOSE_FILE" not in env
+
+
+def test_docker_environ_keeps_only_allowlisted_keys() -> None:
+    assert docker_environ(_HOSTILE_HOST) == _ALLOWED_HOST
+
+
+def test_run_docker_inherits_nothing_from_the_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Below the seam: subprocess.run gets exactly the environment it is handed,
+    # from /, so nothing in os.environ rides along.
+    monkeypatch.setenv("GH_TOKEN", _GH_TOKEN)
+    seen: list[tuple[list[str], dict[str, str], str]] = []
+
+    def _fake_run(
+        argv: list[str], *, env: dict[str, str], cwd: str, **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        seen.append((argv, env, cwd))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(sandbox_module.subprocess, "run", _fake_run)
+    sandbox_module._run_docker(["compose", "ls"], {"PATH": "/usr/bin"})  # pyright: ignore[reportPrivateUsage]
+    assert seen == [(["docker", "compose", "ls"], {"PATH": "/usr/bin"}, "/")]
 
 
 def test_teardown_and_inspect_hold_when_the_agent_breaks_the_compose_file(
