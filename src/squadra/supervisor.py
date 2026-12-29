@@ -64,6 +64,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -149,7 +150,7 @@ from squadra.manifest import (
 from squadra.remote_auth import CredentialKind, RemoteAuthProbe, RemoteCredential
 from squadra.repo import TargetRemote
 from squadra.sandbox import ComposeSandbox, DryRunSandbox, SandboxAccess
-from squadra.secrets import agent_environ_from_host, secret_names_from_env
+from squadra.secrets import agent_credential_present, agent_environ_from_host, secret_names_from_env
 from squadra.status import (
     FleetStatus,
     FleetStatusError,
@@ -256,6 +257,19 @@ def _remote_auth_probe(fleet_home: Path | None = None) -> RemoteAuthProbe:
 _SKIPPED_CLAIM: Final[str] = (
     "skipped the claim/launch decisions; running the non-claim decisions only, retrying next tick."
 )
+
+# The claim-only check on the agent's own credential (SQ13a, Juval, N58). The
+# claude probe runs on the host with the host's login; the agent gets only
+# ``agent_environ``'s projection, so only that projection can say it has a key.
+_NO_AGENT_CREDENTIAL: Final[str] = (
+    "no agent credential (ANTHROPIC_API_KEY absent or empty in the agent's secrets) — "
+    + _SKIPPED_CLAIM
+)
+
+
+def _no_agent_credential() -> bool:
+    """Report no agent credential: the fail-closed default, so no claims."""
+    return False
 
 
 def _remote_auth_rejected_message(probe: RemoteAuthProbe) -> str:
@@ -544,6 +558,10 @@ class TickSeams:
     boundary rather than a flag — never add a side effect without routing it
     through a seam.
 
+    ``agent_credential`` is the claim-only check that the agent's secrets hold a
+    key; it is pure, and it defaults to "absent" so a ``TickSeams`` built without
+    it skips claims rather than widening them.
+
     The **read** seams (``inspect`` / ``read_logs`` / ``read_manifest``,
     ``read_pending_exit`` and ``workspace.read_base``) gather facts and pass through unchanged under
     dry-run; they perform no mutation, so they are real even in a dry run (the
@@ -558,6 +576,7 @@ class TickSeams:
     sandbox: SandboxAccess
     cleanup: CleanupAccess
     workspace: WorkspaceAccess
+    agent_credential: Callable[[], bool] = field(default=_no_agent_credential)
     remote_auth: Callable[[], RemoteAuthProbe] = field(default=_remote_auth_probe)
     auth_ok: Callable[[], bool] = field(default=_claude_auth_ok)
     write_context: Callable[..., object] = field(default=write_increment_context)
@@ -679,9 +698,14 @@ def run_tick(seams: TickSeams, config: SquadraConfig) -> int:
             )
         held: tuple[int, ...] = _held_inflight(gathered.refused, config) + orphans
         if _claim_work_pending(views, config, held):
-            # Both probes guard the claim/launch path only (finalize + reap never
-            # claim and never touch this auth). The remote probe runs first and
+            # The agent-credential check and both probes guard the claim/launch path
+            # only (finalize + reap never claim and never touch this auth). The
+            # check is pure, so it runs first; then the remote probe, which
             # short-circuits, so a dead credential never pays to spawn the claude probe.
+            if not seams.agent_credential():
+                _log(_NO_AGENT_CREDENTIAL)
+                _execute_non_claim(seams, config, views, held)
+                return 0
             remote: RemoteAuthProbe = seams.remote_auth()
             if not remote.ok:
                 _log(_remote_auth_rejected_message(remote))
@@ -1836,6 +1860,13 @@ def _dry_run_remote_auth() -> RemoteAuthProbe:
     return RemoteAuthProbe(ok=True)
 
 
+def _dry_run_agent_credential(check: Callable[[], bool]) -> bool:
+    """Run the pure check, say what a real tick would do, and let the plan go on."""
+    if not check():
+        _log(f"[dry-run] a real tick would stop here: {_NO_AGENT_CREDENTIAL}")
+    return True
+
+
 def _dry_run_auth_ok() -> bool:
     """Skip the auth preflight — a spawned ``claude -p`` probe is itself a side effect."""
     _log("[dry-run] WOULD run the claude auth preflight; assuming it passes")
@@ -1924,6 +1955,7 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
         cleanup=DryRunCleanup(seams.cleanup),
         workspace=DryRunWorkspace(seams.workspace),
         commits_present=_dry_run_commits_present,
+        agent_credential=partial(_dry_run_agent_credential, seams.agent_credential),
         remote_auth=_dry_run_remote_auth,
         auth_ok=_dry_run_auth_ok,
         write_context=_dry_run_write_context,
@@ -1961,6 +1993,7 @@ def build_seams(
         workspace=BundleWorkspaceAccess(
             config.fleet_home, credential=remote.credential, fleet_root=config.fleet_root
         ),
+        agent_credential=partial(agent_credential_present, dict(agent_env or {})),
         remote_auth=remote.probe,
     )
     if not dry_run:

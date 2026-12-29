@@ -83,6 +83,7 @@ def _seams(board: StubbedGitHubBoard, sandbox: FakeSandbox, **overrides: object)
             cleanup=FakeCleanup(),
             workspace=FakeWorkspace(),
             remote_auth=lambda: RemoteAuthProbe(ok=True),
+            agent_credential=lambda: True,
             auth_ok=lambda: True,
         ),
         **overrides,  # type: ignore[arg-type]

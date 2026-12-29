@@ -400,9 +400,16 @@ runs the reap pass only. Point `origin` (or `FLEET_APP_REPO_URL`) at a supported
 remote.
 
 Both HTTPS credentials reset inherited helpers first, so a keychain cannot answer
-in their place. A tick with claim work pending runs **two preflights** first, in
+in their place. A tick with claim work pending runs **three checks** first, in
 order, and short-circuits on the first failure:
 
+0. **Agent credential** — the agent's secrets (what `compose up` hands the
+   agent: Key Vault's key on `fleet-tick`, the supervisor's own
+   `ANTHROPIC_API_KEY` on `squadra tick` and `squadra start`) must hold a
+   non-empty `ANTHROPIC_API_KEY`. No process runs. The claude preflight below
+   can't stand in for it: it runs on the host, where a stored `claude` login
+   passes without the key the agent's container needs. On failure the tick logs
+   `no agent credential (ANTHROPIC_API_KEY absent or empty in the agent's secrets)`.
 1. **Remote preflight** — `git ls-remote` against the target remote (the live
    checkout's `origin`, else `FLEET_APP_REPO_URL`) with that remote's credential,
    non-interactively (`GIT_TERMINAL_PROMPT=0`) with a 30s timeout. The claim's
@@ -415,7 +422,7 @@ order, and short-circuits on the first failure:
    probe with a 120s hard timeout, passing only on exit 0 plus `READY` in stdout
    (dead auth, a transient API outage, and an unavailable model read identically).
 
-On either failed probe the tick **degrades to the reap pass only** — every
+On any failed check the tick **degrades to the reap pass only** — every
 claim/launch decision is dropped (no increment is claimed, no `To Do → Doing`, no
 `fleet:claimed`), while in-flight finalize and reap still proceed — and retries
 next tick. The remote failure logs one actionable line naming the credential it
@@ -424,8 +431,9 @@ runbook (the consuming repo's `docs/contributing/afk-fleet.md` → *Key Vault
 secrets & PAT rotation*); for github.com over HTTPS, `gh auth status` and
 `GH_TOKEN`/`gh auth login`; for SSH, the host's ssh key; for any other remote,
 that it has no credential. The remote probe runs first, so a dead credential
-never pays to spawn `claude`. Idle, saturated, and finalize-only ticks never pay
-for either probe.
+never pays to spawn `claude`. Idle, saturated, and finalize-only ticks run none
+of the checks. A `--dry-run` tick assumes all three pass, and says so when the
+agent credential is missing.
 
 **Finalize** retires increments that are truly done: Issue `Done` *and* a completed
 PR for the increment branch. For each, it runs the consuming repo's

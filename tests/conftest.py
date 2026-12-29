@@ -139,6 +139,7 @@ def make_seams(
             sandbox=fake_sandbox,
             cleanup=fake_cleanup,
             workspace=fake_workspace,
+            agent_credential=_always_ok,  # the agent's secrets hold a key
             remote_auth=_remote_ok,
             auth_ok=_always_ok,
         )

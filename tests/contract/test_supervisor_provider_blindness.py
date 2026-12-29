@@ -37,6 +37,7 @@ def _seams(board: GitHubShapedFakeBoard, sandbox: FakeSandbox | None = None) -> 
         cleanup=FakeCleanup(),
         workspace=FakeWorkspace(),
         remote_auth=lambda: RemoteAuthProbe(ok=True),
+        agent_credential=lambda: True,
         auth_ok=lambda: True,
     )
 
