@@ -2888,6 +2888,36 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
     its `env`). Row 5 (refused; accepted when only case differs). The wiring:
     `fleet-tick` passes `{ANTHROPIC_API_KEY}` alone, `main` projects the host,
     `build_seams` gives it to `ComposeSandbox`.
+  - **The agent-credential claim check** (Juval, method,
+    `sessions/2026-12-29-juval-sq13a-secrets-shape.md` and
+    `-agent-key-claim-check.md`; Rich, 2026-12-29: "Build the check Juval
+    suggested"). Juval kept the deviation above: `ado_pat: str | None` would
+    mix where secrets come from with which credentials a provider needs, and an
+    `EnvironSecrets` adapter would have to translate Key Vault names into
+    environment names. Required before merge: with no key, the as-built
+    `squadra tick` claimed and launched an agent that failed its own auth,
+    while `fleet-tick` exited 1. One contract, two behaviours. His blocking
+    question (does a logged-in `claude -p` pass without the key?) can't be
+    answered from the code, since the probe inherits the host's environment and
+    login. He withdrew it: either answer leads to the same decision, and a
+    protection that holds only on some hosts can't be pinned. Built:
+    `secrets.agent_credential_present(agent_env)` (a blank value counts as
+    absent, which also covers an empty Key Vault value); `TickSeams.agent_credential`,
+    fail-closed by default; `build_seams` checks the same mapping it hands the
+    sandbox; the claim guard checks it first, before the remote and claude
+    probes, then logs `no agent credential (…)`, runs the non-claim decisions and
+    returns 0. A dry run assumes it passes and logs what a real tick would do.
+    README's preflight list is now three checks. Test fixtures that model a
+    healthy host set `agent_credential` as they already set `auth_ok`. The
+    mutation check (guard removed) fails four of the new tests.
+  - **Next row, not built** (Juval's preferred half): one provider-neutral
+    `AgentSecrets` (`FleetSecrets(agent, ado_pat)`), consumed by both the
+    presence check and the claude probe, so the probe tests the credential the
+    agent will hold rather than the host's login (how to keep the CLI off a
+    stored login: from its documentation). Also for SQ13b: the `ADO_PAT`
+    preflight line names Key Vault on `squadra tick`, where there is none;
+    `load_fleet_secrets` fetches the PAT for a GitHub fleet that never uses it.
+    No row yet; Rich's call.
   - **Not checked live.** No docker on Rich's Mac (SQ10). Juval's correction:
     a missing allowlist variable fails `up` safe (claim rolled back) but fails
     `down -v` as `teardown-failed`, a non-blocking leak; SQ10's VM start must run
@@ -2976,3 +3006,4 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
 | SQ7g2b review 4 | 2026-12-21 | SQ7g2b | PR #98. A fourth `/code-review high` (Rich), scoped by the stopping rule: one finding (a non-ASCII digit directory name in `fleet_root` crashes the orphan scan). It fails the admission rule's reachability test (a hand edit of `fleet_root`); Rich: ledger line on SQ23, no code change. #98 ready to merge | `handoffs/SQ7g-workspace-import.md` ("SQ7g3") |
 | Handoff (SQ13) | 2026-12-28 | — | At Rich's request, after PR #99 merged (`5901024`). Read N37, N38, N40, N47 to N49 and Juval's 12-11 and 12-06 sessions. Wrote `handoffs/SQ13-credential-gate.md`. Rich: split SQ13 into SQ13a, SQ13b and SQ13c; SQ19 now waits for SQ13a. Found: read literally, the docker allowlist drops the agent's `ANTHROPIC_API_KEY`; an SSH remote to github.com uses the host's own key; an empty `gh` config directory doesn't hide a keychain login (gh 2.101.0 source, not run); nothing in `src/` pushes or opens a PR, and no row covers wiring it. Four decisions left for Rich, in the handoff. No code | `handoffs/SQ13-credential-gate.md` (SQ13a) |
 | SQ13a | 2026-12-28 | SQ13a | Gate checked (PR #100 merged; only dependabot #13, #14 open). Decision 1 put to Juval (`sessions/2026-12-28-juval-sq13a-docker-api-key.md`); Rich ruled option B. Built: docker's environment as an allowlist with the full environment built above `DockerRun`; the agent's key on `up` only, injected from `agent_environ` (fleet-tick) or `agent_environ_from_host` (tick); (e) as `same_trust_domain`. ADR-0002 §11 updated, N38 closed (N58). Found: gswa-backend's compose mounts `FLEET_WORKTREE` and names no API key. ruff, pyright, 1530 tests green | `handoffs/SQ13-credential-gate.md` (SQ13b) |
+| SQ13a (claim check) | 2026-12-29 | SQ13a | Juval consulted twice on the deviation (`sessions/2026-12-29-juval-sq13a-secrets-shape.md`, `-agent-key-claim-check.md`): kept, plus a required claim check; his blocking question is unanswerable from the code and withdrawn. Rich: build the check. Built: `agent_credential_present`, `TickSeams.agent_credential` (fail-closed), checked first in the claim guard; dry run assumes and says so; README's preflight list. The single `AgentSecrets` projection is left for a later row (N58). ruff, pyright, 1546 tests green | `handoffs/SQ13-credential-gate.md` (SQ13b) |
