@@ -27,6 +27,7 @@ from string import Template
 from typing import Final
 
 from squadra._resources import resolve_unit
+from squadra.sandbox import docker_env_value_name
 
 # The default per-tick cadence (the */3-minute rhythm the tmux ticker used).
 DEFAULT_INTERVAL_SECONDS: Final[int] = 180
@@ -65,9 +66,10 @@ _UNSAFE_UNIT_VALUE: Final[re.Pattern[str]] = re.compile(r"[\s\x00-\x1f\x7f\"'\\]
 # An environment variable name, as a passthrough value's ``Environment=`` line needs.
 _ENV_NAME: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-# Names the tick's own process reads or systemd sets for the service: a
-# passthrough value rendered under one would change the tick itself (its git,
-# its interpreter, its loader, its fleet settings), not only what docker sees.
+# Names squadra, the loader, the interpreter, git or systemd own. A passthrough
+# value is rendered under :func:`squadra.sandbox.docker_env_value_name`, never
+# under its own name, so the tick never sees it; these names are refused all the
+# same, since docker's client and compose's builds would still read them.
 _TICK_OWNED_PREFIXES: Final[tuple[str, ...]] = ("FLEET_", "SQUADRA_", "LD_", "PYTHON", "GIT_")
 _TICK_OWNED_NAMES: Final[frozenset[str]] = frozenset(
     {"USER", "LOGNAME", "SHELL", "INVOCATION_ID", "JOURNAL_STREAM", "TERM", "LANG"}
@@ -102,14 +104,15 @@ def escape_unit_value(key: str, value: str) -> str:
 def tick_owned_refusal(name: str) -> str | None:
     """Why the unit may not carry a value for passthrough ``name``, or ``None`` if it may.
 
-    The unit is the tick's only environment, so a passthrough value is an
-    ``Environment=`` line the whole tick inherits; a name the tick itself reads,
-    or systemd sets for the service, is refused rather than overridden.
+    A value is rendered under a prefixed name the tick never reads
+    (:func:`squadra.sandbox.docker_env_value_name`), so this is defence in
+    depth: a name squadra, the loader, the interpreter, git or systemd own
+    would still change docker's client or compose's builds.
     """
     if name.upper().startswith(_TICK_OWNED_PREFIXES) or name.upper() in _TICK_OWNED_NAMES:
         return (
-            f"{name!r} is read by the tick itself or set by systemd; the fleet host's unit "
-            "can't carry it as a passthrough value"
+            f"{name!r} is owned by squadra, the loader, the interpreter, git or systemd; "
+            "the fleet host's unit can't carry it as a passthrough value"
         )
     return None
 
@@ -135,8 +138,9 @@ class UnitContext:
       comma-separated names. The unit is the tick's only environment, so the
       list lives here; empty passes nothing through.
     - ``docker_env`` — each passthrough name's value, rendered as its own
-      ``Environment=`` line: docker forwards a name only when the tick's
-      environment has it, and a unit's environment holds nothing else.
+      ``Environment=`` line under :func:`squadra.sandbox.docker_env_value_name`:
+      the unit's environment is the tick's only one, and under the name itself
+      the value would reach the tick's own git, az and gh, not only docker.
     - ``interval_seconds`` — the timer cadence.
     - ``user`` — the unprivileged service account (in the ``docker`` group).
     """
@@ -156,8 +160,8 @@ class UnitContext:
         """Project the context onto the template's ``${...}`` substitution keys.
 
         Every value is escaped for the unit file (:func:`escape_unit_value`).
-        ``docker_env`` becomes ``docker_env_lines``, one ``Environment=`` line
-        per name; a malformed or tick-owned name raises :class:`UnitValueError`.
+        ``docker_env`` becomes ``docker_env_lines``, one prefixed ``Environment=``
+        line per name; a malformed or tick-owned name raises :class:`UnitValueError`.
         """
         raw: dict[str, str] = {
             "fleet_name": self.fleet_name,
@@ -172,7 +176,8 @@ class UnitContext:
         }
         mapping: dict[str, str] = {key: escape_unit_value(key, value) for key, value in raw.items()}
         mapping["docker_env_lines"] = "\n".join(
-            f"Environment={_checked_env_name(name)}={escape_unit_value(name, value)}"
+            f"Environment={docker_env_value_name(_checked_env_name(name))}="
+            f"{escape_unit_value(name, value)}"
             for name, value in self.docker_env
         )
         return mapping

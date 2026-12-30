@@ -26,10 +26,12 @@ from squadra.domain import (
 from squadra.sandbox import (
     DOCKER_ENV_ALLOWLIST,
     DOCKER_ENV_PASSTHROUGH_ENV,
+    DOCKER_ENV_VALUE_PREFIX,
     WORKSPACE_ENV,
     ComposeSandbox,
     DockerEnvConfigError,
     DryRunSandbox,
+    docker_env_value_name,
     docker_environ,
     docker_passthrough,
     passthrough_refusal,
@@ -479,6 +481,26 @@ def test_passthrough_reaches_every_call_with_the_hosts_value() -> None:
         assert "CLAUDE_VERSION" not in env  # unset on the host: compose's default applies
         for secret in (*_HOST_SECRETS, _HOST_API_KEY):
             assert secret not in env.values()
+
+
+def test_passthrough_reads_the_units_prefixed_value_first() -> None:
+    # The fleet host's unit holds each value under FLEET_DOCKER_VALUE_<NAME>, so
+    # the tick never sees it under its own name; docker gets it under the name.
+    host: dict[str, str] = {
+        docker_env_value_name("XDG_CONFIG_HOME"): "/srv/cfg",
+        docker_env_value_name("AGENT_UID"): "1000",
+        "AGENT_UID": "501",
+        "AGENT_GID": "20",
+    }
+    docker = _CannedDocker()
+    ComposeSandbox(
+        run=docker, host_env=host, passthrough=("XDG_CONFIG_HOME", "AGENT_UID", "AGENT_GID")
+    ).launch(_spec())
+    env: Mapping[str, str] = docker.envs[0]
+    assert env["XDG_CONFIG_HOME"] == "/srv/cfg"
+    assert env["AGENT_UID"] == "1000"  # the unit's value wins over the bare name
+    assert env["AGENT_GID"] == "20"  # `squadra tick` on a host that exports it
+    assert not any(key.startswith(DOCKER_ENV_VALUE_PREFIX) for key in env)
 
 
 def test_a_passthrough_never_restores_a_proxy_credential() -> None:

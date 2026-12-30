@@ -183,6 +183,14 @@ _SSH_DOCKER_HOST: Final[str] = "ssh://"
 # credential, a heuristic over the name, not a guarantee about the value.
 DOCKER_ENV_PASSTHROUGH_ENV: Final[str] = "FLEET_DOCKER_ENV_PASSTHROUGH"
 
+# Where the fleet host's unit puts a passthrough name's value: under this prefix,
+# never under the name itself. The unit's environment is the whole tick's, so a
+# value under its own name would reach the tick's git, az, gh and python too
+# (``XDG_CONFIG_HOME``, ``AZURE_CONFIG_DIR``, ``SSL_CERT_FILE``, ``BASH_ENV``…),
+# and no denylist names them all. Under the prefix nothing but
+# :class:`ComposeSandbox` reads it, and docker gets it under the name.
+DOCKER_ENV_VALUE_PREFIX: Final[str] = "FLEET_DOCKER_VALUE_"
+
 _ENV_NAME: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Whole ``_``-separated words that mark a credential, and fragments that mark
 # one anywhere in the name (``GHTOKEN``, ``DB_PASSWD``). A URL-valued name
@@ -329,6 +337,26 @@ def docker_passthrough(environ: Mapping[str, str] | None = None) -> tuple[str, .
     return names
 
 
+def docker_env_value_name(name: str) -> str:
+    """Return the variable the fleet host's unit holds passthrough ``name``'s value in."""
+    return f"{DOCKER_ENV_VALUE_PREFIX}{name}"
+
+
+def passthrough_values(host: Mapping[str, str], names: Sequence[str]) -> dict[str, str]:
+    """Return each passthrough name's value for docker, keyed by the name itself.
+
+    The prefixed variable (:func:`docker_env_value_name`, the fleet host's unit)
+    wins; else the host's variable of that name (``squadra tick`` on a host
+    that exports it); a name with neither is left out.
+    """
+    values: dict[str, str] = {}
+    for name in names:
+        value: str | None = host.get(docker_env_value_name(name), host.get(name))
+        if value is not None:
+            values[name] = value
+    return values
+
+
 def compose_project_argv(project: str, *args: str) -> list[str]:
     """Return the argv of a compose call scoped by project name alone, with no ``-f``.
 
@@ -375,7 +403,8 @@ class ComposeSandbox:
 
     Every call's environment is :func:`docker_environ` of the host's, plus the
     host's values for the ``passthrough`` names (:func:`docker_passthrough`,
-    checked by :func:`passthrough_refusal`). ``up`` alone adds
+    checked by :func:`passthrough_refusal`; read by :func:`passthrough_values`,
+    so the fleet host's unit can hold them under a prefix). ``up`` alone adds
     ``FLEET_WORKSPACE`` and ``agent_env``, the secrets the agent may see
     (``secrets.agent_environ``, ADR-0002 §11), so a consumer's compose file can
     interpolate those and nothing else the host holds.
@@ -409,7 +438,7 @@ class ComposeSandbox:
     def _environ(self, launch: Mapping[str, str] | None = None) -> dict[str, str]:
         """Return one docker call's whole environment; ``launch`` is ``up``'s additions."""
         host: Mapping[str, str] = os.environ if self._host_env is None else self._host_env
-        passed: dict[str, str] = {key: host[key] for key in self._passthrough if key in host}
+        passed: dict[str, str] = passthrough_values(host, self._passthrough)
         # The allowlist's values win: a passthrough never undoes their stripping.
         return {**passed, **docker_environ(host), **(launch or {})}
 

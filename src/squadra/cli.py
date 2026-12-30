@@ -512,9 +512,10 @@ def _install_docker_env(
     """Pair each passthrough name with its ``--docker-env NAME=VALUE``, in list order.
 
     The unit is the tick's only environment, and docker forwards a passthrough
-    name only when the tick has it, so every name needs a value here; without
-    one, a compose file's ``${AGENT_UID:-1000}`` falls back without an error.
-    Raises :class:`ConfigError`, never echoing a value, for a malformed entry,
+    name only when the tick has it (under :func:`squadra.sandbox.docker_env_value_name`),
+    so every name needs a value here; without one, a compose file's
+    ``${AGENT_UID:-1000}`` falls back without an error. Raises
+    :class:`ConfigError`, never echoing a value, for a malformed entry,
     a name not on the passthrough list or given twice, a name the tick itself
     owns (:func:`squadra.units.tick_owned_refusal`), a passthrough name with no
     value, or a value holding ``@`` (a URL's ``user:password@`` could sit

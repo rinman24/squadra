@@ -145,7 +145,20 @@ def test_the_passthrough_values_are_rendered_one_line_each() -> None:
         docker_env=(("AGENT_UID", "1000"), ("CLAUDE_VERSION", "2.1%")),
     )
     service: str = render_unit("squadra.service", ctx)
-    assert "Environment=AGENT_UID=1000\nEnvironment=CLAUDE_VERSION=2.1%%\n" in service
+    assert (
+        "Environment=FLEET_DOCKER_VALUE_AGENT_UID=1000\n"
+        "Environment=FLEET_DOCKER_VALUE_CLAUDE_VERSION=2.1%%\n"
+    ) in service
+
+
+@pytest.mark.parametrize("name", ["XDG_CONFIG_HOME", "AZURE_CONFIG_DIR", "SSL_CERT_FILE"])
+def test_a_passthrough_value_never_sets_the_ticks_own_variable(name: str) -> None:
+    # The unit's environment is the whole tick's: under its own name the value
+    # would redirect the tick's git, az and gh, not only docker.
+    ctx: UnitContext = replace(_ctx(), docker_env_passthrough=name, docker_env=((name, "/srv/x"),))
+    service: str = render_unit("squadra.service", ctx)
+    assert f"Environment=FLEET_DOCKER_VALUE_{name}=/srv/x\n" in service
+    assert f"\nEnvironment={name}=" not in service
 
 
 @pytest.mark.parametrize("name", ["BAD-NAME", "FLEET_HOME", "PYTHONPATH", "LD_PRELOAD"])

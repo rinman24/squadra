@@ -265,7 +265,7 @@ All addendum constants live in `squadra/constants.py` and are env-tunable
 | Max attempts | 3 | `FLEET_MAX_ATTEMPTS` |
 | Model | `claude-opus-4-8` | `FLEET_MODEL` |
 | Reasoning effort | `high` | `FLEET_EFFORT` |
-| Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; a credential-looking name, a name holding `URL` or `PROXY` or ending in `URI` (its userinfo can carry a password), or a `COMPOSE_*`, `DOCKER_*` or allowlisted name refuses claims, and docker then gets no passthrough at all; lives in `sandbox.py`. On the fleet host, set it with `install-units --docker-env-passthrough` and give each name its value with `--docker-env NAME=VALUE`: the unit is the tick's only environment, so both are rendered into it, and a name with no value refuses the install) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
+| Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; a credential-looking name, a name holding `URL` or `PROXY` or ending in `URI` (its userinfo can carry a password), or a `COMPOSE_*`, `DOCKER_*` or allowlisted name refuses claims, and docker then gets no passthrough at all; lives in `sandbox.py`. On the fleet host, set it with `install-units --docker-env-passthrough` and give each name its value with `--docker-env NAME=VALUE`: the unit is the tick's only environment, so both are rendered into it, each value as `FLEET_DOCKER_VALUE_<NAME>` so it reaches docker's calls and never the tick's own git, az or gh, and a name with no value refuses the install) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
 
 Upgrading from before SQ13a: docker calls no longer inherit the host's
 environment. If your compose file interpolates host variables (gswa-backend's
@@ -276,7 +276,9 @@ each name its value (`AGENT_UID=1000`), then re-run `fleet-host-activate.sh`. It
 passes the list to `install-units --docker-env-passthrough` and each value as
 `--docker-env NAME=VALUE`, and the unit carries both: a systemd unit's
 environment holds nothing else, so a name without a value would never reach
-docker. Elsewhere a `${AGENT_UID:-1000}` without its variable falls back to its
+docker. Each value is carried as `FLEET_DOCKER_VALUE_<NAME>`, which only docker's
+calls read (under `NAME`), so a name like `XDG_CONFIG_HOME` never redirects the
+tick's own git, az or gh. Elsewhere a `${AGENT_UID:-1000}` without its variable falls back to its
 default without an error.
 
 The compute tier (`FLEET_MODEL` / `FLEET_EFFORT`) is pinned in `constants.py` and

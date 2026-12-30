@@ -25,8 +25,9 @@ Environment=FLEET_KEY_VAULT=${key_vault}
 Environment=FLEET_APP_REPO_URL=${app_repo_url}
 # Extra non-secret names docker calls may inherit (`install-units
 # --docker-env-passthrough`). The tick reads its environment from this unit only,
-# and docker forwards a name only when the tick has it, so each name's value is
-# rendered below (`install-units --docker-env NAME=VALUE`; never a secret).
+# so each name's value is rendered below (`install-units --docker-env NAME=VALUE`;
+# never a secret) as FLEET_DOCKER_VALUE_<NAME>: only docker's calls get it, under
+# NAME, so it never changes the tick's own git, az or gh.
 Environment=FLEET_DOCKER_ENV_PASSTHROUGH=${docker_env_passthrough}
 ${docker_env_lines}
 ExecStart=${venv_bin}/squadra fleet-tick

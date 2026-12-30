@@ -605,8 +605,12 @@ def test_install_units_renders_the_passthrough_list(tmp_path: Path) -> None:
     assert _install(tmp_path, tmp_path / "home", *extra) == 0
     service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
     assert "Environment=FLEET_DOCKER_ENV_PASSTHROUGH=AGENT_UID,AGENT_GID" in service
-    # The unit is the tick's only environment: each name's value rides in it too.
-    assert "Environment=AGENT_UID=1000\nEnvironment=AGENT_GID=1001\n" in service
+    # The unit is the tick's only environment: each name's value rides in it too,
+    # under a prefix the tick never reads, so only docker's calls get it.
+    assert (
+        "Environment=FLEET_DOCKER_VALUE_AGENT_UID=1000\n"
+        "Environment=FLEET_DOCKER_VALUE_AGENT_GID=1001\n"
+    ) in service
 
 
 @pytest.mark.parametrize(
@@ -617,10 +621,10 @@ def test_install_units_renders_the_passthrough_list(tmp_path: Path) -> None:
         ("AGENT_UID", ("AGENT_UID=1000", "AGENT_UID=1001"), "given twice"),
         ("AGENT_UID", ("AGENT_UID",), "is not NAME=VALUE"),
         ("CACHE_HOST", ("CACHE_HOST=bob:SECRET@cache",), "holds '@'"),
-        ("GIT_DIR", ("GIT_DIR=/tmp/x",), "read by the tick itself"),
-        ("FLEET_HOME", (), "read by the tick itself"),
-        ("LD_PRELOAD", ("LD_PRELOAD=/tmp/x.so",), "read by the tick itself"),
-        ("USER", ("USER=root",), "set by systemd"),
+        ("GIT_DIR", ("GIT_DIR=/tmp/x",), "owned by squadra, the loader"),
+        ("FLEET_HOME", (), "owned by squadra, the loader"),
+        ("LD_PRELOAD", ("LD_PRELOAD=/tmp/x.so",), "owned by squadra, the loader"),
+        ("USER", ("USER=root",), "or systemd"),
     ],
 )
 def test_install_units_refuses_a_passthrough_without_a_fit_value(
