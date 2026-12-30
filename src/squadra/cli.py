@@ -179,6 +179,12 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
         "repository while fleet-home has no origin (one fleet per repository on a host)",
     )
     install.add_argument(
+        "--docker-env-passthrough",
+        default="",
+        help="FLEET_DOCKER_ENV_PASSTHROUGH for the unit: extra non-secret host variables "
+        "docker calls inherit, comma-separated (default: none)",
+    )
+    install.add_argument(
         "--interval-seconds", type=int, default=None, help="timer cadence (default: 180)"
     )
     install.add_argument("--user", default=None, help="service account (default: azureuser)")
@@ -290,11 +296,15 @@ def _cmd_fleet_tick(extra: Sequence[str]) -> int:
 
     The remote is certified by exactly one network op on ``TargetRemote``'s
     path: the sync's fetch, and nothing else (N58, Juval). Unset
-    ``FLEET_APP_REPO_URL`` or ``FLEET_HOME`` refuses (exit 2), so the install
-    gate can't pass without that op. No checkout, or a failed reset, exits 1.
-    An unavailable remote refuses claims only: the tick runs its non-claim
-    duties, which need no remote, and a dry run exits 3. Revisit this if the
-    host-side push is wired: a duty that pushes then needs the remote too.
+    ``FLEET_HOME``, or an unset ``FLEET_APP_REPO_URL`` with no checkout,
+    refuses (exit 2). An unset URL on an existing checkout (a unit rendered
+    before ``install-units`` filled it in) refuses claims only, so the install
+    gate still can't pass without the fetch (a dry run exits 3) while an
+    upgraded host keeps reaping and finalizing. No checkout, or a failed
+    reset, exits 1. An unavailable remote refuses claims only: the tick runs
+    its non-claim duties, which need no remote, and a dry run exits 3. Revisit
+    this if the host-side push is wired: a duty that pushes then needs the
+    remote too.
     """
     from squadra import repo, secrets  # noqa: PLC0415
 
@@ -326,11 +336,11 @@ def _cmd_fleet_tick(extra: Sequence[str]) -> int:
             file=sys.stderr,
         )
         return 1
-    remote_refusal: str | None = (
-        f"FLEET_HOME's remote is unavailable ({synced.reason})"
-        if synced.result is repo.SyncResult.REMOTE_UNAVAILABLE
-        else None
-    )
+    remote_refusal: str | None = None
+    if synced.result is repo.SyncResult.REMOTE_UNAVAILABLE:
+        remote_refusal = f"FLEET_HOME's remote is unavailable ({synced.reason})"
+    elif synced.result is repo.SyncResult.URL_UNSET:
+        remote_refusal = synced.reason
     refusal: str | None = _installed_name_refusal()
     if refusal is not None:
         print(f"squadra fleet-tick: {refusal}", file=sys.stderr)
@@ -387,7 +397,9 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     name's one source (N34), so the flag only says which fleet is meant.
     Another fleet's units already serving this fleet's repository, or a
     repository that can't be resolved while another fleet is installed, refuse
-    the install (exit 1, nothing written).
+    the install (exit 1, nothing written). A clone URL that could hold a
+    credential, a refused ``--docker-env-passthrough`` list, or a value a unit
+    can't carry refuses it too (exit 2, nothing written).
     """
     from squadra import repo  # noqa: PLC0415
     from squadra.units import (  # noqa: PLC0415
@@ -396,6 +408,7 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
         DEFAULT_USER,
         UnitConflictError,
         UnitContext,
+        UnitValueError,
         install_units,
         unit_filename,
     )
@@ -403,19 +416,9 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     fleet_home: Path = args.fleet_home
     fleet_name: str = args.fleet_name
     try:
-        _check_install_name(fleet_home, fleet_name)
+        app_repo_url, passthrough = _install_inputs(args)
     except ConfigError as exc:
         print(f"squadra install-units: {exc}", file=sys.stderr)
-        return 2
-    app_repo_url: str | None = _install_app_repo_url(fleet_home, args.app_repo_url)
-    if app_repo_url is None:
-        print(
-            f"squadra install-units: no --app-repo-url, and {fleet_home} has no origin "
-            "squadra can adopt; fleet-tick keeps the fleet home synced to that remote and "
-            "refuses to tick without one. Pass --app-repo-url (a remote with no password "
-            "in it)",
-            file=sys.stderr,
-        )
         return 2
     venv_bin: Path = args.venv_bin if args.venv_bin is not None else Path(sys.executable).parent
     fleet_root: Path = (
@@ -428,6 +431,7 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
         fleet_root=fleet_root,
         key_vault=args.key_vault,
         app_repo_url=app_repo_url,
+        docker_env_passthrough=passthrough,
         interval_seconds=(
             args.interval_seconds if args.interval_seconds is not None else DEFAULT_INTERVAL_SECONDS
         ),
@@ -436,6 +440,9 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     dest: Path = args.dest if args.dest is not None else DEFAULT_SYSTEMD_DIR
     try:
         written: list[Path] = install_units(ctx, repository_of=repo.fleet_repository, dest=dest)
+    except UnitValueError as exc:
+        print(f"squadra install-units: {exc}", file=sys.stderr)
+        return 2
     except UnitConflictError as exc:
         print(f"squadra install-units: {exc}", file=sys.stderr)
         return 1
@@ -449,29 +456,75 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     return 0
 
 
+def _install_inputs(args: argparse.Namespace) -> tuple[str, str]:
+    """Check ``install-units``' flags; return the unit's clone URL and passthrough list.
+
+    Raises :class:`ConfigError` for a bad ``--fleet-name`` (:func:`_check_install_name`),
+    an ``--app-repo-url`` that could hold a credential, a refused
+    ``--docker-env-passthrough`` list, or no clone URL at all.
+    """
+    from squadra.sandbox import (  # noqa: PLC0415
+        DOCKER_ENV_PASSTHROUGH_ENV,
+        DockerEnvConfigError,
+        docker_passthrough,
+    )
+
+    fleet_home: Path = args.fleet_home
+    _check_install_name(fleet_home, args.fleet_name)
+    given_url: str = args.app_repo_url.strip()
+    if given_url and _url_may_hold_credential(given_url):
+        raise ConfigError(
+            "--app-repo-url has userinfo that could be a credential (a password, or a user "
+            "on an HTTP(S) remote); the unit file is on disk, so pass a remote with none. "
+            "fleet-tick supplies the credential at tick time"
+        )
+    try:
+        passthrough: tuple[str, ...] = docker_passthrough(
+            {DOCKER_ENV_PASSTHROUGH_ENV: args.docker_env_passthrough}
+        )
+    except DockerEnvConfigError as exc:
+        raise ConfigError(str(exc)) from exc
+    app_repo_url: str | None = _install_app_repo_url(fleet_home, given_url)
+    if app_repo_url is None:
+        raise ConfigError(
+            f"no --app-repo-url, and {fleet_home} has no origin squadra can adopt; "
+            "fleet-tick keeps the fleet home synced to that remote and refuses to tick "
+            "without one. Pass --app-repo-url (a remote with no password in it)"
+        )
+    return app_repo_url, ",".join(passthrough)
+
+
 def _install_app_repo_url(fleet_home: Path, given: str) -> str | None:
     """Return the clone URL the units carry: ``--app-repo-url``, else the fleet home's origin.
 
     ``None`` when neither is available, so the unit isn't rendered with an empty
-    URL that ``fleet-tick`` would refuse on its first tick (N58). An origin with
-    userinfo that could be a credential is never adopted, since the unit file is
-    on disk: any password, or any user on an HTTP(S) remote (an Azure DevOps PAT
-    can sit in the user part). An ``ssh://git@`` user names no secret.
+    URL that ``fleet-tick`` would refuse on its first tick (N58). An origin
+    :func:`_url_may_hold_credential` flags is never adopted, since the unit
+    file is on disk; the caller has already refused such a ``given``.
     """
     from squadra import repo  # noqa: PLC0415
 
     if given.strip():
         return given.strip()
     origin: str | None = repo.target_remote_url(fleet_home, environ={})
-    if origin is None:
+    if origin is None or _url_may_hold_credential(origin):
         return None
-    if "://" in origin:
-        parts = urlsplit(origin)
-        if parts.password is not None:
-            return None
-        if parts.scheme.lower() in ("http", "https") and parts.username is not None:
-            return None
     return origin
+
+
+def _url_may_hold_credential(url: str) -> bool:
+    """Whether ``url``'s userinfo could be a credential that must stay out of a unit file.
+
+    Any password, or any user on an HTTP(S) remote (an Azure DevOps PAT can sit
+    in the user part). An ``ssh://git@`` or scp-like ``git@host:`` user names no
+    secret.
+    """
+    if "://" not in url:
+        return False
+    parts = urlsplit(url)
+    if parts.password is not None:
+        return True
+    return parts.scheme.lower() in ("http", "https") and parts.username is not None
 
 
 def _check_install_name(fleet_home: Path, fleet_name: str) -> None:

@@ -546,3 +546,53 @@ def test_install_units_prefers_the_given_url(tmp_path: Path) -> None:
     assert _install(tmp_path, home, "--app-repo-url", given) == 0
     service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
     assert f"Environment=FLEET_APP_REPO_URL={given}" in service
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        "https://x-access-token:SECRET@github.com/acme/widgets.git",
+        "https://SECRETPAT@dev.azure.com/your-org/example-project/_git/app-backend",
+    ],
+)
+def test_install_units_never_writes_a_given_urls_credential(
+    tmp_path: Path, given: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _install(tmp_path, tmp_path / "home", "--app-repo-url", given) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    assert "SECRET" not in capsys.readouterr().err
+
+
+def test_install_units_renders_the_passthrough_list(tmp_path: Path) -> None:
+    given: str = "https://github.com/acme/widgets.git"
+    extra: tuple[str, ...] = (
+        "--app-repo-url",
+        given,
+        "--docker-env-passthrough",
+        "AGENT_UID, AGENT_GID",
+    )
+    assert _install(tmp_path, tmp_path / "home", *extra) == 0
+    service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
+    assert "Environment=FLEET_DOCKER_ENV_PASSTHROUGH=AGENT_UID,AGENT_GID" in service
+
+
+def test_install_units_refuses_a_refused_passthrough_list(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    given: str = "https://github.com/acme/widgets.git"
+    extra: tuple[str, ...] = (
+        "--app-repo-url",
+        given,
+        "--docker-env-passthrough",
+        "AGENT_UID,GH_TOKEN",
+    )
+    assert _install(tmp_path, tmp_path / "home", *extra) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    assert "GH_TOKEN" in capsys.readouterr().err
+
+
+def test_install_units_escapes_a_percent_encoded_url(tmp_path: Path) -> None:
+    given: str = "https://dev.azure.com/your-org/My%20Project/_git/app-backend"
+    assert _install(tmp_path, tmp_path / "home", "--app-repo-url", given) == 0
+    service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
+    assert "Environment=FLEET_APP_REPO_URL=https://dev.azure.com/your-org/My%%20Project/" in service

@@ -7,14 +7,19 @@ runtime enablement, and an installer that writes both files without touching
 systemd.
 """
 
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from squadra.units import (
     UNIT_TEMPLATES,
     UnitContext,
+    UnitValueError,
     install_units,
     render_unit,
     render_units,
+    rendered_fleet_home,
 )
 
 
@@ -102,3 +107,32 @@ def test_install_units_uses_injected_writer(tmp_path: Path) -> None:
     install_units(_ctx(), repository_of=_repository_of, dest=tmp_path, writer=_writer)
 
     assert set(captured) == {tmp_path / "squadra-app.service", tmp_path / "squadra-app.timer"}
+
+
+def test_a_percent_in_a_value_is_doubled_and_reads_back() -> None:
+    # systemd drops an Environment= line whose %-specifier it can't resolve.
+    url: str = "https://dev.azure.com/your-org/My%20Project/_git/app"
+    home: Path = Path("/opt/squadra/100%")
+    service: str = render_unit(
+        "squadra.service", replace(_ctx(), app_repo_url=url, fleet_home=home)
+    )
+    assert (
+        "Environment=FLEET_APP_REPO_URL=https://dev.azure.com/your-org/My%%20Project/_git/app"
+        in (service)
+    )
+    assert rendered_fleet_home(service) == home
+
+
+@pytest.mark.parametrize("bad", ["/opt/my app", 'a"b', "a\\b", "a\nb", "a'b"])
+def test_a_value_a_unit_cant_carry_refuses(bad: str) -> None:
+    with pytest.raises(UnitValueError) as caught:
+        render_unit("squadra.service", replace(_ctx(), fleet_home=Path(bad)))
+    assert bad not in str(caught.value)
+
+
+def test_the_passthrough_list_is_rendered_into_the_service() -> None:
+    service: str = render_unit(
+        "squadra.service", replace(_ctx(), docker_env_passthrough="AGENT_UID,AGENT_GID")
+    )
+    assert "Environment=FLEET_DOCKER_ENV_PASSTHROUGH=AGENT_UID,AGENT_GID" in service
+    assert "Environment=FLEET_DOCKER_ENV_PASSTHROUGH=\n" in render_unit("squadra.service", _ctx())

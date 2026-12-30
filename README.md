@@ -265,13 +265,15 @@ All addendum constants live in `squadra/constants.py` and are env-tunable
 | Max attempts | 3 | `FLEET_MAX_ATTEMPTS` |
 | Model | `claude-opus-4-8` | `FLEET_MODEL` |
 | Reasoning effort | `high` | `FLEET_EFFORT` |
-| Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; a credential-looking, `COMPOSE_*`, `DOCKER_*` or allowlisted name refuses claims, and docker then gets no passthrough at all; lives in `sandbox.py`) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
+| Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; a credential-looking name, a `*_URL`/`*_URI` name (its userinfo can carry a password), or a `COMPOSE_*`, `DOCKER_*` or allowlisted name refuses claims, and docker then gets no passthrough at all; lives in `sandbox.py`. On the fleet host, set it with `install-units --docker-env-passthrough`: the unit is the tick's only environment) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
 
 Upgrading from before SQ13a: docker calls no longer inherit the host's
 environment. If your compose file interpolates host variables (gswa-backend's
 `AGENT_UID`, `AGENT_GID`, `CLAUDE_VERSION`), list them in
-`FLEET_DOCKER_ENV_PASSTHROUGH`. Otherwise a `${AGENT_UID:-1000}` falls back to
-its default without an error.
+`FLEET_DOCKER_ENV_PASSTHROUGH` (on the fleet host, `FLEET_DOCKER_ENV_PASSTHROUGH`
+in `fleet-host.env`, then re-run `fleet-host-activate.sh`, which passes it to
+`install-units --docker-env-passthrough`). Otherwise a `${AGENT_UID:-1000}`
+falls back to its default without an error.
 
 The compute tier (`FLEET_MODEL` / `FLEET_EFFORT`) is pinned in `constants.py` and
 applied as explicit `claude --model … --effort …` flags to **every** model-backed
@@ -472,12 +474,24 @@ probe is read-only too. The sync's outcomes:
 | Outcome | `fleet-tick` |
 |---|---|
 | synced | ticks |
-| `FLEET_APP_REPO_URL` or `FLEET_HOME` unset | exits **2**, no tick: a fleet host always syncs |
+| `FLEET_HOME` unset, or `FLEET_APP_REPO_URL` unset with no checkout | exits **2**, no tick: a fleet host always syncs |
+| `FLEET_APP_REPO_URL` unset, but a checkout exists | nothing is fetched; ticks with claims refused (`FLEET_APP_REPO_URL not set …`, logged every tick); reap, finalize and teardown still run. A dry run exits **3** |
 | no checkout and the clone failed, or the fetch succeeded but `reset --hard` failed | exits **1**, no tick |
 | the remote unavailable: no credential, or the fetch failed or timed out | ticks with claims refused (`FLEET_HOME's remote is unavailable (…)`, logged every tick); reap, finalize and teardown need no remote and still run. A dry run exits **3** |
 
 If the host-side push is ever wired, this changes: a duty that pushes needs
 the remote too.
+
+A fetch that hits its timeout gets SIGTERM, then SIGKILL 10s later, so git can
+remove its `.lock` files. A fetch blocked by a stale lock names the lock in the
+reason; remove it by hand once no git process is running in `FLEET_HOME`.
+
+Upgrading a fleet host from before N58: a unit rendered with an empty
+`FLEET_APP_REPO_URL` now refuses every claim. Re-run `fleet-host-activate.sh`
+(or `install-units`), which fills the URL in from `fleet-host.env` or the
+checkout's origin, then `systemctl daemon-reload`. `install-units` refuses a
+clone URL with userinfo that could be a credential, and doubles each `%` so
+systemd reads a percent-encoded URL back unchanged.
 
 **Finalize** retires increments that are truly done: Issue `Done` *and* a completed
 PR for the increment branch. For each, it runs the consuming repo's

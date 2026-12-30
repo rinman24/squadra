@@ -12,6 +12,8 @@ boundary itself is covered in ``tests/test_remote_auth.py``.
 from collections.abc import Sequence
 from pathlib import Path
 import subprocess
+import sys
+import time
 
 import pytest
 
@@ -125,21 +127,76 @@ def test_a_stalled_fetch_is_remote_unavailable(tmp_path: Path) -> None:
     assert "timed out after 120s" in outcome.reason
 
 
-def test_the_default_fetch_runner_is_bounded_and_non_interactive(
+def test_the_default_fetch_runner_is_non_interactive() -> None:
+    script: str = "import os; print(os.environ['GIT_TERMINAL_PROMPT'])"
+    done = repo_module._run_git_fetch([sys.executable, "-c", script])  # pyright: ignore[reportPrivateUsage]
+    assert done.returncode == 0
+    assert done.stdout.strip() == "0"
+    assert FETCH_TIMEOUT_SECONDS == 120.0
+
+
+def test_a_timed_out_fetch_gets_sigterm_before_sigkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # git removes its .lock files on SIGTERM; SIGKILL at once would strand them.
+    marker: Path = tmp_path / "terminated"
+    script: str = (
+        "import signal, sys, time\n"
+        "def _term(*_):\n"
+        f"    open({str(marker)!r}, 'w').close()\n"
+        "    sys.exit(143)\n"
+        "signal.signal(signal.SIGTERM, _term)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    monkeypatch.setattr(repo_module, "FETCH_TIMEOUT_SECONDS", 1.0)
+    with pytest.raises(subprocess.TimeoutExpired):
+        repo_module._run_git_fetch([sys.executable, "-c", script])  # pyright: ignore[reportPrivateUsage]
+    assert marker.exists()
+
+
+def test_a_fetch_that_ignores_sigterm_is_killed_after_the_grace(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[dict[str, object]] = []
+    script: str = (
+        "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(60)\n"
+    )
+    monkeypatch.setattr(repo_module, "FETCH_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(repo_module, "FETCH_TERM_GRACE_SECONDS", 0.5)
+    started: float = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        repo_module._run_git_fetch([sys.executable, "-c", script])  # pyright: ignore[reportPrivateUsage]
+    assert time.monotonic() - started < 30
 
-    def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        seen.append(kwargs)
-        return subprocess.CompletedProcess(args, 0, "", "")
 
-    monkeypatch.setattr(repo_module.subprocess, "run", _run)
-    repo_module._run_git_fetch(["git", "fetch", "origin"])  # pyright: ignore[reportPrivateUsage]
-    assert seen[0]["timeout"] == FETCH_TIMEOUT_SECONDS == 120.0
-    env = seen[0]["env"]
-    assert isinstance(env, dict)
-    assert env["GIT_TERMINAL_PROMPT"] == "0"
+def test_a_stale_lock_names_its_file_in_the_reason(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    lock: str = f"{tmp_path}/.git/refs/remotes/origin/main.lock"
+    stderr: str = (
+        "error: cannot lock ref 'refs/remotes/origin/main': "
+        f"Unable to create '{lock}': File exists.\n"
+    )
+
+    def _git(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        code: int = 1 if "fetch" in args else 0
+        out: str = _REPO_URL if "get-url" in args else ""
+        return subprocess.CompletedProcess(list(args), code, out, stderr if code else "")
+
+    outcome = ensure_app_repo(repo_url=_REPO_URL, fleet_home=tmp_path, run=_git)
+    assert outcome.result is SyncResult.REMOTE_UNAVAILABLE
+    assert lock in outcome.reason
+    assert "remove the stale lock" in outcome.reason
+
+
+def test_from_env_with_a_checkout_but_no_url_refuses_claims_only(tmp_path: Path) -> None:
+    # A unit rendered before install-units filled the URL in: the host keeps
+    # reaping and finalizing; nothing is fetched.
+    (tmp_path / ".git").mkdir()
+    git = _CannedGit()
+    outcome = ensure_app_repo_from_env(run=git, environ={"FLEET_HOME": str(tmp_path)})
+    assert outcome.result is SyncResult.URL_UNSET
+    assert "re-run install-units" in outcome.reason
+    assert git.calls == []
 
 
 def test_from_env_names_the_one_unset_variable(tmp_path: Path) -> None:

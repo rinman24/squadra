@@ -192,3 +192,13 @@ def test_a_dry_run_with_an_unavailable_remote_exits_3(
     assert rc == 3
     out: str = capsys.readouterr().out
     assert "[dry-run] claims would be refused: FLEET_HOME's remote is unavailable" in out
+
+
+def test_an_unset_url_on_a_checkout_still_ticks_with_claims_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An upgraded host whose unit predates the URL keeps reaping and finalizing.
+    reason: str = "FLEET_APP_REPO_URL not set, so FLEET_HOME was not synced; re-run install-units"
+    ticked: list[str | None] = _stub(monkeypatch, SyncOutcome(SyncResult.URL_UNSET, reason))
+    assert cli.main(["fleet-tick"]) == 0
+    assert ticked == [reason]

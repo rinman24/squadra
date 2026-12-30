@@ -57,8 +57,40 @@ UnitWriter = Callable[[Path, str], None]
 RepositoryOf = Callable[[Path, str], str | None]
 
 
+# A value systemd can't read back as written: whitespace or a control character
+# splits or ends an assignment, and quotes and backslashes are unquoted or
+# unescaped. A path or a remote URL never needs one.
+_UNSAFE_UNIT_VALUE: Final[re.Pattern[str]] = re.compile(r"[\s\x00-\x1f\x7f\"'\\]")
+
+
 class UnitConflictError(RuntimeError):
     """Raised when installing would overwrite another fleet's unit file or repository."""
+
+
+class UnitValueError(ValueError):
+    """Raised when a unit value can't be rendered so that systemd reads it back unchanged."""
+
+
+def escape_unit_value(key: str, value: str) -> str:
+    """Return ``value`` as a unit file must spell it: each ``%`` doubled.
+
+    systemd expands ``%`` specifiers in ``Environment=`` and most other
+    settings, and drops an assignment whose specifier it can't resolve, so a
+    percent-encoded URL (``My%20Project``) would arrive unset. Raises
+    :class:`UnitValueError` for a value :data:`_UNSAFE_UNIT_VALUE` matches,
+    naming ``key`` but never the value, which may be a URL.
+    """
+    if _UNSAFE_UNIT_VALUE.search(value) is not None:
+        raise UnitValueError(
+            f"{key} holds whitespace, a quote, a backslash or a control character, "
+            "which a systemd unit can't carry unchanged"
+        )
+    return value.replace("%", "%%")
+
+
+def unescape_unit_value(value: str) -> str:
+    """Invert :func:`escape_unit_value`: read a rendered unit's value back."""
+    return value.replace("%%", "%")
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +105,9 @@ class UnitContext:
     - ``app_repo_url`` — the app-backend remote ``fleet-tick`` keeps ``fleet_home``
       synced to. ``fleet-tick`` refuses to tick without it (N58), so
       ``install-units`` fills it from the fleet home's origin or refuses.
+    - ``docker_env_passthrough`` — ``FLEET_DOCKER_ENV_PASSTHROUGH``'s
+      comma-separated names. The unit is the tick's only environment, so the
+      list lives here; empty passes nothing through.
     - ``interval_seconds`` — the timer cadence.
     - ``user`` — the unprivileged service account (in the ``docker`` group).
     """
@@ -83,21 +118,27 @@ class UnitContext:
     fleet_root: Path
     key_vault: str
     app_repo_url: str = ""
+    docker_env_passthrough: str = ""
     interval_seconds: int = DEFAULT_INTERVAL_SECONDS
     user: str = DEFAULT_USER
 
     def as_mapping(self) -> dict[str, str]:
-        """Project the context onto the template's ``${...}`` substitution keys."""
-        return {
+        """Project the context onto the template's ``${...}`` substitution keys.
+
+        Every value is escaped for the unit file (:func:`escape_unit_value`).
+        """
+        raw: dict[str, str] = {
             "fleet_name": self.fleet_name,
             "venv_bin": str(self.venv_bin),
             "fleet_home": str(self.fleet_home),
             "fleet_root": str(self.fleet_root),
             "key_vault": self.key_vault,
             "app_repo_url": self.app_repo_url,
+            "docker_env_passthrough": self.docker_env_passthrough,
             "interval_seconds": str(self.interval_seconds),
             "user": self.user,
         }
+        return {key: escape_unit_value(key, value) for key, value in raw.items()}
 
 
 def unit_filename(template: str, fleet_name: str) -> str:
@@ -110,7 +151,8 @@ def render_unit(name: str, ctx: UnitContext) -> str:
     """Render one packaged unit template ``name`` against ``ctx`` (pure, no I/O).
 
     Uses :meth:`string.Template.substitute` so a missing placeholder is a loud
-    ``KeyError`` rather than a silently half-rendered unit.
+    ``KeyError`` rather than a silently half-rendered unit. Raises
+    :class:`UnitValueError` for a value a unit can't carry.
     """
     template: Template = Template(resolve_unit(name).read_text(encoding="utf-8"))
     return template.substitute(ctx.as_mapping())
@@ -124,13 +166,13 @@ def render_units(ctx: UnitContext) -> dict[str, str]:
 def rendered_fleet_home(content: str) -> Path | None:
     """Return the ``FLEET_HOME`` a rendered unit runs against, or ``None`` if it names none."""
     match: re.Match[str] | None = _FLEET_HOME_LINE.search(content)
-    return Path(match.group(1).strip()) if match is not None else None
+    return Path(unescape_unit_value(match.group(1).strip())) if match is not None else None
 
 
 def _rendered_app_repo_url(content: str) -> str:
     """Return the ``FLEET_APP_REPO_URL`` a rendered unit carries (empty when none)."""
     match: re.Match[str] | None = _APP_REPO_URL_LINE.search(content)
-    return match.group(1).strip() if match is not None else ""
+    return unescape_unit_value(match.group(1).strip()) if match is not None else ""
 
 
 def _other_fleets(dest: Path, own_service: str) -> list[tuple[Path, Path, str]]:

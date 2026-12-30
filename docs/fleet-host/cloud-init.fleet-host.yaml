@@ -56,6 +56,9 @@ write_files:
       FLEET_USER=azureuser
       FLEET_ADO_ORG=https://dev.azure.com/your-org
       FLEET_ADO_PROJECT=example-project
+      # Extra non-secret names docker calls inherit (a compose file's AGENT_UID).
+      # install-units renders it into the unit; edit here, then re-run activation.
+      FLEET_DOCKER_ENV_PASSTHROUGH=
 
   # The idempotent activation script. CANONICAL SOURCE:
   # docs/fleet-host/fleet-host-activate.sh — keep this embedded copy in sync.
@@ -94,7 +97,8 @@ write_files:
       "$VENV/bin/pip" install --upgrade --force-reinstall "squadra==${SQUADRA_VERSION}"
       sudo "$VENV/bin/squadra" install-units \
         --key-vault "$FLEET_KEY_VAULT" --fleet-name "$FLEET_NAME" --fleet-home "$FLEET_HOME" --venv-bin "$VENV/bin" \
-        --app-repo-url "${FLEET_APP_REPO_URL:-}"
+        --app-repo-url "${FLEET_APP_REPO_URL:-}" \
+        --docker-env-passthrough "${FLEET_DOCKER_ENV_PASSTHROUGH:-}"
       sudo systemctl daemon-reload
       # az devops defaults the board adapter reads — set for BOTH azureuser (this
       # script) and root (the goss smoke runs as root). Stored per-user in ~/.azure.
