@@ -3034,10 +3034,45 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
       host that couldn't claim. Tests: `tests/test_dry_run_exit.py` (Juval's
       cases; the empty-queue blank-key case tells option C from the ledger's
       first wording); forcing the exit to 0 fails four of them.
-    - **Open, no row (Juval flagged, didn't decide):** the remote
-      `ls-remote` probe stays uncertified at install, since the dry run treats
-      it as a network side effect. Whether goss should run its own read-only
-      remote check depends on the fleet-host's network posture. Rich's call.
+    - **Pure checks report every tick; probes only when a claim is pending**
+      (Juval, method, `sessions/2026-12-30-juval-idle-log-remote-check.md`;
+      Rich, 2026-12-30: go ahead). The old test comment ("Claim-only, like the
+      probes") treated them as one class. Probes cost a network call or a
+      spawned `claude`; a pure check costs nothing and the misconfiguration it
+      catches doesn't go away. So an idle tick with no key says so.
+    - **The remote is certified by the sync's fetch** (Juval, method, the same
+      session and `-remote-sync-blocking-questions.md`; Rich, 2026-12-30: go
+      ahead, the 120s timeout, build in #101). Juval corrected his flagged gap:
+      goss runs `fleet-tick --dry-run`, whose sync fetches `origin` through
+      `TargetRemote`, the claim's own remote and credential, before the tick.
+      A separate goss `ls-remote` would be a second entry point onto the auth
+      path, needing the PAT outside `fleet-tick`. His two blocking questions,
+      answered from the code: (1) no fleet host opts out of the sync
+      (`fleet-tick` is fleet-host-only, `ensure_app_repo_from_env` has one
+      caller), so an unset URL is a refusal, not an opt-out; (2) no non-claim
+      duty needs the remote or a fresh checkout (no push is wired; finalize and
+      the exits are local git, docker and disk, and the board), so a dead
+      remote refuses claims only, finding 4's shape. Built:
+      `repo.SyncResult` (`SYNCED`, `UNCONFIGURED`, `NO_CHECKOUT`,
+      `REMOTE_UNAVAILABLE`, `LOCAL_FAILED`) and `SyncOutcome` replace
+      `bool | None`. `fleet-tick`: unset `FLEET_APP_REPO_URL` or `FLEET_HOME`
+      exits 2, no checkout or a failed reset exits 1, an unavailable remote
+      passes `remote_refusal` to `supervisor.main`, which adds it to
+      `pure_claim_refusals` (logged every tick, claims refused, dry run exits 3;
+      the fetch has already run, so reporting it costs nothing). The fetch runs
+      with `GIT_TERMINAL_PROMPT=0` and `FETCH_TIMEOUT_SECONDS` (120, Rich; goss's
+      limit on the dry-run tick), a timeout reading as unavailable, so a stalled
+      remote can't hang the oneshot service. `install-units` without
+      `--app-repo-url` adopts the fleet home's origin, except one with a
+      password or an HTTP(S) user (an ADO PAT can sit there, and the unit is on
+      disk), and otherwise refuses (exit 2). README, `goss.yaml`, `SMOKE.md`:
+      the sync certifies read access, not write. Tests:
+      `tests/test_fleet_tick_sync.py`, `test_repo.py`, `test_cli.py`; removing
+      the `UNCONFIGURED` refusal or the remote refusal each fails tests.
+      **Revisit if the host-side push is wired:** a push that finalize or an
+      exit depends on moves that duty onto the remote, and it must then refuse
+      on `REMOTE_UNAVAILABLE` too. The clone (a fresh host) has no timeout: a
+      first clone can be large; goss's own 120s bounds the gate.
 
 ## Session log
 
@@ -3113,4 +3148,4 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
 | Handoff (SQ13) | 2026-12-28 | — | At Rich's request, after PR #99 merged (`5901024`). Read N37, N38, N40, N47 to N49 and Juval's 12-11 and 12-06 sessions. Wrote `handoffs/SQ13-credential-gate.md`. Rich: split SQ13 into SQ13a, SQ13b and SQ13c; SQ19 now waits for SQ13a. Found: read literally, the docker allowlist drops the agent's `ANTHROPIC_API_KEY`; an SSH remote to github.com uses the host's own key; an empty `gh` config directory doesn't hide a keychain login (gh 2.101.0 source, not run); nothing in `src/` pushes or opens a PR, and no row covers wiring it. Four decisions left for Rich, in the handoff. No code | `handoffs/SQ13-credential-gate.md` (SQ13a) |
 | SQ13a | 2026-12-28 | SQ13a | Gate checked (PR #100 merged; only dependabot #13, #14 open). Decision 1 put to Juval (`sessions/2026-12-28-juval-sq13a-docker-api-key.md`); Rich ruled option B. Built: docker's environment as an allowlist with the full environment built above `DockerRun`; the agent's key on `up` only, injected from `agent_environ` (fleet-tick) or `agent_environ_from_host` (tick); (e) as `same_trust_domain`. ADR-0002 §11 updated, N38 closed (N58). Found: gswa-backend's compose mounts `FLEET_WORKTREE` and names no API key. ruff, pyright, 1530 tests green | `handoffs/SQ13-credential-gate.md` (SQ13b) |
 | SQ13a (claim check) | 2026-12-29 | SQ13a | Juval consulted twice on the deviation (`sessions/2026-12-29-juval-sq13a-secrets-shape.md`, `-agent-key-claim-check.md`): kept, plus a required claim check; his blocking question is unanswerable from the code and withdrawn. Rich: build the check. Built: `agent_credential_present`, `TickSeams.agent_credential` (fail-closed), checked first in the claim guard; dry run assumes and says so; README's preflight list. The single `AgentSecrets` projection is left for a later row (N58). ruff, pyright, 1546 tests green | `handoffs/SQ13-credential-gate.md` (SQ13b) |
-| SQ13a (review 2) | 2026-12-30 | SQ13a | PR #101. `/code-review high` (Rich): six findings. Three fixed (`89d2cd4`: the passthrough can't restore a proxy credential, `strip_userinfo` past a `/` in the password, more credential names). Two to Juval (`sessions/2026-12-30-juval-agent-credential-compose-interpolation.md`), adopted by Rich: API-key-only as the agent's credential, documented; the compose interpolation check goes in SQ7h1, a README migration line meanwhile (N58). Finding 4 to Juval twice, adopted: a bad passthrough list refuses claims only, with no passthrough, and the tick exits 0. Then the dry run's exit, to Juval (option C), adopted: a dry run exits 3 when a pure claim precondition fails, whatever the board holds. ruff, pyright, 1626 tests green | `handoffs/SQ13-credential-gate.md` (SQ13b) |
+| SQ13a (review 2) | 2026-12-30 | SQ13a | PR #101. `/code-review high` (Rich): six findings. Three fixed (`89d2cd4`: the passthrough can't restore a proxy credential, `strip_userinfo` past a `/` in the password, more credential names). Two to Juval (`sessions/2026-12-30-juval-agent-credential-compose-interpolation.md`), adopted by Rich: API-key-only as the agent's credential, documented; the compose interpolation check goes in SQ7h1, a README migration line meanwhile (N58). Finding 4 to Juval twice, adopted: a bad passthrough list refuses claims only, with no passthrough, and the tick exits 0. Then the dry run's exit, to Juval (option C), adopted: a dry run exits 3 when a pure claim precondition fails, whatever the board holds. Then the every-tick log and the remote, to Juval twice, adopted: the sync's fetch certifies the remote, an unset URL refuses, an unavailable remote refuses claims only, a 120s fetch timeout, `install-units` adopts the origin. ruff, pyright, 1646 tests green | `handoffs/SQ13-credential-gate.md` (SQ13b) |
