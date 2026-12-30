@@ -185,7 +185,10 @@ DOCKER_ENV_PASSTHROUGH_ENV: Final[str] = "FLEET_DOCKER_ENV_PASSTHROUGH"
 
 _ENV_NAME: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Whole ``_``-separated words that mark a credential, and fragments that mark
-# one anywhere in the name (``GHTOKEN``, ``DB_PASSWD``).
+# one anywhere in the name (``GHTOKEN``, ``DB_PASSWD``). ``URL`` and ``URI``
+# count: ``DATABASE_URL``, ``REDIS_URL`` and ``FLEET_APP_REPO_URL`` commonly
+# carry a password or token in their userinfo, and only the allowlist's proxy
+# URLs pass through :func:`strip_userinfo`.
 _CREDENTIAL_WORDS: Final[frozenset[str]] = frozenset(
     {
         "AUTH",
@@ -206,6 +209,10 @@ _CREDENTIAL_WORDS: Final[frozenset[str]] = frozenset(
         "SIGNATURE",
         "TOKEN",
         "TOKENS",
+        "URI",
+        "URIS",
+        "URL",
+        "URLS",
     }
 )
 _CREDENTIAL_FRAGMENTS: Final[tuple[str, ...]] = (
@@ -290,7 +297,7 @@ def passthrough_refusal(name: str) -> str | None:
         return f"{name!r} is on docker's allowlist already, never passed through"
     words: set[str] = set(upper.split("_"))
     if words & _CREDENTIAL_WORDS or any(part in upper for part in _CREDENTIAL_FRAGMENTS):
-        return f"{name!r} looks like a credential; docker never inherits one"
+        return f"{name!r} looks like a credential, or a URL that can carry one; docker never inherits one"
     return None
 
 
