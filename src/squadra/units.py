@@ -71,7 +71,8 @@ class UnitContext:
     - ``fleet_root`` — the fleet state dir (``status.json``, ``supervisor.log``).
     - ``key_vault`` — the Key Vault name ``fleet-tick`` reads secrets from.
     - ``app_repo_url`` — the app-backend remote ``fleet-tick`` keeps ``fleet_home``
-      synced to (empty disables the host-side auto-clone/update).
+      synced to. ``fleet-tick`` refuses to tick without it (N58), so
+      ``install-units`` fills it from the fleet home's origin or refuses.
     - ``interval_seconds`` — the timer cadence.
     - ``user`` — the unprivileged service account (in the ``docker`` group).
     """

@@ -287,7 +287,9 @@ def _docker_env_refused(reason: str) -> str:
 
 
 def pure_claim_refusals(
-    agent_env: Mapping[str, str], docker_env_refusal: str | None
+    agent_env: Mapping[str, str],
+    docker_env_refusal: str | None,
+    remote_refusal: str | None = None,
 ) -> tuple[str, ...]:
     """Return every pure claim precondition this host fails, in check order; ``()`` if none.
 
@@ -303,12 +305,17 @@ def pure_claim_refusals(
       file the list feeds, so the non-claim decisions still run, with no
       passthrough at all.
     - No agent credential in the agent's secrets.
+    - ``FLEET_HOME``'s remote unavailable: ``fleet-tick``'s sync already ran the
+      network op, so reporting its result costs nothing, the reason pure checks
+      report every tick (N58, Juval). Only a claim needs the remote.
     """
     reasons: list[str] = []
     if docker_env_refusal is not None:
         reasons.append(_docker_env_refused(docker_env_refusal))
     if not agent_credential_present(agent_env):
         reasons.append(_NO_AGENT_CREDENTIAL)
+    if remote_refusal is not None:
+        reasons.append(remote_refusal)
     return tuple(reasons)
 
 
@@ -2026,13 +2033,14 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
     )
 
 
-def build_seams(
+def build_seams(  # noqa: PLR0913 - the composition root, one input per host fact
     config: SquadraConfig,
     *,
     dry_run: bool = False,
     agent_env: Mapping[str, str] | None = None,
     docker_env_passthrough: Sequence[str] = (),
     docker_env_refusal: str | None = None,
+    remote_refusal: str | None = None,
 ) -> TickSeams:
     """Build the production seams; with ``dry_run``, wrap them so nothing can mutate.
 
@@ -2059,7 +2067,9 @@ def build_seams(
         workspace=BundleWorkspaceAccess(
             config.fleet_home, credential=remote.credential, fleet_root=config.fleet_root
         ),
-        claim_preconditions=partial(pure_claim_refusals, dict(agent_env or {}), docker_env_refusal),
+        claim_preconditions=partial(
+            pure_claim_refusals, dict(agent_env or {}), docker_env_refusal, remote_refusal
+        ),
         remote_auth=remote.probe,
     )
     if not dry_run:
@@ -2072,12 +2082,19 @@ def build_seams(
     return dry_run_seams(seams)
 
 
-def main(argv: Sequence[str] | None = None, *, agent_env: Mapping[str, str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    agent_env: Mapping[str, str] | None = None,
+    remote_refusal: str | None = None,
+) -> int:
     """Run one supervisor tick against the configured board and sandbox substrate.
 
     ``agent_env`` is the agent's secrets, from ``fleet-tick``'s Key Vault fetch;
     ``None`` (``squadra tick``, the tmux ticker) projects them from this host's
     environment (:func:`squadra.secrets.agent_environ_from_host`).
+    ``remote_refusal`` is why ``fleet-tick``'s sync couldn't reach the remote,
+    if it couldn't: claims are refused, the non-claim duties still run.
     """
     parser = argparse.ArgumentParser(
         prog="squadra-supervisor",
@@ -2118,10 +2135,13 @@ def main(argv: Sequence[str] | None = None, *, agent_env: Mapping[str, str] | No
         agent_env=agent_secrets,
         docker_env_passthrough=passthrough,
         docker_env_refusal=passthrough_refusal_reason,
+        remote_refusal=remote_refusal,
     )
     rc: int = _validated_tick(seams, config)
     if dry_run and rc == 0:
-        return _dry_run_exit(pure_claim_refusals(agent_secrets, passthrough_refusal_reason))
+        return _dry_run_exit(
+            pure_claim_refusals(agent_secrets, passthrough_refusal_reason, remote_refusal)
+        )
     return rc
 
 

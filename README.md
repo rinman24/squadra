@@ -463,6 +463,22 @@ failing one is logged as `[dry-run] claims would be refused: …`. The probes ar
 not certified by a dry run. Its one reader is goss's install gate, so exit 0
 there certifies the host, not the board.
 
+On the fleet host, `squadra fleet-tick` syncs `FLEET_HOME` before the tick,
+and that sync's `git fetch origin` is what certifies the remote: the same
+remote and credential (`TargetRemote`) the claim's probe and fetch use, run
+non-interactively with a 120s timeout. Nothing certifies write access; the
+probe is read-only too. The sync's outcomes:
+
+| Outcome | `fleet-tick` |
+|---|---|
+| synced | ticks |
+| `FLEET_APP_REPO_URL` or `FLEET_HOME` unset | exits **2**, no tick: a fleet host always syncs |
+| no checkout and the clone failed, or the fetch succeeded but `reset --hard` failed | exits **1**, no tick |
+| the remote unavailable: no credential, or the fetch failed or timed out | ticks with claims refused (`FLEET_HOME's remote is unavailable (…)`, logged every tick); reap, finalize and teardown need no remote and still run. A dry run exits **3** |
+
+If the host-side push is ever wired, this changes: a duty that pushes needs
+the remote too.
+
 **Finalize** retires increments that are truly done: Issue `Done` *and* a completed
 PR for the increment branch. For each, it runs the consuming repo's
 `/cleanup-merged-branches` skill headlessly for that branch, drops every `fleet:*`
@@ -687,8 +703,11 @@ Nothing starts the fleet automatically, and nothing loads until
   oneshot `squadra-<name>.service` running `squadra fleet-tick`, which fetches the PAT +
   `ANTHROPIC_API_KEY` from Key Vault via the VM managed identity, syncs the app
   repo, and runs one tick. Render + install the units with `squadra install-units
-  --key-vault <kv> --fleet-name <name> --fleet-home <checkout> [...]`; this does **not** enable the
-  timer. Provisioning, the on-host acceptance (`goss`), and activation
+  --key-vault <kv> --fleet-name <name> --fleet-home <checkout> [--app-repo-url <remote>]`;
+  this does **not** enable the timer. Without `--app-repo-url` the units take the
+  fleet home's `origin`, unless it carries userinfo that could be a credential
+  (any password, or a user on an HTTP(S) remote); with neither, it refuses
+  (exit 2), since `fleet-tick` would refuse every tick. Provisioning, the on-host acceptance (`goss`), and activation
   (`systemctl enable --now squadra-<name>.timer`) live in
   [`docs/fleet-host/`](docs/fleet-host/SMOKE.md).
 - **Local / dev on demand: tmux.** `squadra {start|stop|status|log}` drives a

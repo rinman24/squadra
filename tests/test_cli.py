@@ -273,7 +273,10 @@ def test_tick_delegates_to_supervisor_lazily(monkeypatch: pytest.MonkeyPatch) ->
     recorded: list[list[str]] = []
 
     def _fake_main(
-        argv: Sequence[str] | None = None, *, agent_env: Mapping[str, str] | None = None
+        argv: Sequence[str] | None = None,
+        *,
+        agent_env: Mapping[str, str] | None = None,
+        remote_refusal: str | None = None,
     ) -> int:
         recorded.append(list(argv or []))
         return 0
@@ -305,16 +308,19 @@ def test_fleet_tick_bootstraps_secrets_then_ticks(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(secrets_module, "load_fleet_secrets", _load)
     monkeypatch.setattr(secrets_module, "apply_supervisor_environ", _apply)
 
-    def _sync(*, mutate: bool = True) -> bool:
+    def _sync(*, mutate: bool = True) -> repo_module.SyncOutcome:
         sync_mutate.append(mutate)
-        return True
+        return repo_module.SyncOutcome(repo_module.SyncResult.SYNCED)
 
     monkeypatch.setattr(repo_module, "ensure_app_repo_from_env", _sync)
 
     agent_envs: list[Mapping[str, str] | None] = []
 
     def _fake_main(
-        argv: Sequence[str] | None = None, *, agent_env: Mapping[str, str] | None = None
+        argv: Sequence[str] | None = None,
+        *,
+        agent_env: Mapping[str, str] | None = None,
+        remote_refusal: str | None = None,
     ) -> int:
         recorded.append(list(argv or []))
         agent_envs.append(agent_env)
@@ -463,3 +469,80 @@ def _table(parsed: dict[str, object], name: str) -> dict[str, object]:
     value: object = parsed[name]
     assert isinstance(value, dict)
     return cast("dict[str, object]", value)
+
+
+def _install(tmp_path: Path, home: Path, *extra: str) -> int:
+    dest: Path = tmp_path / "systemd"
+    dest.mkdir(exist_ok=True)
+    return cli.main(
+        [
+            "install-units",
+            "--key-vault",
+            "the-vault",
+            "--fleet-name",
+            "app",
+            "--fleet-home",
+            str(home),
+            "--venv-bin",
+            "/opt/squadra/venv/bin",
+            "--dest",
+            str(dest),
+            *extra,
+        ]
+    )
+
+
+def _clone_with_origin(home: Path, origin: str) -> None:
+    subprocess.run(["git", "init", "-q", str(home)], check=True)
+    subprocess.run(["git", "-C", str(home), "remote", "add", "origin", origin], check=True)
+
+
+def test_install_units_refuses_without_a_url_or_an_origin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # N58: fleet-tick refuses a unit with no FLEET_APP_REPO_URL, so install does too.
+    assert _install(tmp_path, tmp_path / "home") == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    assert "--app-repo-url" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://github.com/acme/widgets.git",
+        "git@github.com:acme/widgets.git",
+        "ssh://git@ssh.dev.azure.com/v3/your-org/example-project/app-backend",
+    ],
+)
+def test_install_units_adopts_the_fleet_homes_origin(tmp_path: Path, origin: str) -> None:
+    home: Path = tmp_path / "home"
+    _clone_with_origin(home, origin)
+    assert _install(tmp_path, home) == 0
+    service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
+    assert f"Environment=FLEET_APP_REPO_URL={origin}" in service
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://x-access-token:SECRET@github.com/acme/widgets.git",
+        "https://SECRETPAT@dev.azure.com/your-org/example-project/_git/app-backend",
+    ],
+)
+def test_install_units_never_writes_an_origins_credential(
+    tmp_path: Path, origin: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home: Path = tmp_path / "home"
+    _clone_with_origin(home, origin)
+    assert _install(tmp_path, home) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    assert "SECRET" not in capsys.readouterr().err
+
+
+def test_install_units_prefers_the_given_url(tmp_path: Path) -> None:
+    home: Path = tmp_path / "home"
+    _clone_with_origin(home, "https://github.com/acme/widgets.git")
+    given: str = "https://github.com/acme/other.git"
+    assert _install(tmp_path, home, "--app-repo-url", given) == 0
+    service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
+    assert f"Environment=FLEET_APP_REPO_URL={given}" in service

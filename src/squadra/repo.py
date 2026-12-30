@@ -20,6 +20,8 @@ from executing during a host-side op.
 """
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum
 import os
 from pathlib import Path
 import re
@@ -41,6 +43,13 @@ DEFAULT_BASE_BRANCH: Final[str] = "main"
 # A remote auth probe (`git ls-remote`) must fail fast, never hang: bound it so a
 # stalled connection cannot stall the whole tick.
 LS_REMOTE_TIMEOUT_SECONDS: Final[float] = 30.0
+
+# The sync's ``git fetch origin`` is the every-tick remote check and the install
+# gate's certification of the remote (N58, Juval), so it fails fast like the
+# probe it stands in for: a stalled remote can't hang the oneshot service. Longer
+# than the probe's, since a fetch moves objects; equal to goss's limit on the
+# dry-run tick.
+FETCH_TIMEOUT_SECONDS: Final[float] = 120.0
 
 APP_REPO_URL_ENV: Final[str] = "FLEET_APP_REPO_URL"
 FLEET_HOME_ENV: Final[str] = "FLEET_HOME"
@@ -102,71 +111,165 @@ def _run_git_probe(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
     )
 
 
+def _run_git_fetch(args: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+    """Run the sync's ``git fetch`` non-interactively with :data:`FETCH_TIMEOUT_SECONDS`."""
+    return subprocess.run(
+        list(args),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=FETCH_TIMEOUT_SECONDS,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+
+
+class SyncResult(Enum):
+    """What keeping ``FLEET_HOME`` a current checkout came to (N58, Juval).
+
+    Each needs a different response from ``fleet-tick``, which a ``bool`` can't carry:
+
+    - ``SYNCED`` — fetched (and reset, when mutating), or freshly cloned: tick.
+    - ``UNCONFIGURED`` — ``FLEET_APP_REPO_URL`` or ``FLEET_HOME`` unset: refuse
+      (exit 2). ``fleet-tick`` runs only on a fleet host, which always syncs.
+    - ``NO_CHECKOUT`` — no checkout, and the clone failed or had no credential:
+      exit 1; there is no ``squadra.toml`` and nothing to reap.
+    - ``REMOTE_UNAVAILABLE`` — a checkout exists, but its remote has no
+      credential, or the fetch failed or timed out: refuse claims, still run
+      the non-claim duties, which need no remote.
+    - ``LOCAL_FAILED`` — the fetch succeeded but ``reset --hard`` failed: exit 1;
+      the tree the config is read from is in an unknown state.
+    """
+
+    SYNCED = "synced"
+    UNCONFIGURED = "unconfigured"
+    NO_CHECKOUT = "no-checkout"
+    REMOTE_UNAVAILABLE = "remote-unavailable"
+    LOCAL_FAILED = "local-failed"
+
+
+@dataclass(frozen=True, slots=True)
+class SyncOutcome:
+    """A :class:`SyncResult` and a one-line reason naming no secret (empty when synced)."""
+
+    result: SyncResult
+    reason: str = ""
+
+
+_SYNCED: Final[SyncOutcome] = SyncOutcome(SyncResult.SYNCED)
+
+
 def ensure_app_repo(
     *,
     repo_url: str,
     fleet_home: Path,
     base_branch: str = DEFAULT_BASE_BRANCH,
     mutate: bool = True,
-    run: GitRun = _run_git,
-) -> bool:
-    """Ensure ``fleet_home`` is a current checkout of ``repo_url``; return success.
+    run: GitRun | None = None,
+) -> SyncOutcome:
+    """Ensure ``fleet_home`` is a current checkout of ``repo_url``; return what happened.
 
     - **Absent** (no ``.git``): ``git clone`` ``repo_url`` into ``fleet_home``
       with ``repo_url``'s credential (always — a tick cannot run without a
-      checkout, even a dry-run one).
+      checkout, even a dry-run one). Failure is ``NO_CHECKOUT``.
     - **Present**: ``git fetch origin``, and when ``mutate`` is true,
       ``git reset --hard origin/<base_branch>`` so the host tracks the remote
       exactly. ``mutate=False`` (a dry-run tick) fetches only — it proves remote
-      connectivity without clobbering the working tree.
+      connectivity without clobbering the working tree. A failed or timed-out
+      fetch is ``REMOTE_UNAVAILABLE``; a failed reset, ``LOCAL_FAILED``.
 
     The fetch authenticates as ``origin``'s host requires (``repo_url`` when the
-    checkout has no ``origin``). A remote with no credential
-    (:func:`squadra.remote_auth.credential_for` is ``None``) fails closed: no
-    git remote op runs and the result is ``False``.
+    checkout has no ``origin``), through the same :class:`TargetRemote` the
+    claim's probe and fetch use, so it is the one network op that certifies the
+    remote (N58). It runs non-interactively with :data:`FETCH_TIMEOUT_SECONDS`.
+    A remote with no credential (:func:`squadra.remote_auth.credential_for` is
+    ``None``) fails closed: no git remote op runs. ``run``, when given, runs
+    every git op (tests); by default the fetch gets its own bounded runner.
     """
-    git_dir: Path = fleet_home / ".git"
-    if not git_dir.is_dir():
-        clone_credential: RemoteCredential | None = credential_for(repo_url)
-        if clone_credential is None:
-            return False
-        # clone targets a fresh dir (no existing checkout to exempt): hooks guard
-        # + credential helper, no ``safe.directory``/``-C``.
-        cloned = run(remote_git_argv(clone_credential, "clone", repo_url, str(fleet_home)))
-        return cloned.returncode == 0
+    local_run: GitRun = run if run is not None else _run_git
+    fetch_run: GitRun = run if run is not None else _run_git_fetch
+    if not (fleet_home / ".git").is_dir():
+        return _clone(repo_url, fleet_home, local_run)
+    fetched: SyncOutcome = _fetch(repo_url, fleet_home, local_run, fetch_run)
+    if fetched.result is not SyncResult.SYNCED or not mutate:
+        return fetched
+    reset = local_run(
+        host_git_argv("reset", "--hard", f"origin/{base_branch}", work_dir=fleet_home)
+    )
+    if reset.returncode != 0:
+        return SyncOutcome(
+            SyncResult.LOCAL_FAILED,
+            f"fetched, but git reset --hard origin/{base_branch} failed",
+        )
+    return _SYNCED
 
+
+def _clone(repo_url: str, fleet_home: Path, run: GitRun) -> SyncOutcome:
+    """Clone ``repo_url`` into the absent ``fleet_home``; ``NO_CHECKOUT`` on any failure."""
+    credential: RemoteCredential | None = credential_for(repo_url)
+    if credential is None:
+        return SyncOutcome(
+            SyncResult.NO_CHECKOUT,
+            f"no checkout at {fleet_home}, and squadra has no credential for its clone URL's host",
+        )
+    # clone targets a fresh dir (no existing checkout to exempt): hooks guard
+    # + credential helper, no ``safe.directory``/``-C``.
+    cloned = run(remote_git_argv(credential, "clone", repo_url, str(fleet_home)))
+    if cloned.returncode != 0:
+        return SyncOutcome(
+            SyncResult.NO_CHECKOUT, f"no checkout at {fleet_home}, and the clone failed"
+        )
+    return _SYNCED
+
+
+def _fetch(repo_url: str, fleet_home: Path, run: GitRun, fetch_run: GitRun) -> SyncOutcome:
+    """Fetch ``origin`` through :class:`TargetRemote`; ``REMOTE_UNAVAILABLE`` on any failure."""
     credential: RemoteCredential | None = TargetRemote(
         fleet_home, run=run, environ={APP_REPO_URL_ENV: repo_url}
     ).credential()
     if credential is None:
-        return False
-    fetched = run(remote_git_argv(credential, "fetch", "origin", work_dir=fleet_home))
-    if fetched.returncode != 0:
-        return False
-    if not mutate:
-        return True
-    reset = run(host_git_argv("reset", "--hard", f"origin/{base_branch}", work_dir=fleet_home))
-    return reset.returncode == 0
+        return SyncOutcome(
+            SyncResult.REMOTE_UNAVAILABLE, "squadra has no credential for FLEET_HOME's remote"
+        )
+    reason: str
+    try:
+        fetched = fetch_run(remote_git_argv(credential, "fetch", "origin", work_dir=fleet_home))
+    except subprocess.TimeoutExpired:
+        reason = f"git fetch origin timed out after {FETCH_TIMEOUT_SECONDS:.0f}s"
+    except OSError as exc:
+        reason = f"git fetch origin could not run: {exc}"
+    else:
+        if fetched.returncode == 0:
+            return _SYNCED
+        reason = f"git fetch origin failed (exit {fetched.returncode})"
+    return SyncOutcome(SyncResult.REMOTE_UNAVAILABLE, reason)
 
 
 def ensure_app_repo_from_env(
     *,
     mutate: bool = True,
-    run: GitRun = _run_git,
+    run: GitRun | None = None,
     environ: Mapping[str, str] | None = None,
-) -> bool | None:
+) -> SyncOutcome:
     """Resolve the app-repo config from the environment and ensure the checkout.
 
-    Returns ``None`` when no ``FLEET_APP_REPO_URL`` (or no ``FLEET_HOME``) is
-    configured — i.e. this host opts out of the auto-clone (a non-fleet-host
-    tick), which is not a failure. Otherwise returns :func:`ensure_app_repo`'s
-    success flag.
+    ``UNCONFIGURED`` when ``FLEET_APP_REPO_URL`` or ``FLEET_HOME`` is unset:
+    its one caller, ``fleet-tick``, runs only on a fleet host, and a fleet host
+    always syncs (N58). Otherwise :func:`ensure_app_repo`'s outcome.
     """
     env: dict[str, str] = dict(os.environ if environ is None else environ)
     repo_url: str = env.get(APP_REPO_URL_ENV, "").strip()
     fleet_home_raw: str = env.get(FLEET_HOME_ENV, "").strip()
-    if not repo_url or not fleet_home_raw:
-        return None
+    unset: list[str] = [
+        name
+        for name, value in ((APP_REPO_URL_ENV, repo_url), (FLEET_HOME_ENV, fleet_home_raw))
+        if not value
+    ]
+    if unset:
+        return SyncOutcome(
+            SyncResult.UNCONFIGURED,
+            f"{' and '.join(unset)} not set; a fleet host always keeps FLEET_HOME synced "
+            "to its remote",
+        )
     return ensure_app_repo(
         repo_url=repo_url,
         fleet_home=Path(fleet_home_raw),

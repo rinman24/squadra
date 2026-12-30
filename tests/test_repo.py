@@ -13,7 +13,12 @@ from collections.abc import Sequence
 from pathlib import Path
 import subprocess
 
+import pytest
+
+from squadra import repo as repo_module
 from squadra.repo import (
+    FETCH_TIMEOUT_SECONDS,
+    SyncResult,
     ensure_app_repo,
     ensure_app_repo_from_env,
     remote_auth_ok,
@@ -50,7 +55,7 @@ def test_clones_when_absent(tmp_path: Path) -> None:
     git = _CannedGit()
     home: Path = tmp_path / "app-backend"
 
-    assert ensure_app_repo(repo_url=_REPO_URL, fleet_home=home, run=git) is True
+    assert ensure_app_repo(repo_url=_REPO_URL, fleet_home=home, run=git).result is SyncResult.SYNCED
 
     assert git.verbs == ["clone"]
     clone: list[str] = git.calls[0]
@@ -62,7 +67,10 @@ def test_fetch_and_reset_when_present(tmp_path: Path) -> None:
     git = _CannedGit()
     (tmp_path / ".git").mkdir()
 
-    assert ensure_app_repo(repo_url=_REPO_URL, fleet_home=tmp_path, run=git) is True
+    assert (
+        ensure_app_repo(repo_url=_REPO_URL, fleet_home=tmp_path, run=git).result
+        is SyncResult.SYNCED
+    )
 
     assert git.verbs == ["fetch", "reset"]
     assert git.calls[-1][-1] == "origin/main"
@@ -72,7 +80,8 @@ def test_dry_run_fetches_but_does_not_reset(tmp_path: Path) -> None:
     git = _CannedGit()
     (tmp_path / ".git").mkdir()
 
-    assert ensure_app_repo(repo_url=_REPO_URL, fleet_home=tmp_path, mutate=False, run=git) is True
+    outcome = ensure_app_repo(repo_url=_REPO_URL, fleet_home=tmp_path, mutate=False, run=git)
+    assert outcome.result is SyncResult.SYNCED
 
     assert git.verbs == ["fetch"]  # no reset --hard in a dry-run
 
@@ -81,8 +90,62 @@ def test_failed_fetch_short_circuits(tmp_path: Path) -> None:
     git = _CannedGit(results={"fetch": 1})
     (tmp_path / ".git").mkdir()
 
-    assert ensure_app_repo(repo_url=_REPO_URL, fleet_home=tmp_path, run=git) is False
+    outcome = ensure_app_repo(repo_url=_REPO_URL, fleet_home=tmp_path, run=git)
+    assert outcome.result is SyncResult.REMOTE_UNAVAILABLE
+    assert outcome.reason == "git fetch origin failed (exit 1)"
     assert git.verbs == ["fetch"]  # reset never attempted off a stale base
+
+
+def test_a_failed_reset_after_a_fetch_is_local(tmp_path: Path) -> None:
+    git = _CannedGit(results={"reset --hard": 1})
+    (tmp_path / ".git").mkdir()
+
+    outcome = ensure_app_repo(repo_url=_REPO_URL, fleet_home=tmp_path, run=git)
+    assert outcome.result is SyncResult.LOCAL_FAILED
+    assert git.verbs == ["fetch", "reset"]
+
+
+def test_a_failed_clone_is_no_checkout(tmp_path: Path) -> None:
+    git = _CannedGit(results={"clone": 128})
+    outcome = ensure_app_repo(repo_url=_REPO_URL, fleet_home=tmp_path / "app", run=git)
+    assert outcome.result is SyncResult.NO_CHECKOUT
+
+
+def test_a_stalled_fetch_is_remote_unavailable(tmp_path: Path) -> None:
+    # A stalled remote degrades the tick instead of hanging the oneshot service.
+    (tmp_path / ".git").mkdir()
+
+    def _stalls(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if "fetch" in args:
+            raise subprocess.TimeoutExpired(list(args), FETCH_TIMEOUT_SECONDS)
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+
+    outcome = ensure_app_repo(repo_url=_REPO_URL, fleet_home=tmp_path, run=_stalls)
+    assert outcome.result is SyncResult.REMOTE_UNAVAILABLE
+    assert "timed out after 120s" in outcome.reason
+
+
+def test_the_default_fetch_runner_is_bounded_and_non_interactive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[dict[str, object]] = []
+
+    def _run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append(kwargs)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(repo_module.subprocess, "run", _run)
+    repo_module._run_git_fetch(["git", "fetch", "origin"])  # pyright: ignore[reportPrivateUsage]
+    assert seen[0]["timeout"] == FETCH_TIMEOUT_SECONDS == 120.0
+    env = seen[0]["env"]
+    assert isinstance(env, dict)
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_from_env_names_the_one_unset_variable(tmp_path: Path) -> None:
+    outcome = ensure_app_repo_from_env(run=_CannedGit(), environ={"FLEET_HOME": str(tmp_path)})
+    assert outcome.result is SyncResult.UNCONFIGURED
+    assert outcome.reason.startswith("FLEET_APP_REPO_URL not set")
 
 
 def test_base_branch_override(tmp_path: Path) -> None:
@@ -113,7 +176,9 @@ def test_pat_never_in_argv_and_hooks_pinned(tmp_path: Path) -> None:
 
 def test_from_env_skips_when_unconfigured() -> None:
     git = _CannedGit()
-    assert ensure_app_repo_from_env(run=git, environ={}) is None
+    outcome = ensure_app_repo_from_env(run=git, environ={})
+    assert outcome.result is SyncResult.UNCONFIGURED
+    assert "FLEET_APP_REPO_URL and FLEET_HOME not set" in outcome.reason
     assert git.calls == []
 
 
@@ -124,14 +189,15 @@ def test_from_env_resolves_url_and_home(tmp_path: Path) -> None:
         run=git,
         environ={"FLEET_APP_REPO_URL": _REPO_URL, "FLEET_HOME": str(home)},
     )
-    assert result is True
+    assert result.result is SyncResult.SYNCED
     assert git.verbs == ["clone"]
 
 
 def test_unknown_host_clone_fails_closed(tmp_path: Path) -> None:
     git = _CannedGit()
     url: str = "https://gitlab.example.com/owner/app.git"
-    assert ensure_app_repo(repo_url=url, fleet_home=tmp_path / "app", run=git) is False
+    outcome = ensure_app_repo(repo_url=url, fleet_home=tmp_path / "app", run=git)
+    assert outcome.result is SyncResult.NO_CHECKOUT
     assert git.calls == []  # no credential, so no remote op at all
 
 
@@ -139,7 +205,8 @@ def test_unknown_host_fetch_fails_closed(tmp_path: Path) -> None:
     (tmp_path / ".git").mkdir()
     git = _CannedGit()
     url: str = "https://gitlab.example.com/owner/app.git"
-    assert ensure_app_repo(repo_url=url, fleet_home=tmp_path, run=git) is False
+    outcome = ensure_app_repo(repo_url=url, fleet_home=tmp_path, run=git)
+    assert outcome.result is SyncResult.REMOTE_UNAVAILABLE
     assert git.verbs == []  # resolved origin (a read), then no fetch
 
 

@@ -73,7 +73,9 @@ command:
   # pulled, repo synced, the clone's [fleet] name is the units', tick planned,
   # and the host's pure claim preconditions hold (passthrough list, agent
   # credential); exit 3 == planned, but every claim would be refused. The
-  # remote and claude auth probes are NOT certified (N58, option C).
+  # remote is certified by the sync's `git fetch origin` (the same remote and
+  # credential the claim uses; read access only, not write); an unavailable
+  # remote is exit 3. The claude auth probe is NOT certified (N58).
   dry-run-tick-under-systemd:
     exec: >
       systemd-run --wait --collect --quiet

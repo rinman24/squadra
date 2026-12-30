@@ -242,6 +242,7 @@ def test_main_engages_dry_run_from_the_flag_and_the_env(
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
         docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
     ) -> TickSeams:
         seen.append(dry_run)
         raise SystemExit(0)  # never reach the real tick
@@ -277,6 +278,7 @@ def test_main_hands_the_sandbox_only_the_agents_secrets(
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
         docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
     ) -> TickSeams:
         seen.append(agent_env)
         raise SystemExit(0)
@@ -333,6 +335,7 @@ def test_main_hands_build_seams_the_hosts_docker_passthrough(
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
         docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
     ) -> TickSeams:
         seen.append(docker_env_passthrough)
         raise SystemExit(0)
@@ -363,6 +366,7 @@ def test_main_degrades_a_passthrough_that_names_a_credential(
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
         docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
     ) -> TickSeams:
         built.append((docker_env_passthrough, docker_env_refusal))
         raise SystemExit(0)
@@ -406,6 +410,7 @@ def test_main_fails_closed_without_a_declared_claim_scope(
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
         docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
     ) -> TickSeams:
         built.append(dry_run)
         raise SystemExit(0)

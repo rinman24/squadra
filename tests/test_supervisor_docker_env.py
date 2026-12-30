@@ -147,6 +147,7 @@ def test_main_runs_the_tick_with_a_bad_list(
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
         docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
     ) -> TickSeams:
         assert docker_env_passthrough == ()
         return make_seams(claim_preconditions=partial(pure_claim_refusals, {}, docker_env_refusal))

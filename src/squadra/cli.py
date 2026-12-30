@@ -44,6 +44,7 @@ import os
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING, NoReturn, cast
+from urllib.parse import urlsplit
 
 from squadra import scaffold, status
 from squadra._resources import resolve_script
@@ -286,6 +287,14 @@ def _cmd_fleet_tick(extra: Sequence[str]) -> int:
     A ``--dry-run`` (or ``FLEET_DRY_RUN``) tick still fetches secrets and clones a
     missing checkout (so the smoke proves Key Vault reachability) but does not
     ``reset --hard`` an existing one.
+
+    The remote is certified by exactly one network op on ``TargetRemote``'s
+    path: the sync's fetch, and nothing else (N58, Juval). Unset
+    ``FLEET_APP_REPO_URL`` or ``FLEET_HOME`` refuses (exit 2), so the install
+    gate can't pass without that op. No checkout, or a failed reset, exits 1.
+    An unavailable remote refuses claims only: the tick runs its non-claim
+    duties, which need no remote, and a dry run exits 3. Revisit this if the
+    host-side push is wired: a duty that pushes then needs the remote too.
     """
     from squadra import repo, secrets  # noqa: PLC0415
 
@@ -307,10 +316,21 @@ def _cmd_fleet_tick(extra: Sequence[str]) -> int:
     secrets.apply_supervisor_environ(fleet_secrets)
 
     dry_run: bool = "--dry-run" in extra or _env_truthy("FLEET_DRY_RUN")
-    synced: bool | None = repo.ensure_app_repo_from_env(mutate=not dry_run)
-    if synced is False:
-        print("squadra fleet-tick: failed to sync the app repo (FLEET_HOME)", file=sys.stderr)
+    synced: repo.SyncOutcome = repo.ensure_app_repo_from_env(mutate=not dry_run)
+    if synced.result is repo.SyncResult.UNCONFIGURED:
+        print(f"squadra fleet-tick: {synced.reason}", file=sys.stderr)
+        return 2
+    if synced.result in (repo.SyncResult.NO_CHECKOUT, repo.SyncResult.LOCAL_FAILED):
+        print(
+            f"squadra fleet-tick: failed to sync the app repo (FLEET_HOME): {synced.reason}",
+            file=sys.stderr,
+        )
         return 1
+    remote_refusal: str | None = (
+        f"FLEET_HOME's remote is unavailable ({synced.reason})"
+        if synced.result is repo.SyncResult.REMOTE_UNAVAILABLE
+        else None
+    )
     refusal: str | None = _installed_name_refusal()
     if refusal is not None:
         print(f"squadra fleet-tick: {refusal}", file=sys.stderr)
@@ -320,7 +340,11 @@ def _cmd_fleet_tick(extra: Sequence[str]) -> int:
 
     # The agent's secrets come from the fetch, not from this process's
     # environment: the sandbox gets ``agent_environ``'s projection (ADR-0002 §11).
-    return supervisor.main(list(extra), agent_env=secrets.agent_environ(fleet_secrets))
+    return supervisor.main(
+        list(extra),
+        agent_env=secrets.agent_environ(fleet_secrets),
+        remote_refusal=remote_refusal,
+    )
 
 
 def _installed_name_refusal() -> str | None:
@@ -383,6 +407,16 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         print(f"squadra install-units: {exc}", file=sys.stderr)
         return 2
+    app_repo_url: str | None = _install_app_repo_url(fleet_home, args.app_repo_url)
+    if app_repo_url is None:
+        print(
+            f"squadra install-units: no --app-repo-url, and {fleet_home} has no origin "
+            "squadra can adopt; fleet-tick keeps the fleet home synced to that remote and "
+            "refuses to tick without one. Pass --app-repo-url (a remote with no password "
+            "in it)",
+            file=sys.stderr,
+        )
+        return 2
     venv_bin: Path = args.venv_bin if args.venv_bin is not None else Path(sys.executable).parent
     fleet_root: Path = (
         args.fleet_root if args.fleet_root is not None else fleet_home / ".claude" / "fleet"
@@ -393,7 +427,7 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
         fleet_home=fleet_home,
         fleet_root=fleet_root,
         key_vault=args.key_vault,
-        app_repo_url=args.app_repo_url,
+        app_repo_url=app_repo_url,
         interval_seconds=(
             args.interval_seconds if args.interval_seconds is not None else DEFAULT_INTERVAL_SECONDS
         ),
@@ -413,6 +447,31 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
         f"with `sudo systemctl enable --now {unit_filename('squadra.timer', fleet_name)}`."
     )
     return 0
+
+
+def _install_app_repo_url(fleet_home: Path, given: str) -> str | None:
+    """Return the clone URL the units carry: ``--app-repo-url``, else the fleet home's origin.
+
+    ``None`` when neither is available, so the unit isn't rendered with an empty
+    URL that ``fleet-tick`` would refuse on its first tick (N58). An origin with
+    userinfo that could be a credential is never adopted, since the unit file is
+    on disk: any password, or any user on an HTTP(S) remote (an Azure DevOps PAT
+    can sit in the user part). An ``ssh://git@`` user names no secret.
+    """
+    from squadra import repo  # noqa: PLC0415
+
+    if given.strip():
+        return given.strip()
+    origin: str | None = repo.target_remote_url(fleet_home, environ={})
+    if origin is None:
+        return None
+    if "://" in origin:
+        parts = urlsplit(origin)
+        if parts.password is not None:
+            return None
+        if parts.scheme.lower() in ("http", "https") and parts.username is not None:
+            return None
+    return origin
 
 
 def _check_install_name(fleet_home: Path, fleet_name: str) -> None:
