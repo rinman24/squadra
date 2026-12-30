@@ -189,14 +189,18 @@ _ENV_NAME: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _CREDENTIAL_WORDS: Final[frozenset[str]] = frozenset(
     {
         "AUTH",
+        "BEARER",
         "COOKIE",
         "CREDS",
+        "DSN",
+        "JWT",
         "KEY",
         "KEYS",
         "PASS",
         "PAT",
         "PRIVATE",
         "PWD",
+        "SAS",
         "SECRET",
         "SECRETS",
         "SIGNATURE",
@@ -206,7 +210,10 @@ _CREDENTIAL_WORDS: Final[frozenset[str]] = frozenset(
 )
 _CREDENTIAL_FRAGMENTS: Final[tuple[str, ...]] = (
     "APIKEY",
+    "CONNECTION_STRING",
+    "CONNSTR",
     "CREDENTIAL",
+    "PASSPHRASE",
     "PASSW",
     "SECRET",
     "TOKEN",
@@ -231,15 +238,18 @@ def strip_userinfo(url: str) -> str:
     reaches a remote daemon through the proxy; an authenticating proxy needs
     its credential in docker's own configuration, never in this environment,
     which a compose file can interpolate.
+
+    Everything up to the last ``@`` goes, not just up to the first ``/``: a
+    password may hold an unencoded ``/`` (``bob:pa/ss@proxy``), and an ``@`` in
+    a proxy URL's path is too rare to keep at that risk. No ``@`` survives.
     """
     scheme, sep, rest = url.partition("://")
     if not sep:
         scheme, rest = "", url
-    authority, slash, path = rest.partition("/")
-    _, at, host = authority.rpartition("@")
+    _, at, host = rest.rpartition("@")
     if not at:
         return url
-    return f"{scheme}{sep}{host}{slash}{path}"
+    return f"{scheme}{sep}{host}"
 
 
 def docker_environ(host: Mapping[str, str]) -> dict[str, str]:
@@ -265,8 +275,9 @@ def passthrough_refusal(name: str) -> str | None:
     Refused: a malformed name; ``COMPOSE_*`` (a project-scoped call must not
     find a compose file) and ``DOCKER_*`` (the allowlist owns docker's own,
     and ``DOCKER_CUSTOM_HEADERS`` stays out); ``FLEET_WORKSPACE`` (``up`` sets
-    it); ``SSH_AUTH_SOCK`` (:func:`docker_environ` owns it); and any name that
-    looks like a credential.
+    it); ``SSH_AUTH_SOCK`` and the allowlist's own names (:func:`docker_environ`
+    owns them, and a passthrough would carry a proxy URL's userinfo past
+    :func:`strip_userinfo`); and any name that looks like a credential.
     """
     if not _ENV_NAME.match(name):
         return f"{name!r} is not an environment variable name"
@@ -275,6 +286,8 @@ def passthrough_refusal(name: str) -> str | None:
         return f"{name!r}: COMPOSE_* and DOCKER_* variables are never passed through"
     if upper in (WORKSPACE_ENV, SSH_AUTH_SOCK_ENV):
         return f"{name!r} is set by squadra, never passed through"
+    if name in DOCKER_ENV_ALLOWLIST or upper in DOCKER_ENV_ALLOWLIST:
+        return f"{name!r} is on docker's allowlist already, never passed through"
     words: set[str] = set(upper.split("_"))
     if words & _CREDENTIAL_WORDS or any(part in upper for part in _CREDENTIAL_FRAGMENTS):
         return f"{name!r} looks like a credential; docker never inherits one"
@@ -381,7 +394,8 @@ class ComposeSandbox:
         """Return one docker call's whole environment; ``launch`` is ``up``'s additions."""
         host: Mapping[str, str] = os.environ if self._host_env is None else self._host_env
         passed: dict[str, str] = {key: host[key] for key in self._passthrough if key in host}
-        return {**docker_environ(host), **passed, **(launch or {})}
+        # The allowlist's values win: a passthrough never undoes their stripping.
+        return {**passed, **docker_environ(host), **(launch or {})}
 
     def _run_project(self, project: str, *args: str) -> "subprocess.CompletedProcess[str]":
         """Run one compose call scoped by project name alone (no file, no workspace env)."""

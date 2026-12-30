@@ -355,7 +355,9 @@ def test_docker_environ_keeps_both_cases_of_the_proxy_variables(key: str) -> Non
         ("socks5://u%40x:p@w@proxy:1080", "socks5://proxy:1080"),
         ("svc:s3cret@proxy:3128", "proxy:3128"),
         ("http://proxy:3128", "http://proxy:3128"),
-        ("http://proxy:3128/path@x", "http://proxy:3128/path@x"),
+        ("http://bob:pa/ss@proxy:3128", "http://proxy:3128"),
+        ("bob:pa/ss?#@proxy:3128", "proxy:3128"),
+        ("http://proxy:3128/path@x", "http://x"),  # fails safe: no '@' survives
         ("", ""),
     ],
 )
@@ -422,6 +424,17 @@ def test_passthrough_accepts_non_secret_names(name: str) -> None:
         "DB_PWD",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "NPM_AUTH",
+        "GPG_PASSPHRASE",
+        "SENTRY_DSN",
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "DB_CONNSTR",
+        "API_BEARER",
+        "SERVICE_JWT",
+        "BLOB_SAS",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "PATH",
+        "HOME",
         "COMPOSE_FILE",
         "compose_project_name",
         "DOCKER_CUSTOM_HEADERS",
@@ -448,6 +461,17 @@ def test_passthrough_reaches_every_call_with_the_hosts_value() -> None:
         assert "CLAUDE_VERSION" not in env  # unset on the host: compose's default applies
         for secret in (*_HOST_SECRETS, _HOST_API_KEY):
             assert secret not in env.values()
+
+
+def test_a_passthrough_never_restores_a_proxy_credential() -> None:
+    # Belt and braces behind passthrough_refusal: even a passthrough that names
+    # an allowlisted proxy variable gets docker_environ's stripped value.
+    docker = _CannedDocker()
+    host: dict[str, str] = {"HTTPS_PROXY": "http://svc:PROXYSECRET@proxy:3128"}
+    sandbox = ComposeSandbox(run=docker, host_env=host)
+    sandbox._passthrough = ("HTTPS_PROXY",)  # pyright: ignore[reportPrivateUsage]
+    sandbox.launch(_spec())
+    assert docker.envs[0]["HTTPS_PROXY"] == "http://proxy:3128"
 
 
 def test_the_workspace_wins_over_the_passthrough() -> None:
