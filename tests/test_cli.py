@@ -597,10 +597,68 @@ def test_install_units_renders_the_passthrough_list(tmp_path: Path) -> None:
         given,
         "--docker-env-passthrough",
         "AGENT_UID, AGENT_GID",
+        "--docker-env",
+        "AGENT_GID=1001",
+        "--docker-env",
+        "AGENT_UID=1000",
     )
     assert _install(tmp_path, tmp_path / "home", *extra) == 0
     service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
     assert "Environment=FLEET_DOCKER_ENV_PASSTHROUGH=AGENT_UID,AGENT_GID" in service
+    # The unit is the tick's only environment: each name's value rides in it too.
+    assert "Environment=AGENT_UID=1000\nEnvironment=AGENT_GID=1001\n" in service
+
+
+@pytest.mark.parametrize(
+    ("passthrough", "docker_env", "named"),
+    [
+        ("AGENT_UID,AGENT_GID", ("AGENT_UID=1000",), "no --docker-env value for AGENT_GID"),
+        ("AGENT_UID", ("AGENT_UID=1000", "AGENT_GID=1001"), "AGENT_GID is not on"),
+        ("AGENT_UID", ("AGENT_UID=1000", "AGENT_UID=1001"), "given twice"),
+        ("AGENT_UID", ("AGENT_UID",), "is not NAME=VALUE"),
+        ("CACHE_HOST", ("CACHE_HOST=bob:SECRET@cache",), "holds '@'"),
+        ("GIT_DIR", ("GIT_DIR=/tmp/x",), "read by the tick itself"),
+        ("FLEET_HOME", (), "read by the tick itself"),
+        ("LD_PRELOAD", ("LD_PRELOAD=/tmp/x.so",), "read by the tick itself"),
+        ("USER", ("USER=root",), "set by systemd"),
+    ],
+)
+def test_install_units_refuses_a_passthrough_without_a_fit_value(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    passthrough: str,
+    docker_env: tuple[str, ...],
+    named: str,
+) -> None:
+    extra: list[str] = [
+        "--app-repo-url",
+        "https://github.com/acme/widgets.git",
+        "--docker-env-passthrough",
+        passthrough,
+    ]
+    for entry in docker_env:
+        extra += ["--docker-env", entry]
+    assert _install(tmp_path, tmp_path / "home", *extra) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    err: str = capsys.readouterr().err
+    assert named in err
+    assert "SECRET" not in err
+
+
+def test_install_units_refuses_a_value_a_unit_cant_carry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    extra: tuple[str, ...] = (
+        "--app-repo-url",
+        "https://github.com/acme/widgets.git",
+        "--docker-env-passthrough",
+        "CLAUDE_VERSION",
+        "--docker-env",
+        "CLAUDE_VERSION=1 2",
+    )
+    assert _install(tmp_path, tmp_path / "home", *extra) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    assert "CLAUDE_VERSION" in capsys.readouterr().err
 
 
 def test_install_units_refuses_a_refused_passthrough_list(

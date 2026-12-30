@@ -24,6 +24,9 @@ Environment=FLEET_PYTHON=${venv_bin}/python
 Environment=FLEET_KEY_VAULT=${key_vault}
 Environment=FLEET_APP_REPO_URL=${app_repo_url}
 # Extra non-secret names docker calls may inherit (`install-units
-# --docker-env-passthrough`). The tick reads its environment from this unit only.
+# --docker-env-passthrough`). The tick reads its environment from this unit only,
+# and docker forwards a name only when the tick has it, so each name's value is
+# rendered below (`install-units --docker-env NAME=VALUE`; never a secret).
 Environment=FLEET_DOCKER_ENV_PASSTHROUGH=${docker_env_passthrough}
+${docker_env_lines}
 ExecStart=${venv_bin}/squadra fleet-tick

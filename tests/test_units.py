@@ -136,3 +136,19 @@ def test_the_passthrough_list_is_rendered_into_the_service() -> None:
     )
     assert "Environment=FLEET_DOCKER_ENV_PASSTHROUGH=AGENT_UID,AGENT_GID" in service
     assert "Environment=FLEET_DOCKER_ENV_PASSTHROUGH=\n" in render_unit("squadra.service", _ctx())
+
+
+def test_the_passthrough_values_are_rendered_one_line_each() -> None:
+    ctx: UnitContext = replace(
+        _ctx(),
+        docker_env_passthrough="AGENT_UID,CLAUDE_VERSION",
+        docker_env=(("AGENT_UID", "1000"), ("CLAUDE_VERSION", "2.1%")),
+    )
+    service: str = render_unit("squadra.service", ctx)
+    assert "Environment=AGENT_UID=1000\nEnvironment=CLAUDE_VERSION=2.1%%\n" in service
+
+
+@pytest.mark.parametrize("name", ["BAD-NAME", "FLEET_HOME", "PYTHONPATH", "LD_PRELOAD"])
+def test_a_passthrough_value_under_a_bad_or_tick_owned_name_refuses(name: str) -> None:
+    with pytest.raises(UnitValueError):
+        render_unit("squadra.service", replace(_ctx(), docker_env=((name, "x"),)))

@@ -56,8 +56,13 @@ write_files:
       FLEET_USER=azureuser
       FLEET_ADO_ORG=https://dev.azure.com/your-org
       FLEET_ADO_PROJECT=example-project
-      # Extra non-secret names docker calls inherit (a compose file's AGENT_UID).
-      # install-units renders it into the unit; edit here, then re-run activation.
+      # Extra non-secret names docker calls inherit (a compose file's AGENT_UID),
+      # each with its value on its own line below. install-units renders both into
+      # the unit (the tick's only environment, so never a secret) and refuses a
+      # name with no value. Edit here, then re-run activation. For example:
+      #   FLEET_DOCKER_ENV_PASSTHROUGH=AGENT_UID,AGENT_GID
+      #   AGENT_UID=1000
+      #   AGENT_GID=1000
       FLEET_DOCKER_ENV_PASSTHROUGH=
 
   # The idempotent activation script. CANONICAL SOURCE:
@@ -95,10 +100,22 @@ write_files:
       # --force-reinstall: force a clean rebuild from PyPI on a version cutover; only
       # squadra is reinstalled (it has no third-party runtime deps).
       "$VENV/bin/pip" install --upgrade --force-reinstall "squadra==${SQUADRA_VERSION}"
+      # Each passthrough name's value, from its own line in the env file (the unit
+      # is the tick's only environment); install-units refuses a name with none.
+      DOCKER_ENV_ARGS=()
+      IFS=',' read -ra PASSTHROUGH_NAMES <<< "${FLEET_DOCKER_ENV_PASSTHROUGH:-}"
+      for name in ${PASSTHROUGH_NAMES[@]+"${PASSTHROUGH_NAMES[@]}"}; do
+        name=${name//[[:space:]]/}
+        [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+        if [ -n "${!name+set}" ]; then
+          DOCKER_ENV_ARGS+=(--docker-env "${name}=${!name}")
+        fi
+      done
       sudo "$VENV/bin/squadra" install-units \
         --key-vault "$FLEET_KEY_VAULT" --fleet-name "$FLEET_NAME" --fleet-home "$FLEET_HOME" --venv-bin "$VENV/bin" \
         --app-repo-url "${FLEET_APP_REPO_URL:-}" \
-        --docker-env-passthrough "${FLEET_DOCKER_ENV_PASSTHROUGH:-}"
+        --docker-env-passthrough "${FLEET_DOCKER_ENV_PASSTHROUGH:-}" \
+        ${DOCKER_ENV_ARGS[@]+"${DOCKER_ENV_ARGS[@]}"}
       sudo systemctl daemon-reload
       # az devops defaults the board adapter reads — set for BOTH azureuser (this
       # script) and root (the goss smoke runs as root). Stored per-user in ~/.azure.

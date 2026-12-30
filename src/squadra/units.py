@@ -62,6 +62,17 @@ RepositoryOf = Callable[[Path, str], str | None]
 # unescaped. A path or a remote URL never needs one.
 _UNSAFE_UNIT_VALUE: Final[re.Pattern[str]] = re.compile(r"[\s\x00-\x1f\x7f\"'\\]")
 
+# An environment variable name, as a passthrough value's ``Environment=`` line needs.
+_ENV_NAME: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Names the tick's own process reads or systemd sets for the service: a
+# passthrough value rendered under one would change the tick itself (its git,
+# its interpreter, its loader, its fleet settings), not only what docker sees.
+_TICK_OWNED_PREFIXES: Final[tuple[str, ...]] = ("FLEET_", "SQUADRA_", "LD_", "PYTHON", "GIT_")
+_TICK_OWNED_NAMES: Final[frozenset[str]] = frozenset(
+    {"USER", "LOGNAME", "SHELL", "INVOCATION_ID", "JOURNAL_STREAM", "TERM", "LANG"}
+)
+
 
 class UnitConflictError(RuntimeError):
     """Raised when installing would overwrite another fleet's unit file or repository."""
@@ -88,6 +99,21 @@ def escape_unit_value(key: str, value: str) -> str:
     return value.replace("%", "%%")
 
 
+def tick_owned_refusal(name: str) -> str | None:
+    """Why the unit may not carry a value for passthrough ``name``, or ``None`` if it may.
+
+    The unit is the tick's only environment, so a passthrough value is an
+    ``Environment=`` line the whole tick inherits; a name the tick itself reads,
+    or systemd sets for the service, is refused rather than overridden.
+    """
+    if name.upper().startswith(_TICK_OWNED_PREFIXES) or name.upper() in _TICK_OWNED_NAMES:
+        return (
+            f"{name!r} is read by the tick itself or set by systemd; the fleet host's unit "
+            "can't carry it as a passthrough value"
+        )
+    return None
+
+
 def unescape_unit_value(value: str) -> str:
     """Invert :func:`escape_unit_value`: read a rendered unit's value back."""
     return value.replace("%%", "%")
@@ -108,6 +134,9 @@ class UnitContext:
     - ``docker_env_passthrough`` — ``FLEET_DOCKER_ENV_PASSTHROUGH``'s
       comma-separated names. The unit is the tick's only environment, so the
       list lives here; empty passes nothing through.
+    - ``docker_env`` — each passthrough name's value, rendered as its own
+      ``Environment=`` line: docker forwards a name only when the tick's
+      environment has it, and a unit's environment holds nothing else.
     - ``interval_seconds`` — the timer cadence.
     - ``user`` — the unprivileged service account (in the ``docker`` group).
     """
@@ -119,6 +148,7 @@ class UnitContext:
     key_vault: str
     app_repo_url: str = ""
     docker_env_passthrough: str = ""
+    docker_env: tuple[tuple[str, str], ...] = ()
     interval_seconds: int = DEFAULT_INTERVAL_SECONDS
     user: str = DEFAULT_USER
 
@@ -126,6 +156,8 @@ class UnitContext:
         """Project the context onto the template's ``${...}`` substitution keys.
 
         Every value is escaped for the unit file (:func:`escape_unit_value`).
+        ``docker_env`` becomes ``docker_env_lines``, one ``Environment=`` line
+        per name; a malformed or tick-owned name raises :class:`UnitValueError`.
         """
         raw: dict[str, str] = {
             "fleet_name": self.fleet_name,
@@ -138,7 +170,22 @@ class UnitContext:
             "interval_seconds": str(self.interval_seconds),
             "user": self.user,
         }
-        return {key: escape_unit_value(key, value) for key, value in raw.items()}
+        mapping: dict[str, str] = {key: escape_unit_value(key, value) for key, value in raw.items()}
+        mapping["docker_env_lines"] = "\n".join(
+            f"Environment={_checked_env_name(name)}={escape_unit_value(name, value)}"
+            for name, value in self.docker_env
+        )
+        return mapping
+
+
+def _checked_env_name(name: str) -> str:
+    """Return ``name`` if a passthrough value may be rendered under it, else raise."""
+    if _ENV_NAME.match(name) is None:
+        raise UnitValueError(f"{name!r} is not an environment variable name")
+    refusal: str | None = tick_owned_refusal(name)
+    if refusal is not None:
+        raise UnitValueError(refusal)
+    return name
 
 
 def unit_filename(template: str, fleet_name: str) -> str:

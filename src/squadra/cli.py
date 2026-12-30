@@ -185,6 +185,15 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
         "docker calls inherit, comma-separated (default: none)",
     )
     install.add_argument(
+        "--docker-env",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="the value the unit gives one --docker-env-passthrough name (repeatable; "
+        "required for each name: the unit is the tick's only environment, so a name "
+        "without one never reaches docker). Never a secret: the unit file is on disk",
+    )
+    install.add_argument(
         "--interval-seconds", type=int, default=None, help="timer cadence (default: 180)"
     )
     install.add_argument("--user", default=None, help="service account (default: azureuser)")
@@ -398,8 +407,9 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     Another fleet's units already serving this fleet's repository, or a
     repository that can't be resolved while another fleet is installed, refuse
     the install (exit 1, nothing written). A clone URL that could hold a
-    credential, a refused ``--docker-env-passthrough`` list, or a value a unit
-    can't carry refuses it too (exit 2, nothing written).
+    credential, a refused ``--docker-env-passthrough`` list, a passthrough name
+    without its ``--docker-env`` value (or a value that could be a credential),
+    or a value a unit can't carry refuses it too (exit 2, nothing written).
     """
     from squadra import repo  # noqa: PLC0415
     from squadra.units import (  # noqa: PLC0415
@@ -416,7 +426,7 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     fleet_home: Path = args.fleet_home
     fleet_name: str = args.fleet_name
     try:
-        app_repo_url, passthrough = _install_inputs(args)
+        app_repo_url, passthrough, docker_env = _install_inputs(args)
     except ConfigError as exc:
         print(f"squadra install-units: {exc}", file=sys.stderr)
         return 2
@@ -431,7 +441,8 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
         fleet_root=fleet_root,
         key_vault=args.key_vault,
         app_repo_url=app_repo_url,
-        docker_env_passthrough=passthrough,
+        docker_env_passthrough=",".join(passthrough),
+        docker_env=docker_env,
         interval_seconds=(
             args.interval_seconds if args.interval_seconds is not None else DEFAULT_INTERVAL_SECONDS
         ),
@@ -456,12 +467,15 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     return 0
 
 
-def _install_inputs(args: argparse.Namespace) -> tuple[str, str]:
-    """Check ``install-units``' flags; return the unit's clone URL and passthrough list.
+def _install_inputs(
+    args: argparse.Namespace,
+) -> tuple[str, tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """Check ``install-units``' flags; return the clone URL, passthrough names and values.
 
     Raises :class:`ConfigError` for a bad ``--fleet-name`` (:func:`_check_install_name`),
     an ``--app-repo-url`` that could hold a credential, a refused
-    ``--docker-env-passthrough`` list, or no clone URL at all.
+    ``--docker-env-passthrough`` list or ``--docker-env`` value
+    (:func:`_install_docker_env`), or no clone URL at all.
     """
     from squadra.sandbox import (  # noqa: PLC0415
         DOCKER_ENV_PASSTHROUGH_ENV,
@@ -485,7 +499,59 @@ def _install_inputs(args: argparse.Namespace) -> tuple[str, str]:
         )
     except DockerEnvConfigError as exc:
         raise ConfigError(str(exc)) from exc
-    return _install_app_repo_url(fleet_home, given_url), ",".join(passthrough)
+    docker_env: tuple[tuple[str, str], ...] = _install_docker_env(passthrough, args.docker_env)
+    return _install_app_repo_url(fleet_home, given_url), passthrough, docker_env
+
+
+def _install_docker_env(
+    passthrough: tuple[str, ...], given: Sequence[str]
+) -> tuple[tuple[str, str], ...]:
+    """Pair each passthrough name with its ``--docker-env NAME=VALUE``, in list order.
+
+    The unit is the tick's only environment, and docker forwards a passthrough
+    name only when the tick has it, so every name needs a value here; without
+    one, a compose file's ``${AGENT_UID:-1000}`` falls back without an error.
+    Raises :class:`ConfigError`, never echoing a value, for a malformed entry,
+    a name not on the passthrough list or given twice, a name the tick itself
+    owns (:func:`squadra.units.tick_owned_refusal`), a passthrough name with no
+    value, or a value holding ``@`` (a URL's ``user:password@`` could sit
+    there, and the unit file is on disk).
+    """
+    from squadra.units import tick_owned_refusal  # noqa: PLC0415
+
+    values: dict[str, str] = {}
+    problems: list[str] = []
+    for entry in given:
+        name, eq, value = entry.partition("=")
+        name = name.strip()
+        if not eq or not name:
+            problems.append(f"--docker-env {name or entry!r} is not NAME=VALUE")
+        elif name not in passthrough:
+            problems.append(f"--docker-env {name} is not on --docker-env-passthrough")
+        elif name in values:
+            problems.append(f"--docker-env {name} is given twice")
+        elif "@" in value:
+            problems.append(
+                f"--docker-env {name}'s value holds '@', which could be a URL's "
+                "user:password; the unit file is on disk, so pass none"
+            )
+        else:
+            values[name] = value
+    for name in passthrough:
+        refusal: str | None = tick_owned_refusal(name)
+        if refusal is not None:
+            problems.append(refusal)
+    missing: list[str] = [
+        name for name in passthrough if name not in values and tick_owned_refusal(name) is None
+    ]
+    if missing:
+        problems.append(
+            f"no --docker-env value for {', '.join(missing)}: the unit is the tick's only "
+            "environment, so a passthrough name without one never reaches docker"
+        )
+    if problems:
+        raise ConfigError("; ".join(problems))
+    return tuple((name, values[name]) for name in passthrough)
 
 
 def _install_app_repo_url(fleet_home: Path, given: str) -> str:
