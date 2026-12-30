@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 import json
 import os
+import re
 import subprocess
 from typing import Final, Protocol, cast
 
@@ -134,8 +135,10 @@ WORKSPACE_ENV: Final[str] = "FLEET_WORKSPACE"
 # Taken from the docker CLI's reference, not yet from a run (SQ10's VM start
 # checks it; a missing one fails ``up`` safe, a claim rollback, but fails
 # ``down -v`` as a non-blocking leak). ``DOCKER_CUSTOM_HEADERS`` stays out: it can
-# carry a credential. The agent's own secrets reach ``up`` only, injected as
-# ``agent_env`` (ADR-0002 §11), never through this list.
+# carry a credential. The proxy variables come in both cases, since Go reads
+# both and many Linux hosts set only the lowercase ones; their userinfo is
+# stripped (:func:`docker_environ`). The agent's own secrets reach ``up`` only,
+# injected as ``agent_env`` (ADR-0002 §11), never through this list.
 DOCKER_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
     {
         "PATH",
@@ -150,9 +153,69 @@ DOCKER_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
         "DOCKER_DEFAULT_PLATFORM",
         "HTTP_PROXY",
         "HTTPS_PROXY",
+        "ALL_PROXY",
         "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
     }
 )
+
+# The proxy variables whose values are URLs that may carry ``user:pass@``.
+_PROXY_URL_KEYS: Final[frozenset[str]] = frozenset(
+    {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
+)
+
+# The ssh agent's socket passes only when ``DOCKER_HOST`` is an ``ssh://`` host,
+# the one case the docker client needs it: anywhere else a compose file could
+# bind ``${SSH_AUTH_SOCK}`` and hand the agent the host's keys. A docker context
+# that reaches its daemon over ssh needs ``DOCKER_HOST=ssh://…`` set explicitly.
+SSH_AUTH_SOCK_ENV: Final[str] = "SSH_AUTH_SOCK"
+_SSH_DOCKER_HOST: Final[str] = "ssh://"
+
+# The host's names for further non-secret variables docker calls may inherit,
+# comma-separated: a consumer's compose interpolation (gswa-backend's
+# ``AGENT_UID``, ``AGENT_GID``, ``CLAUDE_VERSION``) or a credential helper's
+# (``DBUS_SESSION_BUS_ADDRESS``, ``GNUPGHOME``). An environment variable on the
+# host, not a ``squadra.toml`` key: that file lives in the repository agents
+# write (SQ13 (f)). :func:`passthrough_refusal` refuses names that look like a
+# credential, a heuristic over the name, not a guarantee about the value.
+DOCKER_ENV_PASSTHROUGH_ENV: Final[str] = "FLEET_DOCKER_ENV_PASSTHROUGH"
+
+_ENV_NAME: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Whole ``_``-separated words that mark a credential, and fragments that mark
+# one anywhere in the name (``GHTOKEN``, ``DB_PASSWD``).
+_CREDENTIAL_WORDS: Final[frozenset[str]] = frozenset(
+    {
+        "AUTH",
+        "COOKIE",
+        "CREDS",
+        "KEY",
+        "KEYS",
+        "PASS",
+        "PAT",
+        "PRIVATE",
+        "PWD",
+        "SECRET",
+        "SECRETS",
+        "SIGNATURE",
+        "TOKEN",
+        "TOKENS",
+    }
+)
+_CREDENTIAL_FRAGMENTS: Final[tuple[str, ...]] = (
+    "APIKEY",
+    "CREDENTIAL",
+    "PASSW",
+    "SECRET",
+    "TOKEN",
+)
+
+
+class DockerEnvConfigError(ValueError):
+    """``FLEET_DOCKER_ENV_PASSTHROUGH`` names a variable docker may not inherit."""
+
 
 # Every docker call runs from the filesystem root. Without ``-f``, compose looks
 # for a compose file in the working directory and its parents; ``/`` has none,
@@ -161,9 +224,80 @@ DOCKER_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
 _DOCKER_CWD: Final[str] = "/"
 
 
+def strip_userinfo(url: str) -> str:
+    """Return a proxy URL without its ``user:pass@``; any other value unchanged.
+
+    Handles a bare ``host:port`` as well as ``scheme://``. Docker's client
+    reaches a remote daemon through the proxy; an authenticating proxy needs
+    its credential in docker's own configuration, never in this environment,
+    which a compose file can interpolate.
+    """
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        scheme, rest = "", url
+    authority, slash, path = rest.partition("/")
+    _, at, host = authority.rpartition("@")
+    if not at:
+        return url
+    return f"{scheme}{sep}{host}{slash}{path}"
+
+
 def docker_environ(host: Mapping[str, str]) -> dict[str, str]:
-    """Return the part of ``host`` the docker client may inherit: the allowlist's keys."""
-    return {key: value for key, value in host.items() if key in DOCKER_ENV_ALLOWLIST}
+    """Return the part of ``host`` the docker client may inherit.
+
+    The allowlist's keys, proxy URLs without userinfo, and ``SSH_AUTH_SOCK``
+    only when ``DOCKER_HOST`` is an ``ssh://`` host.
+    """
+    environ: dict[str, str] = {
+        key: strip_userinfo(value) if key in _PROXY_URL_KEYS else value
+        for key, value in host.items()
+        if key in DOCKER_ENV_ALLOWLIST
+    }
+    sock: str | None = host.get(SSH_AUTH_SOCK_ENV)
+    if sock is not None and host.get("DOCKER_HOST", "").startswith(_SSH_DOCKER_HOST):
+        environ[SSH_AUTH_SOCK_ENV] = sock
+    return environ
+
+
+def passthrough_refusal(name: str) -> str | None:
+    """Why ``name`` may not pass through to docker, or ``None`` if it may.
+
+    Refused: a malformed name; ``COMPOSE_*`` (a project-scoped call must not
+    find a compose file) and ``DOCKER_*`` (the allowlist owns docker's own,
+    and ``DOCKER_CUSTOM_HEADERS`` stays out); ``FLEET_WORKSPACE`` (``up`` sets
+    it); ``SSH_AUTH_SOCK`` (:func:`docker_environ` owns it); and any name that
+    looks like a credential.
+    """
+    if not _ENV_NAME.match(name):
+        return f"{name!r} is not an environment variable name"
+    upper: str = name.upper()
+    if upper.startswith(("COMPOSE_", "DOCKER_")):
+        return f"{name!r}: COMPOSE_* and DOCKER_* variables are never passed through"
+    if upper in (WORKSPACE_ENV, SSH_AUTH_SOCK_ENV):
+        return f"{name!r} is set by squadra, never passed through"
+    words: set[str] = set(upper.split("_"))
+    if words & _CREDENTIAL_WORDS or any(part in upper for part in _CREDENTIAL_FRAGMENTS):
+        return f"{name!r} looks like a credential; docker never inherits one"
+    return None
+
+
+def docker_passthrough(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Read ``FLEET_DOCKER_ENV_PASSTHROUGH``: the extra names docker calls may inherit.
+
+    Raises :class:`DockerEnvConfigError` naming every refused name, so a fleet
+    with a bad list refuses to tick rather than pass part of it.
+    """
+    env: Mapping[str, str] = os.environ if environ is None else environ
+    raw: str = env.get(DOCKER_ENV_PASSTHROUGH_ENV, "")
+    names: tuple[str, ...] = tuple(
+        dict.fromkeys(part.strip() for part in raw.split(",") if part.strip())
+    )
+    refusals: list[str] = [
+        refusal for refusal in map(passthrough_refusal, names) if refusal is not None
+    ]
+    if refusals:
+        raise DockerEnvConfigError(f"{DOCKER_ENV_PASSTHROUGH_ENV}: " + "; ".join(refusals))
+    return names
 
 
 def compose_project_argv(project: str, *args: str) -> list[str]:
@@ -210,9 +344,11 @@ class ComposeSandbox:
     is injected (the DI seam, like ``AzCliAdo``'s ``run``) so unit tests use a
     canned runner — no live Docker.
 
-    Every call's environment is :func:`docker_environ` of the host's. ``up``
-    alone adds ``FLEET_WORKSPACE`` and ``agent_env``, the secrets the agent may
-    see (``secrets.agent_environ``, ADR-0002 §11), so a consumer's compose file can
+    Every call's environment is :func:`docker_environ` of the host's, plus the
+    host's values for the ``passthrough`` names (:func:`docker_passthrough`,
+    checked by :func:`passthrough_refusal`). ``up`` alone adds
+    ``FLEET_WORKSPACE`` and ``agent_env``, the secrets the agent may see
+    (``secrets.agent_environ``, ADR-0002 §11), so a consumer's compose file can
     interpolate those and nothing else the host holds.
     """
 
@@ -222,20 +358,30 @@ class ComposeSandbox:
         *,
         agent_env: Mapping[str, str] | None = None,
         host_env: Mapping[str, str] | None = None,
+        passthrough: Sequence[str] = (),
     ) -> None:
         """Wire the adapter to its docker runner, the agent's secrets and the host env.
 
         ``host_env`` defaults to this process's environment, read at each call;
-        only its allowlisted keys pass (:func:`docker_environ`).
+        only its allowlisted keys pass (:func:`docker_environ`), and the
+        ``passthrough`` names. A refused passthrough name raises
+        :class:`DockerEnvConfigError`.
         """
+        refusals: list[str] = [
+            refusal for refusal in map(passthrough_refusal, passthrough) if refusal is not None
+        ]
+        if refusals:
+            raise DockerEnvConfigError("; ".join(refusals))
         self._run = run
         self._agent_env: dict[str, str] = dict(agent_env or {})
         self._host_env = host_env
+        self._passthrough: tuple[str, ...] = tuple(passthrough)
 
     def _environ(self, launch: Mapping[str, str] | None = None) -> dict[str, str]:
         """Return one docker call's whole environment; ``launch`` is ``up``'s additions."""
         host: Mapping[str, str] = os.environ if self._host_env is None else self._host_env
-        return {**docker_environ(host), **(launch or {})}
+        passed: dict[str, str] = {key: host[key] for key in self._passthrough if key in host}
+        return {**docker_environ(host), **passed, **(launch or {})}
 
     def _run_project(self, project: str, *args: str) -> "subprocess.CompletedProcess[str]":
         """Run one compose call scoped by project name alone (no file, no workspace env)."""

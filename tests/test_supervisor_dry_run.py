@@ -11,7 +11,7 @@ mutating ``TickSeams`` field differs from the production default under dry-run, 
 the read seams stay real.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import copy
 from pathlib import Path
 
@@ -24,7 +24,7 @@ from squadra.config import SquadraConfig
 from squadra.domain import IncrementRequest, Lifecycle, SandboxExited
 from squadra.dry_run import DryRunCleanup, DryRunWorkspace
 from squadra.remote_auth import RemoteAuthProbe
-from squadra.sandbox import ComposeSandbox, DryRunSandbox
+from squadra.sandbox import DOCKER_ENV_PASSTHROUGH_ENV, ComposeSandbox, DryRunSandbox
 from squadra.status import FleetStatus, load, write
 from squadra.supervisor import (
     ReadOnlyBoard,
@@ -240,6 +240,7 @@ def test_main_engages_dry_run_from_the_flag_and_the_env(
         *,
         dry_run: bool = False,
         agent_env: Mapping[str, str] | None = None,
+        docker_env_passthrough: Sequence[str] = (),
     ) -> TickSeams:
         seen.append(dry_run)
         raise SystemExit(0)  # never reach the real tick
@@ -273,6 +274,7 @@ def test_main_hands_the_sandbox_only_the_agents_secrets(
         *,
         dry_run: bool = False,
         agent_env: Mapping[str, str] | None = None,
+        docker_env_passthrough: Sequence[str] = (),
     ) -> TickSeams:
         seen.append(agent_env)
         raise SystemExit(0)
@@ -298,14 +300,80 @@ def test_build_seams_gives_the_compose_sandbox_the_agent_env(
 ) -> None:
     built: list[Mapping[str, str] | None] = []
 
-    def _recording_compose(*, agent_env: Mapping[str, str] | None = None) -> ComposeSandbox:
+    passed: list[Sequence[str]] = []
+
+    def _recording_compose(
+        *, agent_env: Mapping[str, str] | None = None, passthrough: Sequence[str] = ()
+    ) -> ComposeSandbox:
         built.append(agent_env)
-        return ComposeSandbox(agent_env=agent_env)
+        passed.append(passthrough)
+        return ComposeSandbox(agent_env=agent_env, passthrough=passthrough)
 
     monkeypatch.setattr(supervisor, "ComposeSandbox", _recording_compose)
     config: SquadraConfig = make_config()
-    supervisor.build_seams(config, agent_env={"ANTHROPIC_API_KEY": "k"})
+    supervisor.build_seams(
+        config, agent_env={"ANTHROPIC_API_KEY": "k"}, docker_env_passthrough=("AGENT_UID",)
+    )
     assert built == [{"ANTHROPIC_API_KEY": "k"}]
+    assert passed == [("AGENT_UID",)]
+
+
+def test_main_hands_build_seams_the_hosts_docker_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    seen: list[Sequence[str]] = []
+
+    def _spy_build_seams(
+        config: SquadraConfig,
+        *,
+        dry_run: bool = False,
+        agent_env: Mapping[str, str] | None = None,
+        docker_env_passthrough: Sequence[str] = (),
+    ) -> TickSeams:
+        seen.append(docker_env_passthrough)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(supervisor, "build_seams", _spy_build_seams)
+    monkeypatch.setenv(DOCKER_ENV_PASSTHROUGH_ENV, "AGENT_UID, AGENT_GID")
+    (tmp_path / "squadra.toml").write_text(
+        '[fleet]\nname = "test-fleet"\n[board]\nclaim_scope = "whole-board"\n'
+    )
+    argv: list[str] = ["--fleet-root", str(tmp_path), "--fleet-home", str(tmp_path)]
+    with pytest.raises(SystemExit):
+        supervisor.main(argv)
+    assert seen == [("AGENT_UID", "AGENT_GID")]
+
+
+def test_main_refuses_a_passthrough_that_names_a_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    built: list[bool] = []
+
+    def _spy_build_seams(
+        config: SquadraConfig,
+        *,
+        dry_run: bool = False,
+        agent_env: Mapping[str, str] | None = None,
+        docker_env_passthrough: Sequence[str] = (),
+    ) -> TickSeams:
+        built.append(dry_run)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(supervisor, "build_seams", _spy_build_seams)
+    monkeypatch.setenv(DOCKER_ENV_PASSTHROUGH_ENV, "AGENT_UID,GH_TOKEN")
+    (tmp_path / "squadra.toml").write_text(
+        '[fleet]\nname = "test-fleet"\n[board]\nclaim_scope = "whole-board"\n'
+    )
+    argv: list[str] = ["--fleet-root", str(tmp_path), "--fleet-home", str(tmp_path)]
+    assert supervisor.main(argv) == 1
+    assert built == []
+    err: str = capsys.readouterr().err
+    assert "configuration invalid" in err
+    assert "GH_TOKEN" in err
+    assert "Traceback" not in err
 
 
 def test_main_fails_closed_without_a_declared_claim_scope(
@@ -321,6 +389,7 @@ def test_main_fails_closed_without_a_declared_claim_scope(
         *,
         dry_run: bool = False,
         agent_env: Mapping[str, str] | None = None,
+        docker_env_passthrough: Sequence[str] = (),
     ) -> TickSeams:
         built.append(dry_run)
         raise SystemExit(0)

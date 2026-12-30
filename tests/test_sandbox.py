@@ -25,11 +25,16 @@ from squadra.domain import (
 )
 from squadra.sandbox import (
     DOCKER_ENV_ALLOWLIST,
+    DOCKER_ENV_PASSTHROUGH_ENV,
     WORKSPACE_ENV,
     ComposeSandbox,
+    DockerEnvConfigError,
     DryRunSandbox,
     docker_environ,
+    docker_passthrough,
+    passthrough_refusal,
     status_from_inspect,
+    strip_userinfo,
 )
 from tests.helpers.sandbox_fakes import FakeSandbox
 
@@ -332,6 +337,145 @@ def test_the_default_host_env_is_this_process_filtered_at_each_call(
 
 def test_docker_environ_keeps_only_allowlisted_keys() -> None:
     assert docker_environ(_HOSTILE_HOST) == _ALLOWED_HOST
+
+
+@pytest.mark.parametrize(
+    "key", ["http_proxy", "https_proxy", "no_proxy", "all_proxy", "ALL_PROXY", "NO_PROXY"]
+)
+def test_docker_environ_keeps_both_cases_of_the_proxy_variables(key: str) -> None:
+    # Go reads both cases; many Linux hosts export only the lowercase ones.
+    assert docker_environ({key: "proxy.internal:3128"}) == {key: "proxy.internal:3128"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "stripped"),
+    [
+        ("http://svc:s3cret@proxy:3128", "http://proxy:3128"),
+        ("http://svc:s3cret@proxy:3128/", "http://proxy:3128/"),
+        ("socks5://u%40x:p@w@proxy:1080", "socks5://proxy:1080"),
+        ("svc:s3cret@proxy:3128", "proxy:3128"),
+        ("http://proxy:3128", "http://proxy:3128"),
+        ("http://proxy:3128/path@x", "http://proxy:3128/path@x"),
+        ("", ""),
+    ],
+)
+def test_strip_userinfo_drops_only_the_proxy_credential(raw: str, stripped: str) -> None:
+    assert strip_userinfo(raw) == stripped
+
+
+def test_no_proxy_credential_reaches_any_docker_call() -> None:
+    host: dict[str, str] = {
+        "HTTPS_PROXY": "http://svc:PROXYSECRET@proxy:3128",
+        "http_proxy": "http://svc:PROXYSECRET@proxy:3128",
+        "ALL_PROXY": "socks5://svc:PROXYSECRET@proxy:1080",
+        "NO_PROXY": "user@internal",  # a host list, not a URL: left alone
+    }
+    docker = _CannedDocker(results={"ps": (0, "cid\n"), "inspect": (0, "[]")})
+    _every_verb(ComposeSandbox(run=docker, host_env=host))
+    for env in docker.envs:
+        assert not any("PROXYSECRET" in value for value in env.values())
+        assert env["HTTPS_PROXY"] == "http://proxy:3128"
+        assert env["NO_PROXY"] == "user@internal"
+
+
+@pytest.mark.parametrize(
+    ("docker_host", "passes"),
+    [
+        ("ssh://builder@build.internal", True),
+        ("unix:///run/docker.sock", False),
+        ("tcp://build.internal:2376", False),
+        (None, False),
+    ],
+)
+def test_the_ssh_agent_passes_only_to_an_ssh_docker_host(
+    docker_host: str | None, passes: bool
+) -> None:
+    host: dict[str, str] = {"SSH_AUTH_SOCK": "/tmp/ssh-abc/agent.1"}
+    if docker_host is not None:
+        host["DOCKER_HOST"] = docker_host
+    assert ("SSH_AUTH_SOCK" in docker_environ(host)) is passes
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["AGENT_UID", "AGENT_GID", "CLAUDE_VERSION", "DBUS_SESSION_BUS_ADDRESS", "GNUPGHOME"],
+)
+def test_passthrough_accepts_non_secret_names(name: str) -> None:
+    assert passthrough_refusal(name) is None
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GHTOKEN",
+        "AZURE_DEVOPS_EXT_PAT",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_APIKEY",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "ARM_CLIENT_SECRET",
+        "DB_PASSWD",
+        "DB_PASSWORD",
+        "DB_PASS",
+        "DB_PWD",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "NPM_AUTH",
+        "COMPOSE_FILE",
+        "compose_project_name",
+        "DOCKER_CUSTOM_HEADERS",
+        "FLEET_WORKSPACE",
+        "SSH_AUTH_SOCK",
+        "BAD-NAME",
+        "1ABC",
+    ],
+)
+def test_passthrough_refuses_credentials_and_squadras_own_names(name: str) -> None:
+    assert passthrough_refusal(name) is not None
+
+
+def test_passthrough_reaches_every_call_with_the_hosts_value() -> None:
+    host: dict[str, str] = {**_HOSTILE_HOST, "AGENT_UID": "501", "AGENT_GID": "20"}
+    docker = _CannedDocker(results={"ps": (0, "cid\n"), "inspect": (0, "[]")})
+    sandbox = ComposeSandbox(
+        run=docker, host_env=host, passthrough=("AGENT_UID", "AGENT_GID", "CLAUDE_VERSION")
+    )
+    _every_verb(sandbox)
+    for env in docker.envs:
+        assert env["AGENT_UID"] == "501"
+        assert env["AGENT_GID"] == "20"
+        assert "CLAUDE_VERSION" not in env  # unset on the host: compose's default applies
+        for secret in (*_HOST_SECRETS, _HOST_API_KEY):
+            assert secret not in env.values()
+
+
+def test_the_workspace_wins_over_the_passthrough() -> None:
+    docker = _CannedDocker()
+    ComposeSandbox(run=docker, host_env={"AGENT_UID": "501"}, passthrough=("AGENT_UID",)).launch(
+        _spec()
+    )
+    assert docker.envs[0][WORKSPACE_ENV] == "/ws/feat+x-a1"
+
+
+def test_compose_sandbox_refuses_a_credential_passthrough() -> None:
+    with pytest.raises(DockerEnvConfigError, match="GH_TOKEN"):
+        ComposeSandbox(run=_CannedDocker(), host_env={}, passthrough=("AGENT_UID", "GH_TOKEN"))
+
+
+def test_docker_passthrough_reads_the_hosts_list() -> None:
+    environ: dict[str, str] = {DOCKER_ENV_PASSTHROUGH_ENV: " AGENT_UID, ,AGENT_GID,AGENT_UID "}
+    assert docker_passthrough(environ) == ("AGENT_UID", "AGENT_GID")
+    assert docker_passthrough({}) == ()
+
+
+def test_docker_passthrough_names_every_refused_name() -> None:
+    environ: dict[str, str] = {DOCKER_ENV_PASSTHROUGH_ENV: "AGENT_UID,GH_TOKEN,COMPOSE_FILE"}
+    with pytest.raises(DockerEnvConfigError) as raised:
+        docker_passthrough(environ)
+    assert "GH_TOKEN" in str(raised.value)
+    assert "COMPOSE_FILE" in str(raised.value)
+    assert "AGENT_UID" not in str(raised.value)
 
 
 def test_run_docker_inherits_nothing_from_the_process(

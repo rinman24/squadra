@@ -265,6 +265,7 @@ All addendum constants live in `squadra/constants.py` and are env-tunable
 | Max attempts | 3 | `FLEET_MAX_ATTEMPTS` |
 | Model | `claude-opus-4-8` | `FLEET_MODEL` |
 | Reasoning effort | `high` | `FLEET_EFFORT` |
+| Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; credential-looking, `COMPOSE_*` and `DOCKER_*` names refuse the tick; lives in `sandbox.py`) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
 
 The compute tier (`FLEET_MODEL` / `FLEET_EFFORT`) is pinned in `constants.py` and
 applied as explicit `claude --model … --effort …` flags to **every** model-backed

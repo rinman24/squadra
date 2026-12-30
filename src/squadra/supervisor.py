@@ -149,7 +149,13 @@ from squadra.manifest import (
 )
 from squadra.remote_auth import CredentialKind, RemoteAuthProbe, RemoteCredential
 from squadra.repo import TargetRemote
-from squadra.sandbox import ComposeSandbox, DryRunSandbox, SandboxAccess
+from squadra.sandbox import (
+    ComposeSandbox,
+    DockerEnvConfigError,
+    DryRunSandbox,
+    SandboxAccess,
+    docker_passthrough,
+)
 from squadra.secrets import agent_credential_present, agent_environ_from_host, secret_names_from_env
 from squadra.status import (
     FleetStatus,
@@ -1975,16 +1981,21 @@ def build_seams(
     *,
     dry_run: bool = False,
     agent_env: Mapping[str, str] | None = None,
+    docker_env_passthrough: Sequence[str] = (),
 ) -> TickSeams:
     """Build the production seams; with ``dry_run``, wrap them so nothing can mutate.
 
     ``agent_env`` is the agent's secrets (``secrets.agent_environ``), handed to
     the sandbox's ``up`` and to no other call (ADR-0002 §11).
+    ``docker_env_passthrough`` is the host's extra non-secret names for every
+    docker call (``sandbox.docker_passthrough``).
     """
     remote: TargetRemote = TargetRemote(config.fleet_home)
     # One ComposeSandbox backs both: finalize's compose_down is the same
     # project-keyed teardown verb the exits use (N45).
-    sandbox: ComposeSandbox = ComposeSandbox(agent_env=agent_env)
+    sandbox: ComposeSandbox = ComposeSandbox(
+        agent_env=agent_env, passthrough=docker_env_passthrough
+    )
     seams = TickSeams(
         board=build_board(config),
         sandbox=sandbox,
@@ -2033,12 +2044,15 @@ def main(argv: Sequence[str] | None = None, *, agent_env: Mapping[str, str] | No
         config: SquadraConfig = load_config(
             fleet_root=args.fleet_root, fleet_home=args.fleet_home, provider=args.provider
         )
-    except ConfigError as exc:
+        passthrough: tuple[str, ...] = docker_passthrough()
+    except (ConfigError, DockerEnvConfigError) as exc:
         print(f"supervisor: configuration invalid: {exc}", file=sys.stderr)
         return 1
     dry_run: bool = bool(args.dry_run) or FLEET_DRY_RUN
     agent_secrets: Mapping[str, str] = agent_environ_from_host() if agent_env is None else agent_env
-    seams: TickSeams = build_seams(config, dry_run=dry_run, agent_env=agent_secrets)
+    seams: TickSeams = build_seams(
+        config, dry_run=dry_run, agent_env=agent_secrets, docker_env_passthrough=passthrough
+    )
     try:
         seams.board.validate_config()
         return run_tick(seams, config)

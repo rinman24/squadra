@@ -21,7 +21,7 @@ cannot mask a scope leak: if scope failed open, #7 would be claimed too, and if
 withdrawal read as queued or done, #8 or #9 would be.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import copy
 from pathlib import Path
 import re
@@ -128,7 +128,9 @@ def test_tick_dry_run_claims_exactly_the_in_scope_unblocked_items(
         fake_board.set_claim_scope(config.claim_scope, config.parent_scope_ids)
         return fake_board
 
-    def _build_sandbox(*, agent_env: Mapping[str, str] | None = None) -> FakeSandbox:
+    def _build_sandbox(
+        *, agent_env: Mapping[str, str] | None = None, passthrough: Sequence[str] = ()
+    ) -> FakeSandbox:
         return fake_sandbox
 
     monkeypatch.setattr(supervisor, "build_board", _build_board)
@@ -207,7 +209,9 @@ def test_tick_dry_run_claims_nothing_new_after_a_crashed_create(
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(config_module, "FLEET_MAX_RUNNERS", 10)
 
-    def _build_sandbox(*, agent_env: Mapping[str, str] | None = None) -> FakeSandbox:
+    def _build_sandbox(
+        *, agent_env: Mapping[str, str] | None = None, passthrough: Sequence[str] = ()
+    ) -> FakeSandbox:
         return fake_sandbox
 
     monkeypatch.setattr(supervisor, "ComposeSandbox", _build_sandbox)

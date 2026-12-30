@@ -2932,6 +2932,22 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
     workspace; and its `agent` service names no `ANTHROPIC_API_KEY`, so the
     agent gets no key either way. `~/Code/squadra-sandbox` has no `.squadra/`.
     No row; Rich's call before gswa-backend's first run (beside SQ7h1).
+  - **PR #101 review fixes (2026-12-29).** (1) The allowlist adds the lowercase
+    proxy names and `ALL_PROXY`/`all_proxy`; `SSH_AUTH_SOCK` passes only when
+    `DOCKER_HOST` is `ssh://` (elsewhere a compose file could bind the host's
+    agent; an ssh docker context needs `DOCKER_HOST` set). (2) A host lists
+    extra non-secret variables in `FLEET_DOCKER_ENV_PASSTHROUGH` (gswa-backend's
+    `AGENT_UID`/`AGENT_GID`/`CLAUDE_VERSION`, a credential helper's
+    `DBUS_SESSION_BUS_ADDRESS`/`GNUPGHOME`), on every docker call. It is an
+    environment variable, not a `squadra.toml` key, because of SQ13 (f). Names
+    that look like a credential, `COMPOSE_*`, `DOCKER_*`, `FLEET_WORKSPACE` and
+    `SSH_AUTH_SOCK` refuse the tick (`configuration invalid`); the check reads
+    the name, not the value. (3) Proxy URLs pass without `user:pass@`; an
+    authenticating proxy is configured in docker's own config. (4) No code: the
+    pushed remote's owner is already held to `project_owner` by N34's origin
+    check (`validate_config`, each tick, no `FLEET_APP_REPO_URL` fallback);
+    `same_trust_domain` now says so and a test pins `other-org/widgets`.
+    Still to confirm on SQ10's VM start: the allowlist under `up` and `down -v`.
 
 ## Session log
 
