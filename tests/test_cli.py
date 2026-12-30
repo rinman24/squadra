@@ -512,6 +512,8 @@ def test_install_units_refuses_without_a_url_or_an_origin(
         "https://github.com/acme/widgets.git",
         "git@github.com:acme/widgets.git",
         "ssh://git@ssh.dev.azure.com/v3/your-org/example-project/app-backend",
+        "https://your-org@dev.azure.com/your-org/example-project/_git/app-backend",
+        "https://your-org@your-org.visualstudio.com/example-project/_git/app-backend",
     ],
 )
 def test_install_units_adopts_the_fleet_homes_origin(tmp_path: Path, origin: str) -> None:
@@ -536,7 +538,32 @@ def test_install_units_never_writes_an_origins_credential(
     _clone_with_origin(home, origin)
     assert _install(tmp_path, home) == 2
     assert not (tmp_path / "systemd" / "squadra-app.service").exists()
-    assert "SECRET" not in capsys.readouterr().err
+    err: str = capsys.readouterr().err
+    assert "SECRET" not in err
+    # The refusal names the origin it refused, never "no origin".
+    assert "origin has userinfo" in err
+
+
+def test_install_units_accepts_an_ado_org_named_url(tmp_path: Path) -> None:
+    given: str = "https://myorg@dev.azure.com/myorg/proj/_git/app"
+    assert _install(tmp_path, tmp_path / "home", "--app-repo-url", given) == 0
+    service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
+    assert f"Environment=FLEET_APP_REPO_URL={given}" in service
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        # A user that is not the path's organization, or not on Azure DevOps.
+        "https://otherorg@dev.azure.com/myorg/proj/_git/app",
+        "https://myorg@myorg.example.com/myorg/proj/_git/app",
+        "https://myorg@evil.visualstudio.com/proj/_git/app",
+        "https://myorg:SECRET@dev.azure.com/myorg/proj/_git/app",
+    ],
+)
+def test_install_units_refuses_any_other_https_user(tmp_path: Path, given: str) -> None:
+    assert _install(tmp_path, tmp_path / "home", "--app-repo-url", given) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
 
 
 def test_install_units_prefers_the_given_url(tmp_path: Path) -> None:

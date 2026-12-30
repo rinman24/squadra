@@ -44,7 +44,7 @@ import os
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING, NoReturn, cast
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from squadra import scaffold, status
 from squadra._resources import resolve_script
@@ -475,7 +475,8 @@ def _install_inputs(args: argparse.Namespace) -> tuple[str, str]:
     if given_url and _url_may_hold_credential(given_url):
         raise ConfigError(
             "--app-repo-url has userinfo that could be a credential (a password, or a user "
-            "on an HTTP(S) remote); the unit file is on disk, so pass a remote with none. "
+            "on an HTTP(S) remote other than an Azure DevOps organization name); the unit "
+            "file is on disk, so pass a remote with none. "
             "fleet-tick supplies the credential at tick time"
         )
     try:
@@ -484,31 +485,36 @@ def _install_inputs(args: argparse.Namespace) -> tuple[str, str]:
         )
     except DockerEnvConfigError as exc:
         raise ConfigError(str(exc)) from exc
-    app_repo_url: str | None = _install_app_repo_url(fleet_home, given_url)
-    if app_repo_url is None:
-        raise ConfigError(
-            f"no --app-repo-url, and {fleet_home} has no origin squadra can adopt; "
-            "fleet-tick keeps the fleet home synced to that remote and refuses to tick "
-            "without one. Pass --app-repo-url (a remote with no password in it)"
-        )
-    return app_repo_url, ",".join(passthrough)
+    return _install_app_repo_url(fleet_home, given_url), ",".join(passthrough)
 
 
-def _install_app_repo_url(fleet_home: Path, given: str) -> str | None:
+def _install_app_repo_url(fleet_home: Path, given: str) -> str:
     """Return the clone URL the units carry: ``--app-repo-url``, else the fleet home's origin.
 
-    ``None`` when neither is available, so the unit isn't rendered with an empty
-    URL that ``fleet-tick`` would refuse on its first tick (N58). An origin
-    :func:`_url_may_hold_credential` flags is never adopted, since the unit
-    file is on disk; the caller has already refused such a ``given``.
+    Raises :class:`ConfigError` when neither is available, so the unit isn't
+    rendered with an empty URL that ``fleet-tick`` would refuse on its first
+    tick (N58), and when the origin is one :func:`_url_may_hold_credential`
+    flags: the unit file is on disk. The caller has already refused such a
+    ``given``.
     """
     from squadra import repo  # noqa: PLC0415
 
     if given.strip():
         return given.strip()
     origin: str | None = repo.target_remote_url(fleet_home, environ={})
-    if origin is None or _url_may_hold_credential(origin):
-        return None
+    if origin is None:
+        raise ConfigError(
+            f"no --app-repo-url, and {fleet_home} has no origin; fleet-tick keeps the "
+            "fleet home synced to that remote and refuses to tick without one. Pass "
+            "--app-repo-url (a remote with no password in it)"
+        )
+    if _url_may_hold_credential(origin):
+        raise ConfigError(
+            f"no --app-repo-url, and {fleet_home}'s origin has userinfo that could be a "
+            "credential (a password, or a user on an HTTP(S) remote other than an Azure "
+            "DevOps organization name); the unit file is on disk, so squadra won't adopt "
+            "it. Pass --app-repo-url (a remote with no credential in it)"
+        )
     return origin
 
 
@@ -516,15 +522,35 @@ def _url_may_hold_credential(url: str) -> bool:
     """Whether ``url``'s userinfo could be a credential that must stay out of a unit file.
 
     Any password, or any user on an HTTP(S) remote (an Azure DevOps PAT can sit
-    in the user part). An ``ssh://git@`` or scp-like ``git@host:`` user names no
-    secret.
+    in the user part), except the organization name Azure DevOps puts in its
+    own clone URLs (:func:`_is_ado_org_user`). An ``ssh://git@`` or scp-like
+    ``git@host:`` user names no secret.
     """
     if "://" not in url:
         return False
     parts = urlsplit(url)
     if parts.password is not None:
         return True
-    return parts.scheme.lower() in ("http", "https") and parts.username is not None
+    if parts.scheme.lower() not in ("http", "https") or parts.username is None:
+        return False
+    return not _is_ado_org_user(parts.username, parts.hostname or "", parts.path)
+
+
+def _is_ado_org_user(user: str, host: str, path: str) -> bool:
+    """Whether ``user`` is the organization an Azure DevOps HTTPS remote names.
+
+    Azure DevOps' clone URL is ``https://<org>@dev.azure.com/<org>/…`` (the
+    legacy ``https://<org>@<org>.visualstudio.com/…``): a user equal to the
+    organization in the path or the subdomain is a name, not a credential.
+    """
+    host = host.lower()
+    if host == "dev.azure.com":
+        org: str = path.lstrip("/").partition("/")[0]
+    elif host.endswith(".visualstudio.com"):
+        org = host.removesuffix(".visualstudio.com")
+    else:
+        return False
+    return bool(org) and unquote(user).lower() == unquote(org).lower()
 
 
 def _check_install_name(fleet_home: Path, fleet_name: str) -> None:
