@@ -21,7 +21,7 @@ from squadra.domain import Finalized, Lifecycle
 from squadra.remote_auth import RemoteAuthProbe, credential_for
 from squadra.secrets import agent_credential_present
 from squadra.status import FleetStatus, write
-from squadra.supervisor import TickSeams, build_seams, dry_run_seams, run_tick
+from squadra.supervisor import TickSeams, build_seams, dry_run_seams, pure_claim_refusals, run_tick
 from tests.helpers.cleanup_fakes import FakeCleanup
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
@@ -33,12 +33,12 @@ from tests.helpers.workspace_fakes import FakeWorkspace
 _NAMED_REASON: str = "no agent credential"
 
 
-def _absent() -> bool:
-    return False
+def _absent() -> tuple[str, ...]:
+    return pure_claim_refusals({}, None)
 
 
-def _present() -> bool:
-    return True
+def _present() -> tuple[str, ...]:
+    return pure_claim_refusals({"ANTHROPIC_API_KEY": "k"}, None)
 
 
 def _always_ok() -> bool:
@@ -73,7 +73,7 @@ def test_a_logged_in_host_with_no_agent_key_claims_nothing(
     # remote is healthy, but the agent's secrets hold no key. No claim, no up.
     make_issue(50, title="feat: fresh increment")
     seams: TickSeams = make_seams(
-        agent_credential=_absent, remote_auth=_remote_ok, auth_ok=_always_ok
+        claim_preconditions=_absent, remote_auth=_remote_ok, auth_ok=_always_ok
     )
     assert run_tick(seams, make_config()) == 0
     assert fake_board.item_state(50) == Lifecycle.QUEUED
@@ -93,7 +93,7 @@ def test_the_check_runs_before_both_probes(
 ) -> None:
     make_issue(50, title="feat: fresh increment")
     seams: TickSeams = make_seams(
-        agent_credential=_absent,
+        claim_preconditions=_absent,
         remote_auth=_must_not_run_remote,
         auth_ok=_must_not_run_claude,
     )
@@ -116,7 +116,7 @@ def test_no_agent_key_still_finalizes_a_merged_increment(
     fake_board.completed_prs["feat/increment-40-merged"] = "https://pr/40"
     make_issue(50, title="feat: fresh increment")
 
-    assert run_tick(make_seams(agent_credential=_absent), make_config()) == 0
+    assert run_tick(make_seams(claim_preconditions=_absent), make_config()) == 0
 
     assert fake_cleanup.deleted_quarantines == [40]
     assert any(isinstance(event, Finalized) for event in fake_board.comments[40])
@@ -131,19 +131,20 @@ def test_with_an_agent_key_the_claim_proceeds(
     make_config: Callable[..., SquadraConfig],
 ) -> None:
     make_issue(50, title="feat: fresh increment")
-    assert run_tick(make_seams(agent_credential=_present), make_config()) == 0
+    assert run_tick(make_seams(claim_preconditions=_present), make_config()) == 0
     assert fake_board.item_state(50) == Lifecycle.ACTIVE
     assert [spec.item_id for spec in fake_sandbox.launches] == [50]
 
 
-def test_an_idle_tick_never_reports_the_missing_key(
+def test_an_idle_tick_still_reports_the_missing_key(
     make_seams: Callable[..., TickSeams],
     make_config: Callable[..., SquadraConfig],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # Claim-only, like the probes: no claim work, no check, no line.
-    assert run_tick(make_seams(agent_credential=_absent), make_config()) == 0
-    assert _NAMED_REASON not in capsys.readouterr().out
+    # A pure precondition is the host's and persistent: said every tick, claim
+    # work or not (N58, option C; before it, an idle tick said nothing).
+    assert run_tick(make_seams(claim_preconditions=_absent), make_config()) == 0
+    assert _NAMED_REASON in capsys.readouterr().out
 
 
 def test_tick_seams_default_to_no_agent_credential(
@@ -197,30 +198,19 @@ def test_build_seams_checks_the_same_secrets_it_hands_the_sandbox(
 ) -> None:
     # One check over the one mapping both entry points reach build_seams with.
     seams: TickSeams = build_seams(make_config(), agent_env=agent_env)
-    assert seams.agent_credential() is present
-    assert build_seams(make_config()).agent_credential() is False
+    assert (seams.claim_preconditions() == ()) is present
+    assert _NAMED_REASON in build_seams(make_config()).claim_preconditions()[0]
 
 
 # --- dry run -------------------------------------------------------------------
 
 
-def test_a_dry_run_plans_claims_without_a_key_and_says_so(
+def test_a_dry_run_plans_claims_without_a_key(
     make_seams: Callable[..., TickSeams],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # As the probes are under dry run, the check is assumed to pass so the plan is
-    # shown, but the line says a real tick would skip the claims.
-    dry: TickSeams = dry_run_seams(make_seams(agent_credential=_absent))
-    assert dry.agent_credential() is True
-    out: str = capsys.readouterr().out
-    assert "[dry-run]" in out
-    assert _NAMED_REASON in out
-
-
-def test_a_dry_run_with_a_key_says_nothing(
-    make_seams: Callable[..., TickSeams],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    dry: TickSeams = dry_run_seams(make_seams(agent_credential=_present))
-    assert dry.agent_credential() is True
+    # The plan goes on, so it shows what would be claimed; main sets the exit
+    # from the pure preconditions (tests/test_dry_run_exit.py).
+    dry: TickSeams = dry_run_seams(make_seams(claim_preconditions=_absent))
+    assert dry.claim_preconditions() == ()
     assert _NAMED_REASON not in capsys.readouterr().out

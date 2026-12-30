@@ -115,7 +115,7 @@ class Fleet:
             cleanup=self.cleanup,
             workspace=self.workspace,
             remote_auth=lambda: RemoteAuthProbe(ok=True),
-            agent_credential=lambda: True,
+            claim_preconditions=lambda: (),
             auth_ok=lambda: True,
         )
 
@@ -256,7 +256,7 @@ def test_a_claim_racing_a_withdrawal_is_relinquished_next_tick(
             cleanup=FakeCleanup(),
             workspace=workspace,
             remote_auth=lambda: RemoteAuthProbe(ok=True),
-            agent_credential=lambda: True,
+            claim_preconditions=lambda: (),
             auth_ok=lambda: True,
         )
         assert run_tick(seams, config) == 0

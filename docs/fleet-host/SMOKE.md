@@ -63,7 +63,7 @@ All checks must pass. What they prove:
 | `squadra-<name>.timer` **not enabled / not running** | the guardrail — fleet not yet activated |
 | `az login --identity` exits 0 | IMDS reachable; identity assigned |
 | both tick-time KV secrets readable | the `get` grant is in place (`anthropic-api-key`, `fleet-ado-pat`) |
-| **dry-run tick under systemd exits 0** | the load-bearing gate — `fleet-tick` fetched secrets from KV, synced the app repo, found the clone's `[fleet] name` equal to `FLEET_NAME`, and planned a (non-mutating) tick under systemd |
+| **dry-run tick under systemd exits 0** | the load-bearing gate — `fleet-tick` fetched secrets from KV, synced the app repo, found the clone's `[fleet] name` equal to `FLEET_NAME`, planned a (non-mutating) tick under systemd, and the host's pure claim preconditions hold (`FLEET_DOCKER_ENV_PASSTHROUGH`, the agent's `ANTHROPIC_API_KEY`). Exit 3 means it planned but every claim would be refused; the journal names why. The remote and claude auth probes are not certified |
 
 ## 3. What is asserted where
 

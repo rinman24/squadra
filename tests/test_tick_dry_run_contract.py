@@ -86,6 +86,10 @@ def test_tick_dry_run_claims_exactly_the_in_scope_unblocked_items(
     )
     for var in ("FLEET_PROVIDER", "FLEET_TAG_PREFIX", "FLEET_BASE_BRANCH", "FLEET_DRY_RUN"):
         monkeypatch.delenv(var, raising=False)
+    # A host that can claim: the dry run's exit certifies its pure claim
+    # preconditions (N58, option C), and this test is about the plan.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("FLEET_DOCKER_ENV_PASSTHROUGH", raising=False)
     monkeypatch.setattr(config_module, "FLEET_MAX_RUNNERS", 10)
 
     # Queued candidates.
@@ -207,6 +211,10 @@ def test_tick_dry_run_claims_nothing_new_after_a_crashed_create(
     )
     for var in ("FLEET_PROVIDER", "FLEET_TAG_PREFIX", "FLEET_BASE_BRANCH", "FLEET_DRY_RUN"):
         monkeypatch.delenv(var, raising=False)
+    # A host that can claim: the dry run's exit certifies its pure claim
+    # preconditions (N58, option C), and this test is about the plan.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("FLEET_DOCKER_ENV_PASSTHROUGH", raising=False)
     monkeypatch.setattr(config_module, "FLEET_MAX_RUNNERS", 10)
 
     def _build_sandbox(

@@ -21,7 +21,7 @@ from squadra.domain import Finalized, Lifecycle
 from squadra.remote_auth import RemoteAuthProbe
 from squadra.sandbox import DOCKER_ENV_PASSTHROUGH_ENV
 from squadra.status import FleetStatus, write
-from squadra.supervisor import TickSeams, build_seams, dry_run_seams, run_tick
+from squadra.supervisor import TickSeams, build_seams, pure_claim_refusals, run_tick
 from tests.helpers.cleanup_fakes import FakeCleanup
 from tests.helpers.fleet_fakes import FakeBoard, FakeIssue
 from tests.helpers.sandbox_fakes import FakeSandbox
@@ -33,16 +33,12 @@ _REASON: str = "'GPG_KEY_ID' looks like a credential; docker never inherits one"
 _NAMED: str = "FLEET_DOCKER_ENV_PASSTHROUGH refused"
 
 
-def _refused() -> str | None:
-    return _REASON
+def _refused() -> tuple[str, ...]:
+    return pure_claim_refusals({"ANTHROPIC_API_KEY": "k"}, _REASON)
 
 
-def _accepted() -> str | None:
-    return None
-
-
-def _must_not_run_credential() -> bool:
-    raise AssertionError("the agent-credential check must not run after a passthrough refusal")
+def _accepted() -> tuple[str, ...]:
+    return pure_claim_refusals({"ANTHROPIC_API_KEY": "k"}, None)
 
 
 def _must_not_run_remote() -> RemoteAuthProbe:
@@ -69,7 +65,7 @@ def test_a_bad_list_claims_nothing_and_still_finalizes(
     fake_board.completed_prs["feat/increment-40-merged"] = "https://pr/40"
     make_issue(50, title="feat: fresh increment")
 
-    assert run_tick(make_seams(docker_env=_refused), make_config()) == 0
+    assert run_tick(make_seams(claim_preconditions=_refused), make_config()) == 0
 
     assert fake_board.item_state(50) == Lifecycle.QUEUED
     assert "fleet:claimed" not in fake_board.issues[50].tags
@@ -89,8 +85,7 @@ def test_the_check_runs_before_every_other_claim_preflight(
 ) -> None:
     make_issue(50, title="feat: fresh increment")
     seams: TickSeams = make_seams(
-        docker_env=_refused,
-        agent_credential=_must_not_run_credential,
+        claim_preconditions=_refused,
         remote_auth=_must_not_run_remote,
         auth_ok=_must_not_run_claude,
     )
@@ -104,7 +99,7 @@ def test_an_idle_tick_still_reports_the_bad_list(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     # Unlike the other preflights: a bad host list is persistent, so say it every tick.
-    assert run_tick(make_seams(docker_env=_refused), make_config()) == 0
+    assert run_tick(make_seams(claim_preconditions=_refused), make_config()) == 0
     out: str = capsys.readouterr().out
     assert _NAMED in out
     assert _REASON in out
@@ -119,26 +114,20 @@ def test_a_good_list_changes_nothing(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     make_issue(50, title="feat: fresh increment")
-    assert run_tick(make_seams(docker_env=_accepted), make_config()) == 0
+    assert run_tick(make_seams(claim_preconditions=_accepted), make_config()) == 0
     assert fake_board.item_state(50) == Lifecycle.ACTIVE
     assert [spec.item_id for spec in fake_sandbox.launches] == [50]
     assert _NAMED not in capsys.readouterr().out
 
 
 def test_build_seams_carries_the_refusal(make_config: Callable[..., SquadraConfig]) -> None:
-    assert build_seams(make_config(), docker_env_refusal=_REASON).docker_env() == _REASON
-    assert build_seams(make_config()).docker_env() is None
-
-
-def test_a_dry_run_plans_on_and_says_a_real_tick_would_stop(
-    make_seams: Callable[..., TickSeams],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    dry: TickSeams = dry_run_seams(make_seams(docker_env=_refused))
-    assert dry.docker_env() is None
-    out: str = capsys.readouterr().out
-    assert "[dry-run] a real tick would stop here" in out
-    assert _REASON in out
+    key: dict[str, str] = {"ANTHROPIC_API_KEY": "k"}
+    refused: tuple[str, ...] = build_seams(
+        make_config(), agent_env=key, docker_env_refusal=_REASON
+    ).claim_preconditions()
+    assert len(refused) == 1
+    assert _REASON in refused[0]
+    assert build_seams(make_config(), agent_env=key).claim_preconditions() == ()
 
 
 def test_main_runs_the_tick_with_a_bad_list(
@@ -160,10 +149,11 @@ def test_main_runs_the_tick_with_a_bad_list(
         docker_env_refusal: str | None = None,
     ) -> TickSeams:
         assert docker_env_passthrough == ()
-        return make_seams(docker_env=partial(_reason, docker_env_refusal))
+        return make_seams(claim_preconditions=partial(pure_claim_refusals, {}, docker_env_refusal))
 
     def _spy_run_tick(seams: TickSeams, config: SquadraConfig) -> int:
-        ran.append(seams.docker_env())
+        refusals: tuple[str, ...] = seams.claim_preconditions()
+        ran.append(refusals[0] if refusals else None)
         return 0
 
     monkeypatch.setattr(supervisor, "build_seams", _build_seams)
@@ -179,10 +169,6 @@ def test_main_runs_the_tick_with_a_bad_list(
     assert reason is not None
     assert "GPG_KEY_ID" in reason
     assert "configuration invalid" not in capsys.readouterr().err
-
-
-def _reason(reason: str | None) -> str | None:
-    return reason
 
 
 def test_a_config_the_tick_cannot_load_still_exits_1(

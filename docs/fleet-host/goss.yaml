@@ -70,7 +70,10 @@ command:
   # The load-bearing end-to-end gate: a dry-run tick runs UNDER systemd (transient
   # unit, no enabled timer), which exercises fleet-tick's KV secret fetch + app-repo
   # sync + the installed-name check + the non-mutating tick. Exit 0 == secrets
-  # pulled, repo synced, the clone's [fleet] name is the units', tick planned.
+  # pulled, repo synced, the clone's [fleet] name is the units', tick planned,
+  # and the host's pure claim preconditions hold (passthrough list, agent
+  # credential); exit 3 == planned, but every claim would be refused. The
+  # remote and claude auth probes are NOT certified (N58, option C).
   dry-run-tick-under-systemd:
     exec: >
       systemd-run --wait --collect --quiet

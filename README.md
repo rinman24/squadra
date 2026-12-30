@@ -408,22 +408,25 @@ remote.
 
 Both HTTPS credentials reset inherited helpers first, so a keychain cannot answer
 in their place. A tick with claim work pending runs **four checks** first, in
-order, and short-circuits on the first failure:
+order, and short-circuits on the first failure. Checks 0 and 1 are the *pure*
+claim preconditions: they read only the process's own configuration and
+environment, run no process, and live in one list
+(`supervisor.pure_claim_refusals`). The tick logs each one that fails on
+**every** tick, claim work or not, as `claim precondition refused: …`, since
+the host doesn't fix itself. Checks 2 and 3 are *probes*: each runs a process.
 
 0. **Docker passthrough** — `FLEET_DOCKER_ENV_PASSTHROUGH` names no refused
-   variable. No process runs. On a refused list every docker call gets no
-   passthrough at all (never the names that passed), and the tick logs
-   `FLEET_DOCKER_ENV_PASSTHROUGH refused (…)` on **every** tick, claim work or
-   not, since a bad host list doesn't fix itself.
+   variable. On a refused list every docker call gets no passthrough at all
+   (never the names that passed).
 1. **Agent credential** — the agent's secrets (what `compose up` hands the
    agent: Key Vault's key on `fleet-tick`, the supervisor's own
    `ANTHROPIC_API_KEY` on `squadra tick` and `squadra start`) must hold a
-   non-empty `ANTHROPIC_API_KEY`. No process runs. The claude preflight below
+   non-empty `ANTHROPIC_API_KEY`. The claude preflight below
    can't stand in for it: it runs on the host, where a stored `claude` login
    passes without the key the agent's container needs. `ANTHROPIC_API_KEY` is
    the only agent credential squadra supports: not `CLAUDE_CODE_OAUTH_TOKEN`
    (docker never inherits it, and `FLEET_DOCKER_ENV_PASSTHROUGH` refuses it)
-   and not a mounted `~/.claude`. On failure the tick logs `no agent credential
+   and not a mounted `~/.claude`. On failure the reason is `no agent credential
    (ANTHROPIC_API_KEY absent or empty in the agent's secrets; it is the only
    agent credential squadra supports)`.
 2. **Remote preflight** — `git ls-remote` against the target remote (the live
@@ -447,15 +450,18 @@ runbook (the consuming repo's `docs/contributing/afk-fleet.md` → *Key Vault
 secrets & PAT rotation*); for github.com over HTTPS, `gh auth status` and
 `GH_TOKEN`/`gh auth login`; for SSH, the host's ssh key; for any other remote,
 that it has no credential. The remote probe runs first, so a dead credential
-never pays to spawn `claude`. Idle, saturated, and finalize-only ticks run none
-of the checks except the passthrough's log line. A `--dry-run` tick assumes all
-four pass, and says so when the passthrough is refused or the agent credential
-is missing.
+never pays to spawn `claude`. Idle, saturated, and finalize-only ticks run
+neither probe. A `--dry-run` tick assumes all four pass so the plan shows what
+would be claimed, then checks the pure preconditions itself (below).
 
 The tick's exit status: **1** means it did not run its non-claim duties (a
 config it can't load, a fleet-stamp refusal, an invalid board, or a board or
-status-file failure that stopped it); **0** means it
-did, whether or not claims were refused.
+status-file failure that stopped it); **0** means it did, whether or not claims
+were refused. Under `--dry-run` only, **3** means the tick planned but a pure
+claim precondition would refuse every claim, whatever the board holds; each
+failing one is logged as `[dry-run] claims would be refused: …`. The probes are
+not certified by a dry run. Its one reader is goss's install gate, so exit 0
+there certifies the host, not the board.
 
 **Finalize** retires increments that are truly done: Issue `Done` *and* a completed
 PR for the increment branch. For each, it runs the consuming repo's

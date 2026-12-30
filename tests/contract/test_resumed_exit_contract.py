@@ -213,7 +213,7 @@ def _run(
         cleanup=cleanup,
         workspace=FakeWorkspace(),
         remote_auth=lambda: RemoteAuthProbe(ok=True),
-        agent_credential=lambda: True,
+        claim_preconditions=lambda: (),
         auth_ok=lambda: True,
     )
     pending: Path = config.fleet_root / str(ITEM) / "pending-exit.json"
@@ -336,7 +336,7 @@ def _run_tick_over(shape: Shape, config: SquadraConfig) -> None:
         cleanup=FakeCleanup(),
         workspace=FakeWorkspace(),
         remote_auth=lambda: RemoteAuthProbe(ok=True),
-        agent_credential=lambda: True,
+        claim_preconditions=lambda: (),
         auth_ok=lambda: True,
     )
     assert run_tick(seams, config) == 0
