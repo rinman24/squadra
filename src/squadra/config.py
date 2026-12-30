@@ -198,6 +198,30 @@ class SquadraConfig:
         """The fleet tag vocabulary under this config's prefix."""
         return Tags(self.tag_prefix)
 
+    def trust_domain_refusal(self) -> str | None:
+        """Why this fleet's repository and board are in different trust domains, or ``None``.
+
+        Loading does not refuse it: an upgraded fleet already in that state must
+        still reap, finalize and tear down its in-flight work. The supervisor
+        refuses claims on it (``pure_claim_refusals``); the operator commands
+        (``squadra init --check``, ``squadra board``) refuse outright with
+        :func:`require_one_trust_domain`.
+        """
+        if self.github is None:
+            return None
+        refusal: str | None = trust_domain_refusal(
+            self.github.repository_owner, self.github.project_owner
+        )
+        return None if refusal is None else f"[board.github]: {refusal}"
+
+
+def require_one_trust_domain(config: SquadraConfig) -> SquadraConfig:
+    """Return ``config``, or raise :class:`ConfigError` when its repository and board differ in owner."""
+    refusal: str | None = config.trust_domain_refusal()
+    if refusal is not None:
+        raise ConfigError(refusal)
+    return config
+
 
 def load_config(
     *,
@@ -543,9 +567,8 @@ def _resolve_github(board: Mapping[str, object], provider: str) -> GitHubBoardCo
             f"[board.github].project_number must be a positive integer, got {number!r}"
         )
     project_owner: str = _required_str(table, "project_owner")
-    refusal: str | None = trust_domain_refusal(owner, project_owner)
-    if refusal is not None:
-        raise ConfigError(f"[board.github]: {refusal}")
+    # A different owner is not refused here but where it matters (claims, and the
+    # operator commands): SquadraConfig.trust_domain_refusal.
     return GitHubBoardConfig(
         repository=repository,
         project_owner=project_owner,
@@ -565,7 +588,8 @@ def same_trust_domain(repository_owner: str, project_owner: str) -> bool:
     ``origin`` is not ``[board.github].repository`` (N34), and refuses no
     ``origin`` at all, so ``FLEET_APP_REPO_URL`` never stands in for it. This
     check needs no git, so it runs at load; that one needs the checkout, so it
-    runs each tick.
+    runs each tick. Neither stops a tick: this one refuses claims
+    (:meth:`SquadraConfig.trust_domain_refusal`), so in-flight work still drains.
     """
     return repository_owner.casefold() == project_owner.casefold()
 

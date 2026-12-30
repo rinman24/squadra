@@ -55,6 +55,7 @@ from squadra.config import (
     ConfigError,
     load_config,
     load_fleet_name,
+    require_one_trust_domain,
 )
 from squadra.domain import Lifecycle, PartialItemReport, ProposedRequest
 
@@ -269,7 +270,9 @@ def _check_config(fleet_home: Path, provider: str | None) -> int:
     from squadra.board import BoardValidationError, build_board  # noqa: PLC0415
 
     try:
-        board = build_board(load_config(fleet_home=fleet_home, provider=provider))
+        board = build_board(
+            require_one_trust_domain(load_config(fleet_home=fleet_home, provider=provider))
+        )
         board.validate_config()
     except (BoardValidationError, ConfigError) as exc:
         print(f"squadra: {exc}", file=sys.stderr)
@@ -768,7 +771,7 @@ def _cmd_board(extra: Sequence[str]) -> int:
     verb: str = args.verb
     prefix: str = f"squadra board {verb}:"
     try:
-        config = load_config()
+        config = require_one_trust_domain(load_config())
         board = build_board(config)
         board.validate_config()
         increments = IncrementBoard(board, config.claim_scope, config.parent_scope_ids)

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from squadra import supervisor
-from squadra.config import SquadraConfig
+from squadra.config import GitHubBoardConfig, SquadraConfig
 from squadra.domain import Finalized, Lifecycle
 from squadra.remote_auth import RemoteAuthProbe
 from squadra.sandbox import DOCKER_ENV_PASSTHROUGH_ENV
@@ -182,3 +182,17 @@ def test_a_config_the_tick_cannot_load_still_exits_1(
     argv: list[str] = ["--fleet-root", str(tmp_path), "--fleet-home", str(tmp_path)]
     assert supervisor.main(argv) == 1
     assert "configuration invalid" in capsys.readouterr().err
+
+
+def test_build_seams_refuses_claims_for_another_trust_domain(
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    # A fleet upgraded with its repository and board under different owners
+    # still ticks (reap, finalize, teardown); only claims are refused.
+    key: dict[str, str] = {"ANTHROPIC_API_KEY": "k"}
+    split: SquadraConfig = make_config(github=GitHubBoardConfig("acme/widgets", "alice", 7))
+    refused: tuple[str, ...] = build_seams(split, agent_env=key).claim_preconditions()
+    assert len(refused) == 1
+    assert "one trust domain" in refused[0]
+    one: SquadraConfig = make_config(github=GitHubBoardConfig("Acme/widgets", "acme", 7))
+    assert build_seams(one, agent_env=key).claim_preconditions() == ()

@@ -290,6 +290,7 @@ def pure_claim_refusals(
     agent_env: Mapping[str, str],
     docker_env_refusal: str | None,
     remote_refusal: str | None = None,
+    trust_domain_refusal: str | None = None,
 ) -> tuple[str, ...]:
     """Return every pure claim precondition this host fails, in check order; ``()`` if none.
 
@@ -308,6 +309,9 @@ def pure_claim_refusals(
     - ``FLEET_HOME``'s remote unavailable: ``fleet-tick``'s sync already ran the
       network op, so reporting its result costs nothing, the reason pure checks
       report every tick (N58, Juval). Only a claim needs the remote.
+    - The repository and the board in different trust domains
+      (:meth:`SquadraConfig.trust_domain_refusal`): a fleet upgraded in that
+      state still reaps, finalizes and tears down what it has in flight.
     """
     reasons: list[str] = []
     if docker_env_refusal is not None:
@@ -316,6 +320,8 @@ def pure_claim_refusals(
         reasons.append(_NO_AGENT_CREDENTIAL)
     if remote_refusal is not None:
         reasons.append(remote_refusal)
+    if trust_domain_refusal is not None:
+        reasons.append(trust_domain_refusal)
     return tuple(reasons)
 
 
@@ -2068,7 +2074,11 @@ def build_seams(  # noqa: PLR0913 - the composition root, one input per host fac
             config.fleet_home, credential=remote.credential, fleet_root=config.fleet_root
         ),
         claim_preconditions=partial(
-            pure_claim_refusals, dict(agent_env or {}), docker_env_refusal, remote_refusal
+            pure_claim_refusals,
+            dict(agent_env or {}),
+            docker_env_refusal,
+            remote_refusal,
+            config.trust_domain_refusal(),
         ),
         remote_auth=remote.probe,
     )
@@ -2140,7 +2150,12 @@ def main(
     rc: int = _validated_tick(seams, config)
     if dry_run and rc == 0:
         return _dry_run_exit(
-            pure_claim_refusals(agent_secrets, passthrough_refusal_reason, remote_refusal)
+            pure_claim_refusals(
+                agent_secrets,
+                passthrough_refusal_reason,
+                remote_refusal,
+                config.trust_domain_refusal(),
+            )
         )
     return rc
 

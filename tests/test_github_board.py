@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from squadra import cli
 from squadra.board import BoardValidationError, build_board
 from squadra.config import (
     ClaimScope,
@@ -19,6 +20,7 @@ from squadra.config import (
     GitHubBoardConfig,
     SquadraConfig,
     load_config,
+    require_one_trust_domain,
     same_trust_domain,
     trust_domain_refusal,
 )
@@ -537,16 +539,21 @@ def test_a_malformed_board_github_fails(tmp_path: Path, table: str) -> None:
 
 def test_a_board_in_another_trust_domain_is_refused(tmp_path: Path) -> None:
     # Acceptance row 5 (SQ13 (e)): the repository's owner and project_owner differ.
-    with pytest.raises(ConfigError) as caught:
-        _load(
-            tmp_path,
-            '[board.github]\nrepository = "acme/widgets"\nproject_owner = "rinman24"\n'
-            "project_number = 7\n",
-        )
-    message: str = str(caught.value)
+    # Loading still succeeds, so an upgraded fleet in that state keeps reaping,
+    # finalizing and tearing down; the refusal is carried, and the operator
+    # commands raise it.
+    config = _load(
+        tmp_path,
+        '[board.github]\nrepository = "acme/widgets"\nproject_owner = "rinman24"\n'
+        "project_number = 7\n",
+    )
+    message: str | None = config.trust_domain_refusal()
+    assert message is not None
     assert "'acme'" in message
     assert "'rinman24'" in message
     assert "one trust domain" in message
+    with pytest.raises(ConfigError, match="one trust domain"):
+        require_one_trust_domain(config)
 
 
 def test_owners_differing_only_by_case_are_one_trust_domain(tmp_path: Path) -> None:
@@ -556,6 +563,8 @@ def test_owners_differing_only_by_case_are_one_trust_domain(tmp_path: Path) -> N
         '[board.github]\nrepository = "Acme/widgets"\nproject_owner = "aCME"\nproject_number = 7\n',
     )
     assert config.github == GitHubBoardConfig("Acme/widgets", "aCME", 7)
+    assert config.trust_domain_refusal() is None
+    assert require_one_trust_domain(config) is config
 
 
 @pytest.mark.parametrize(
@@ -592,3 +601,17 @@ def test_the_scaffolded_github_map_validates_against_a_default_project(tmp_path:
         parent_scope_ids=(),
         read_origin=lambda: ORIGIN_URL,
     ).validate_config()
+
+
+def test_init_check_refuses_a_board_in_another_trust_domain(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The operator's check still refuses outright; only the tick lets it through,
+    # refusing claims, so in-flight work drains.
+    (tmp_path / "squadra.toml").write_text(
+        _GITHUB_TOML + '[board.github]\nrepository = "acme/widgets"\nproject_owner = "rinman24"\n'
+        "project_number = 7\n",
+        encoding="utf-8",
+    )
+    assert cli._check_config(tmp_path, None) == 1  # pyright: ignore[reportPrivateUsage]
+    assert "one trust domain" in capsys.readouterr().err
