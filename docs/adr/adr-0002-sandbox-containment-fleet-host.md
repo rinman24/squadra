@@ -118,7 +118,11 @@ the code cites them (e.g. `§5`, `§11`, `decision 2`).
     adds non-secret names through `FLEET_DOCKER_ENV_PASSTHROUGH` (an environment
     variable, not `squadra.toml`, which agents write). A tick without Key Vault
     (`squadra tick`, the tmux ticker) projects the key from the host's
-    environment the same way. The PAT-exclusion is contract-tested. Secrets are fetched per tick
+    environment the same way. `ANTHROPIC_API_KEY` is the only agent credential
+    squadra supports; another form (an OAuth token) would come in through this
+    projection, never through docker's environment, and a mounted credentials
+    file is out of scope, since squadra can't check what it doesn't deliver
+    (N58, PR #101 review round two). The PAT-exclusion is contract-tested. Secrets are fetched per tick
     into the process env and **never written to disk** (no `EnvironmentFile`). This
     retires `fleet-autostart.sh` / `fleet-cron.example` / the boot-time tmux ticker
     in favor of systemd. `squadra install-units` renders the packaged unit

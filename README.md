@@ -267,6 +267,12 @@ All addendum constants live in `squadra/constants.py` and are env-tunable
 | Reasoning effort | `high` | `FLEET_EFFORT` |
 | Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; credential-looking, `COMPOSE_*` and `DOCKER_*` names refuse the tick; lives in `sandbox.py`) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
 
+Upgrading from before SQ13a: docker calls no longer inherit the host's
+environment. If your compose file interpolates host variables (gswa-backend's
+`AGENT_UID`, `AGENT_GID`, `CLAUDE_VERSION`), list them in
+`FLEET_DOCKER_ENV_PASSTHROUGH`. Otherwise a `${AGENT_UID:-1000}` falls back to
+its default without an error.
+
 The compute tier (`FLEET_MODEL` / `FLEET_EFFORT`) is pinned in `constants.py` and
 applied as explicit `claude --model … --effort …` flags to **every** model-backed
 fleet call — the increment runner, the cleanup pass, and the auth probe (the probe
@@ -409,8 +415,12 @@ order, and short-circuits on the first failure:
    `ANTHROPIC_API_KEY` on `squadra tick` and `squadra start`) must hold a
    non-empty `ANTHROPIC_API_KEY`. No process runs. The claude preflight below
    can't stand in for it: it runs on the host, where a stored `claude` login
-   passes without the key the agent's container needs. On failure the tick logs
-   `no agent credential (ANTHROPIC_API_KEY absent or empty in the agent's secrets)`.
+   passes without the key the agent's container needs. `ANTHROPIC_API_KEY` is
+   the only agent credential squadra supports: not `CLAUDE_CODE_OAUTH_TOKEN`
+   (docker never inherits it, and `FLEET_DOCKER_ENV_PASSTHROUGH` refuses it)
+   and not a mounted `~/.claude`. On failure the tick logs `no agent credential
+   (ANTHROPIC_API_KEY absent or empty in the agent's secrets; it is the only
+   agent credential squadra supports)`.
 1. **Remote preflight** — `git ls-remote` against the target remote (the live
    checkout's `origin`, else `FLEET_APP_REPO_URL`) with that remote's credential,
    non-interactively (`GIT_TERMINAL_PROMPT=0`) with a 30s timeout. The claim's

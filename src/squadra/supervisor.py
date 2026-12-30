@@ -268,8 +268,8 @@ _SKIPPED_CLAIM: Final[str] = (
 # claude probe runs on the host with the host's login; the agent gets only
 # ``agent_environ``'s projection, so only that projection can say it has a key.
 _NO_AGENT_CREDENTIAL: Final[str] = (
-    "no agent credential (ANTHROPIC_API_KEY absent or empty in the agent's secrets) — "
-    + _SKIPPED_CLAIM
+    "no agent credential (ANTHROPIC_API_KEY absent or empty in the agent's secrets; "
+    "it is the only agent credential squadra supports) — " + _SKIPPED_CLAIM
 )
 
 
