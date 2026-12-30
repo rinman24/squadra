@@ -409,6 +409,8 @@ def test_the_ssh_agent_passes_only_to_an_ssh_docker_host(
         "DBUS_SESSION_BUS_ADDRESS",
         "GNUPGHOME",
         "SECURITY_LEVEL",
+        "PASSENGER_COUNT",
+        "COMPASS_HOME",
     ],
 )
 def test_passthrough_accepts_non_secret_names(name: str) -> None:
@@ -431,6 +433,11 @@ def test_passthrough_accepts_non_secret_names(name: str) -> None:
         "DB_PASSWORD",
         "DB_PASS",
         "DB_PWD",
+        "SSHPASS",
+        "MYSQLPASS",
+        "SLACK_WEBHOOK",
+        "DISCORD_WEBHOOK_URL",
+        "KUBECONFIG",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "NPM_AUTH",
         "GPG_PASSPHRASE",
@@ -460,12 +467,26 @@ def test_passthrough_accepts_non_secret_names(name: str) -> None:
         "DOCKER_CUSTOM_HEADERS",
         "FLEET_WORKSPACE",
         "SSH_AUTH_SOCK",
+        "LD_PRELOAD",
+        "GIT_SSH_COMMAND",
+        "PYTHONPATH",
+        "FLEET_HOME",
+        "SQUADRA_CONFIG",
+        "USER",
         "BAD-NAME",
         "1ABC",
     ],
 )
 def test_passthrough_refuses_credentials_and_squadras_own_names(name: str) -> None:
     assert passthrough_refusal(name) is not None
+
+
+@pytest.mark.parametrize("name", ["LD_PRELOAD", "GIT_SSH_COMMAND", "PYTHONPATH", "FLEET_HOME"])
+def test_the_tick_refuses_a_tick_owned_passthrough_name(name: str) -> None:
+    # ``squadra tick``/``start`` read the list through docker_passthrough, as
+    # install-units does: both refuse what docker's client would read.
+    with pytest.raises(DockerEnvConfigError, match="owned by squadra, the loader"):
+        docker_passthrough({DOCKER_ENV_PASSTHROUGH_ENV: f"AGENT_UID,{name}"})
 
 
 def test_passthrough_reaches_every_call_with_the_hosts_value() -> None:

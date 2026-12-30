@@ -27,7 +27,7 @@ from string import Template
 from typing import Final
 
 from squadra._resources import resolve_unit
-from squadra.sandbox import docker_env_value_name
+from squadra.sandbox import docker_env_value_name, tick_owned_refusal
 
 # The default per-tick cadence (the */3-minute rhythm the tmux ticker used).
 DEFAULT_INTERVAL_SECONDS: Final[int] = 180
@@ -66,15 +66,6 @@ _UNSAFE_UNIT_VALUE: Final[re.Pattern[str]] = re.compile(r"[\s\x00-\x1f\x7f\"'\\]
 # An environment variable name, as a passthrough value's ``Environment=`` line needs.
 _ENV_NAME: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
-# Names squadra, the loader, the interpreter, git or systemd own. A passthrough
-# value is rendered under :func:`squadra.sandbox.docker_env_value_name`, never
-# under its own name, so the tick never sees it; these names are refused all the
-# same, since docker's client and compose's builds would still read them.
-_TICK_OWNED_PREFIXES: Final[tuple[str, ...]] = ("FLEET_", "SQUADRA_", "LD_", "PYTHON", "GIT_")
-_TICK_OWNED_NAMES: Final[frozenset[str]] = frozenset(
-    {"USER", "LOGNAME", "SHELL", "INVOCATION_ID", "JOURNAL_STREAM", "TERM", "LANG"}
-)
-
 
 class UnitConflictError(RuntimeError):
     """Raised when installing would overwrite another fleet's unit file or repository."""
@@ -99,22 +90,6 @@ def escape_unit_value(key: str, value: str) -> str:
             "which a systemd unit can't carry unchanged"
         )
     return value.replace("%", "%%")
-
-
-def tick_owned_refusal(name: str) -> str | None:
-    """Why the unit may not carry a value for passthrough ``name``, or ``None`` if it may.
-
-    A value is rendered under a prefixed name the tick never reads
-    (:func:`squadra.sandbox.docker_env_value_name`), so this is defence in
-    depth: a name squadra, the loader, the interpreter, git or systemd own
-    would still change docker's client or compose's builds.
-    """
-    if name.upper().startswith(_TICK_OWNED_PREFIXES) or name.upper() in _TICK_OWNED_NAMES:
-        return (
-            f"{name!r} is owned by squadra, the loader, the interpreter, git or systemd; "
-            "the fleet host's unit can't carry it as a passthrough value"
-        )
-    return None
 
 
 def unescape_unit_value(value: str) -> str:

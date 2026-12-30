@@ -199,7 +199,10 @@ _ENV_NAME: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # password or token in their userinfo, and only the allowlist's proxy URLs pass
 # through :func:`strip_userinfo`. ``URL`` and ``PROXY`` match anywhere in the
 # name; ``URI`` only as a word or at the end (``REDISURI``), since as a fragment
-# it would refuse ``SECURITY_*``.
+# it would refuse ``SECURITY_*``. ``PASS`` is likewise a word or the end
+# (``SSHPASS``, ``MYSQLPASS``), never a fragment (``PASSENGER``, ``COMPASS_*``);
+# ``WEBHOOK`` URLs carry their token in the path, and ``KUBECONFIG`` names a
+# file of cluster credentials.
 _CREDENTIAL_WORDS: Final[frozenset[str]] = frozenset(
     {
         "AUTH",
@@ -231,12 +234,25 @@ _CREDENTIAL_FRAGMENTS: Final[tuple[str, ...]] = (
     "CREDENTIAL",
     "PASSPHRASE",
     "PASSW",
+    "KUBECONFIG",
     "PROXY",
     "SECRET",
     "TOKEN",
     "URL",
+    "WEBHOOK",
 )
-_CREDENTIAL_SUFFIXES: Final[tuple[str, ...]] = ("URI", "URIS")
+_CREDENTIAL_SUFFIXES: Final[tuple[str, ...]] = ("PASS", "URI", "URIS")
+
+# Names squadra, the loader, the interpreter, git or systemd own. Refused on
+# every path that reads FLEET_DOCKER_ENV_PASSTHROUGH (``squadra tick``,
+# ``start`` and ``install-units`` alike): docker's client and compose's builds
+# would read them (``LD_PRELOAD``, ``GIT_SSH_COMMAND``, ``PYTHONPATH``). On the
+# fleet host a value sits under :func:`docker_env_value_name`, so the tick
+# itself never sees it; there this is defence in depth.
+_TICK_OWNED_PREFIXES: Final[tuple[str, ...]] = ("FLEET_", "SQUADRA_", "LD_", "PYTHON", "GIT_")
+_TICK_OWNED_NAMES: Final[frozenset[str]] = frozenset(
+    {"USER", "LOGNAME", "SHELL", "INVOCATION_ID", "JOURNAL_STREAM", "TERM", "LANG"}
+)
 
 
 class DockerEnvConfigError(ValueError):
@@ -288,6 +304,17 @@ def docker_environ(host: Mapping[str, str]) -> dict[str, str]:
     return environ
 
 
+def tick_owned_refusal(name: str) -> str | None:
+    """Why ``name`` is squadra's, the loader's, the interpreter's, git's or systemd's, or ``None``."""
+    upper: str = name.upper()
+    if upper.startswith(_TICK_OWNED_PREFIXES) or upper in _TICK_OWNED_NAMES:
+        return (
+            f"{name!r} is owned by squadra, the loader, the interpreter, git or systemd; "
+            "docker's client and compose's builds would read it, so it is never passed through"
+        )
+    return None
+
+
 def passthrough_refusal(name: str) -> str | None:
     """Why ``name`` may not pass through to docker, or ``None`` if it may.
 
@@ -296,7 +323,8 @@ def passthrough_refusal(name: str) -> str | None:
     and ``DOCKER_CUSTOM_HEADERS`` stays out); ``FLEET_WORKSPACE`` (``up`` sets
     it); ``SSH_AUTH_SOCK`` and the allowlist's own names (:func:`docker_environ`
     owns them, and a passthrough would carry a proxy URL's userinfo past
-    :func:`strip_userinfo`); and any name that looks like a credential.
+    :func:`strip_userinfo`); a name the tick owns (:func:`tick_owned_refusal`);
+    and any name that looks like a credential.
     """
     if not _ENV_NAME.match(name):
         return f"{name!r} is not an environment variable name"
@@ -314,7 +342,7 @@ def passthrough_refusal(name: str) -> str | None:
         or upper.endswith(_CREDENTIAL_SUFFIXES)
     ):
         return f"{name!r} looks like a credential, or a URL that can carry one; docker never inherits one"
-    return None
+    return tick_owned_refusal(name)
 
 
 def docker_passthrough(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:

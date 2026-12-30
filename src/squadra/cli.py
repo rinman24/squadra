@@ -517,13 +517,10 @@ def _install_docker_env(
     ``${AGENT_UID:-1000}`` falls back without an error. Raises
     :class:`ConfigError`, never echoing a value, for a malformed entry (named
     by its position among the ``--docker-env`` flags, since any of it may be the value),
-    a name not on the passthrough list or given twice, a name the tick itself
-    owns (:func:`squadra.units.tick_owned_refusal`), a passthrough name with no
+    a name not on the passthrough list or given twice, a passthrough name with no
     value, or a value holding ``@`` (a URL's ``user:password@`` could sit
     there, and the unit file is on disk).
     """
-    from squadra.units import tick_owned_refusal  # noqa: PLC0415
-
     values: dict[str, str] = {}
     problems: list[str] = []
     for position, entry in enumerate(given, start=1):
@@ -544,13 +541,7 @@ def _install_docker_env(
             )
         else:
             values[name] = value
-    for name in passthrough:
-        refusal: str | None = tick_owned_refusal(name)
-        if refusal is not None:
-            problems.append(refusal)
-    missing: list[str] = [
-        name for name in passthrough if name not in values and tick_owned_refusal(name) is None
-    ]
+    missing: list[str] = [name for name in passthrough if name not in values]
     if missing:
         problems.append(
             f"no --docker-env value for {', '.join(missing)}: the unit is the tick's only "
