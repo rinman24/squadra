@@ -3094,6 +3094,20 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
       `--app-repo-url` with userinfo that could be a credential refuses, as an
       adopted origin does. (7) `URL`/`URI` names are credential words for the
       passthrough: `DATABASE_URL`, `FLEET_APP_REPO_URL` refuse.
+    - **PR #101 review round four (2026-12-30, `/code-review high`, Rich:
+      fix all three).** (1) Round three's (3) rendered the names only, and
+      docker forwards a name only when the tick has it, so on the fleet host
+      the passthrough did nothing. `install-units --docker-env NAME=VALUE`
+      renders each name's value as its own `Environment=` line; a name with no
+      value, a value holding `@`, or a name the tick reads or systemd sets
+      (`FLEET_*`, `SQUADRA_*`, `GIT_*`, `LD_*`, `PYTHON*`, `USER`, …) refuses
+      (exit 2). Activation passes each value from its own `fleet-host.env`
+      line. (2) Round three's (6) refused Azure DevOps' own clone URL
+      (`https://<org>@dev.azure.com/<org>/…`): a user equal to the path's
+      organization, or the `<org>.visualstudio.com` subdomain, is a name, not a
+      PAT. A refused origin now says so, not "no origin". (3) `URL` and `PROXY`
+      match anywhere in a passthrough name and `URI` as a suffix, so
+      `FTP_PROXY`, `npm_config_https_proxy` and `REPOURL` refuse.
 
 ## Session log
 
