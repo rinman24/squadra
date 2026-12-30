@@ -559,6 +559,13 @@ def same_trust_domain(repository_owner: str, project_owner: str) -> bool:
     GitHub owner names are case-insensitive, so ``Acme`` and ``acme`` are one
     owner. A fleet serves one trust domain (ADR-0007), so its repository and its
     board must share an owner (SQ13 (e), claude-skills T2-D13 (1)).
+
+    The remote the fleet pushes to is held to the same owner one step on: the
+    GitHub adapter's ``validate_config()`` refuses any tick whose ``FLEET_HOME``
+    ``origin`` is not ``[board.github].repository`` (N34), and refuses no
+    ``origin`` at all, so ``FLEET_APP_REPO_URL`` never stands in for it. This
+    check needs no git, so it runs at load; that one needs the checkout, so it
+    runs each tick.
     """
     return repository_owner.casefold() == project_owner.casefold()
 
