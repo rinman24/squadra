@@ -185,10 +185,13 @@ DOCKER_ENV_PASSTHROUGH_ENV: Final[str] = "FLEET_DOCKER_ENV_PASSTHROUGH"
 
 _ENV_NAME: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Whole ``_``-separated words that mark a credential, and fragments that mark
-# one anywhere in the name (``GHTOKEN``, ``DB_PASSWD``). ``URL`` and ``URI``
-# count: ``DATABASE_URL``, ``REDIS_URL`` and ``FLEET_APP_REPO_URL`` commonly
-# carry a password or token in their userinfo, and only the allowlist's proxy
-# URLs pass through :func:`strip_userinfo`.
+# one anywhere in the name (``GHTOKEN``, ``DB_PASSWD``). A URL-valued name
+# counts too: ``DATABASE_URL``, ``REPOURL``, ``MONGO_URI`` and any proxy
+# (``FTP_PROXY``, ``SOCKS_PROXY``, ``npm_config_https_proxy``) commonly carry a
+# password or token in their userinfo, and only the allowlist's proxy URLs pass
+# through :func:`strip_userinfo`. ``URL`` and ``PROXY`` match anywhere in the
+# name; ``URI`` only as a word or at the end (``REDISURI``), since as a fragment
+# it would refuse ``SECURITY_*``.
 _CREDENTIAL_WORDS: Final[frozenset[str]] = frozenset(
     {
         "AUTH",
@@ -211,8 +214,6 @@ _CREDENTIAL_WORDS: Final[frozenset[str]] = frozenset(
         "TOKENS",
         "URI",
         "URIS",
-        "URL",
-        "URLS",
     }
 )
 _CREDENTIAL_FRAGMENTS: Final[tuple[str, ...]] = (
@@ -222,9 +223,12 @@ _CREDENTIAL_FRAGMENTS: Final[tuple[str, ...]] = (
     "CREDENTIAL",
     "PASSPHRASE",
     "PASSW",
+    "PROXY",
     "SECRET",
     "TOKEN",
+    "URL",
 )
+_CREDENTIAL_SUFFIXES: Final[tuple[str, ...]] = ("URI", "URIS")
 
 
 class DockerEnvConfigError(ValueError):
@@ -296,7 +300,11 @@ def passthrough_refusal(name: str) -> str | None:
     if name in DOCKER_ENV_ALLOWLIST or upper in DOCKER_ENV_ALLOWLIST:
         return f"{name!r} is on docker's allowlist already, never passed through"
     words: set[str] = set(upper.split("_"))
-    if words & _CREDENTIAL_WORDS or any(part in upper for part in _CREDENTIAL_FRAGMENTS):
+    if (
+        words & _CREDENTIAL_WORDS
+        or any(part in upper for part in _CREDENTIAL_FRAGMENTS)
+        or upper.endswith(_CREDENTIAL_SUFFIXES)
+    ):
         return f"{name!r} looks like a credential, or a URL that can carry one; docker never inherits one"
     return None
 

@@ -265,7 +265,7 @@ All addendum constants live in `squadra/constants.py` and are env-tunable
 | Max attempts | 3 | `FLEET_MAX_ATTEMPTS` |
 | Model | `claude-opus-4-8` | `FLEET_MODEL` |
 | Reasoning effort | `high` | `FLEET_EFFORT` |
-| Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; a credential-looking name, a `*_URL`/`*_URI` name (its userinfo can carry a password), or a `COMPOSE_*`, `DOCKER_*` or allowlisted name refuses claims, and docker then gets no passthrough at all; lives in `sandbox.py`. On the fleet host, set it with `install-units --docker-env-passthrough`: the unit is the tick's only environment) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
+| Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; a credential-looking name, a name holding `URL` or `PROXY` or ending in `URI` (its userinfo can carry a password), or a `COMPOSE_*`, `DOCKER_*` or allowlisted name refuses claims, and docker then gets no passthrough at all; lives in `sandbox.py`. On the fleet host, set it with `install-units --docker-env-passthrough`: the unit is the tick's only environment) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
 
 Upgrading from before SQ13a: docker calls no longer inherit the host's
 environment. If your compose file interpolates host variables (gswa-backend's

@@ -400,7 +400,14 @@ def test_the_ssh_agent_passes_only_to_an_ssh_docker_host(
 
 @pytest.mark.parametrize(
     "name",
-    ["AGENT_UID", "AGENT_GID", "CLAUDE_VERSION", "DBUS_SESSION_BUS_ADDRESS", "GNUPGHOME"],
+    [
+        "AGENT_UID",
+        "AGENT_GID",
+        "CLAUDE_VERSION",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "GNUPGHOME",
+        "SECURITY_LEVEL",
+    ],
 )
 def test_passthrough_accepts_non_secret_names(name: str) -> None:
     assert passthrough_refusal(name) is None
@@ -435,6 +442,13 @@ def test_passthrough_accepts_non_secret_names(name: str) -> None:
         "REDIS_URL",
         "FLEET_APP_REPO_URL",
         "MONGO_URI",
+        "REDISURI",
+        "REPOURL",
+        "DATABASEURL",
+        "FTP_PROXY",
+        "SOCKS_PROXY",
+        "GIT_PROXY",
+        "npm_config_https_proxy",
         "HTTPS_PROXY",
         "https_proxy",
         "PATH",
