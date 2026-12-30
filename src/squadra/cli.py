@@ -515,7 +515,8 @@ def _install_docker_env(
     name only when the tick has it (under :func:`squadra.sandbox.docker_env_value_name`),
     so every name needs a value here; without one, a compose file's
     ``${AGENT_UID:-1000}`` falls back without an error. Raises
-    :class:`ConfigError`, never echoing a value, for a malformed entry,
+    :class:`ConfigError`, never echoing a value, for a malformed entry (named
+    by its position among the ``--docker-env`` flags, since any of it may be the value),
     a name not on the passthrough list or given twice, a name the tick itself
     owns (:func:`squadra.units.tick_owned_refusal`), a passthrough name with no
     value, or a value holding ``@`` (a URL's ``user:password@`` could sit
@@ -525,11 +526,13 @@ def _install_docker_env(
 
     values: dict[str, str] = {}
     problems: list[str] = []
-    for entry in given:
+    for position, entry in enumerate(given, start=1):
         name, eq, value = entry.partition("=")
         name = name.strip()
         if not eq or not name:
-            problems.append(f"--docker-env {name or entry!r} is not NAME=VALUE")
+            # Named by position only: without an ``=`` or a name, any of the
+            # entry could be the value.
+            problems.append(f"--docker-env #{position} is not NAME=VALUE")
         elif name not in passthrough:
             problems.append(f"--docker-env {name} is not on --docker-env-passthrough")
         elif name in values:

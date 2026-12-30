@@ -620,6 +620,8 @@ def test_install_units_renders_the_passthrough_list(tmp_path: Path) -> None:
         ("AGENT_UID", ("AGENT_UID=1000", "AGENT_GID=1001"), "AGENT_GID is not on"),
         ("AGENT_UID", ("AGENT_UID=1000", "AGENT_UID=1001"), "given twice"),
         ("AGENT_UID", ("AGENT_UID",), "is not NAME=VALUE"),
+        ("AGENT_UID", ("AGENT_UID=1", "SECRET"), "--docker-env #2 is not NAME=VALUE"),
+        ("AGENT_UID", ("AGENT_UID=1", "=SECRET"), "--docker-env #2 is not NAME=VALUE"),
         ("CACHE_HOST", ("CACHE_HOST=bob:SECRET@cache",), "holds '@'"),
         ("GIT_DIR", ("GIT_DIR=/tmp/x",), "owned by squadra, the loader"),
         ("FLEET_HOME", (), "owned by squadra, the loader"),
