@@ -3073,6 +3073,27 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
       exit depends on moves that duty onto the remote, and it must then refuse
       on `REMOTE_UNAVAILABLE` too. The clone (a fresh host) has no timeout: a
       first clone can be large; goss's own 120s bounds the gate.
+    - **PR #101 review round three (2026-12-30, `/code-review high`, Rich:
+      fix all seven).** (1) An unset `FLEET_APP_REPO_URL` on an existing
+      checkout is `SyncResult.URL_UNSET`: no fetch, claims refused, reap,
+      finalize and teardown still run, a dry run exits 3. An upgraded host whose
+      unit predates the URL no longer stops every duty; the gate still can't
+      pass without the fetch. No checkout, or `FLEET_HOME` unset, stays
+      `UNCONFIGURED` (exit 2). README's upgrade note: re-run activation. (2) A
+      timed-out fetch gets SIGTERM to its process group, SIGKILL after
+      `FETCH_TERM_GRACE_SECONDS` (10), so git removes its `.lock` files; a fetch
+      blocked by a stale lock names it in the reason. Never deleted
+      automatically: a claim's git may hold it. (3) `install-units
+      --docker-env-passthrough` renders `FLEET_DOCKER_ENV_PASSTHROUGH` into the
+      unit, checked at install; activation passes it from `fleet-host.env`. (4)
+      goss's dry run takes the installed unit's `Environment=` lines, not
+      `fleet-host.env`, so an adopted origin or the passthrough list is what
+      the gate checks. (5) `UnitContext.as_mapping` doubles each `%` and refuses
+      whitespace, quotes, backslashes and control characters (exit 2);
+      `rendered_fleet_home` and the clone URL read back unescaped. (6) A given
+      `--app-repo-url` with userinfo that could be a credential refuses, as an
+      adopted origin does. (7) `URL`/`URI` names are credential words for the
+      passthrough: `DATABASE_URL`, `FLEET_APP_REPO_URL` refuse.
 
 ## Session log
 
