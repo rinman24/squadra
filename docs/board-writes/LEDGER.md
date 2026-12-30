@@ -3108,6 +3108,23 @@ DB-D sense; ADR-0004 and ADR-0005 record the model and contract changes.
       PAT. A refused origin now says so, not "no origin". (3) `URL` and `PROXY`
       match anywhere in a passthrough name and `URI` as a suffix, so
       `FTP_PROXY`, `npm_config_https_proxy` and `REPOURL` refuse.
+    - **PR #101 review round five (2026-12-30, `/code-review high`, Rich:
+      fix all three).** (1) Round four's (1) rendered each value under its own
+      name, so the whole tick inherited it, and the tick-owned denylist missed
+      `XDG_CONFIG_HOME`, `AZURE_CONFIG_DIR`, `GH_CONFIG_DIR`, `SSL_CERT_FILE`,
+      `BASH_ENV` and more, which redirect the tick's own git, az and gh. The
+      unit now renders each value as `FLEET_DOCKER_VALUE_<NAME>`;
+      `ComposeSandbox` reads that first (`sandbox.passthrough_values`) and gives
+      docker the value under `NAME`. The tick-owned refusal stays, as defence
+      in depth for docker's client and compose's builds. (2) The trust-domain
+      check raised in `load_config`, so an upgraded fleet with split owners
+      exited 1 before `run_tick`: no reap, finalize or teardown. Loading now
+      carries it (`SquadraConfig.trust_domain_refusal`); it is a pure claim
+      precondition in `pure_claim_refusals`, so the dry run's exit 3 still
+      certifies it, and `squadra init --check` and `squadra board` refuse
+      outright (`require_one_trust_domain`). (3) A malformed `--docker-env`
+      entry is named by position (`--docker-env #2`), never by its text, which
+      may be the value.
 
 ## Session log
 
