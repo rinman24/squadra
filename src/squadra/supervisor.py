@@ -278,6 +278,24 @@ def _no_agent_credential() -> bool:
     return False
 
 
+# A refused ``FLEET_DOCKER_ENV_PASSTHROUGH`` refuses claims only (N58, Juval):
+# only ``up`` reads the compose file the list feeds, so the non-claim decisions
+# (reap, finalize, teardown) still run, with no passthrough at all.
+def _docker_env_refused(reason: str) -> str:
+    return (
+        f"FLEET_DOCKER_ENV_PASSTHROUGH refused ({reason}); docker calls get no "
+        "passthrough and no claim runs until the host's list is fixed"
+    )
+
+
+_DOCKER_ENV_SKIPPED_CLAIM: Final[str] = "FLEET_DOCKER_ENV_PASSTHROUGH refused — " + _SKIPPED_CLAIM
+
+
+def _no_docker_env_refusal() -> str | None:
+    """Report no passthrough refusal: the default when the host's list is valid."""
+    return None
+
+
 def _remote_auth_rejected_message(probe: RemoteAuthProbe) -> str:
     """Build the actionable one-line error for a failed remote preflight.
 
@@ -566,7 +584,10 @@ class TickSeams:
 
     ``agent_credential`` is the claim-only check that the agent's secrets hold a
     key; it is pure, and it defaults to "absent" so a ``TickSeams`` built without
-    it skips claims rather than widening them.
+    it skips claims rather than widening them. ``docker_env`` is the claim-only
+    check on the host's ``FLEET_DOCKER_ENV_PASSTHROUGH``: the reason it was
+    refused, or ``None``; pure, read once per tick. On a refusal the sandbox was
+    built with no passthrough, so the non-claim decisions still run.
 
     The **read** seams (``inspect`` / ``read_logs`` / ``read_manifest``,
     ``read_pending_exit`` and ``workspace.read_base``) gather facts and pass through unchanged under
@@ -583,6 +604,7 @@ class TickSeams:
     cleanup: CleanupAccess
     workspace: WorkspaceAccess
     agent_credential: Callable[[], bool] = field(default=_no_agent_credential)
+    docker_env: Callable[[], str | None] = field(default=_no_docker_env_refusal)
     remote_auth: Callable[[], RemoteAuthProbe] = field(default=_remote_auth_probe)
     auth_ok: Callable[[], bool] = field(default=_claude_auth_ok)
     write_context: Callable[..., object] = field(default=write_increment_context)
@@ -703,29 +725,42 @@ def run_tick(seams: TickSeams, config: SquadraConfig) -> int:
                 "file by hand"
             )
         held: tuple[int, ...] = _held_inflight(gathered.refused, config) + orphans
+        # Read and logged every tick, claim work or not: a bad host list is
+        # persistent, and should be visible before the next queued item.
+        docker_env_refusal: str | None = seams.docker_env()
+        if docker_env_refusal is not None:
+            _log(_docker_env_refused(docker_env_refusal))
         if _claim_work_pending(views, config, held):
-            # The agent-credential check and both probes guard the claim/launch path
-            # only (finalize + reap never claim and never touch this auth). The
-            # check is pure, so it runs first; then the remote probe, which
-            # short-circuits, so a dead credential never pays to spawn the claude probe.
-            if not seams.agent_credential():
-                _log(_NO_AGENT_CREDENTIAL)
-                _execute_non_claim(seams, config, views, held)
-                return 0
-            remote: RemoteAuthProbe = seams.remote_auth()
-            if not remote.ok:
-                _log(_remote_auth_rejected_message(remote))
-                _execute_non_claim(seams, config, views, held)
-                return 0
-            if not seams.auth_ok():
-                _log(
-                    "claude auth-unavailable — skipped the claim/launch decisions; "
-                    "running the non-claim decisions only, retrying next tick"
-                )
+            skipped: str | None = _claim_preflight_refusal(seams, docker_env_refusal)
+            if skipped is not None:
+                _log(skipped)
                 _execute_non_claim(seams, config, views, held)
                 return 0
         _execute(seams, config, views, held)
     return 0
+
+
+def _claim_preflight_refusal(seams: TickSeams, docker_env_refusal: str | None) -> str | None:
+    """Return why the claim/launch decisions are skipped this tick, or ``None``.
+
+    The two pure checks and both probes guard the claim/launch path only
+    (finalize + reap never claim and never touch this auth). The pure checks
+    run first; then the remote probe, which short-circuits, so a dead
+    credential never pays to spawn the claude probe.
+    """
+    if docker_env_refusal is not None:
+        return _DOCKER_ENV_SKIPPED_CLAIM
+    if not seams.agent_credential():
+        return _NO_AGENT_CREDENTIAL
+    remote: RemoteAuthProbe = seams.remote_auth()
+    if not remote.ok:
+        return _remote_auth_rejected_message(remote)
+    if not seams.auth_ok():
+        return (
+            "claude auth-unavailable — skipped the claim/launch decisions; "
+            "running the non-claim decisions only, retrying next tick"
+        )
+    return None
 
 
 def _held_inflight(refused: Sequence[RefusedIncrement], config: SquadraConfig) -> tuple[int, ...]:
@@ -1873,6 +1908,14 @@ def _dry_run_agent_credential(check: Callable[[], bool]) -> bool:
     return True
 
 
+def _dry_run_docker_env(check: Callable[[], str | None]) -> str | None:
+    """Run the pure check, say what a real tick would do, and let the plan go on."""
+    reason: str | None = check()
+    if reason is not None:
+        _log(f"[dry-run] a real tick would stop here: {_docker_env_refused(reason)}")
+    return None
+
+
 def _dry_run_auth_ok() -> bool:
     """Skip the auth preflight — a spawned ``claude -p`` probe is itself a side effect."""
     _log("[dry-run] WOULD run the claude auth preflight; assuming it passes")
@@ -1962,6 +2005,7 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
         workspace=DryRunWorkspace(seams.workspace),
         commits_present=_dry_run_commits_present,
         agent_credential=partial(_dry_run_agent_credential, seams.agent_credential),
+        docker_env=partial(_dry_run_docker_env, seams.docker_env),
         remote_auth=_dry_run_remote_auth,
         auth_ok=_dry_run_auth_ok,
         write_context=_dry_run_write_context,
@@ -1976,20 +2020,29 @@ def dry_run_seams(seams: TickSeams) -> TickSeams:
     )
 
 
+def _refusal_reason(reason: str | None) -> str | None:
+    return reason
+
+
 def build_seams(
     config: SquadraConfig,
     *,
     dry_run: bool = False,
     agent_env: Mapping[str, str] | None = None,
     docker_env_passthrough: Sequence[str] = (),
+    docker_env_refusal: str | None = None,
 ) -> TickSeams:
     """Build the production seams; with ``dry_run``, wrap them so nothing can mutate.
 
     ``agent_env`` is the agent's secrets (``secrets.agent_environ``), handed to
     the sandbox's ``up`` and to no other call (ADR-0002 §11).
     ``docker_env_passthrough`` is the host's extra non-secret names for every
-    docker call (``sandbox.docker_passthrough``).
+    docker call (``sandbox.docker_passthrough``); ``docker_env_refusal`` is why
+    the host's list was refused, if it was, in which case the passthrough must
+    be empty and the tick refuses claims.
     """
+    if docker_env_refusal is not None and docker_env_passthrough:
+        raise ValueError("a refused passthrough list must be passed as empty, never in part")
     remote: TargetRemote = TargetRemote(config.fleet_home)
     # One ComposeSandbox backs both: finalize's compose_down is the same
     # project-keyed teardown verb the exits use (N45).
@@ -2005,6 +2058,7 @@ def build_seams(
             config.fleet_home, credential=remote.credential, fleet_root=config.fleet_root
         ),
         agent_credential=partial(agent_credential_present, dict(agent_env or {})),
+        docker_env=partial(_refusal_reason, docker_env_refusal),
         remote_auth=remote.probe,
     )
     if not dry_run:
@@ -2044,14 +2098,25 @@ def main(argv: Sequence[str] | None = None, *, agent_env: Mapping[str, str] | No
         config: SquadraConfig = load_config(
             fleet_root=args.fleet_root, fleet_home=args.fleet_home, provider=args.provider
         )
-        passthrough: tuple[str, ...] = docker_passthrough()
-    except (ConfigError, DockerEnvConfigError) as exc:
+    except ConfigError as exc:
         print(f"supervisor: configuration invalid: {exc}", file=sys.stderr)
         return 1
+    # A bad passthrough list refuses claims only, not the tick (N58, Juval): no
+    # passthrough at all, never the names that passed, and run_tick refuses claims.
+    passthrough: tuple[str, ...] = ()
+    passthrough_refusal_reason: str | None = None
+    try:
+        passthrough = docker_passthrough()
+    except DockerEnvConfigError as exc:
+        passthrough_refusal_reason = str(exc)
     dry_run: bool = bool(args.dry_run) or FLEET_DRY_RUN
     agent_secrets: Mapping[str, str] = agent_environ_from_host() if agent_env is None else agent_env
     seams: TickSeams = build_seams(
-        config, dry_run=dry_run, agent_env=agent_secrets, docker_env_passthrough=passthrough
+        config,
+        dry_run=dry_run,
+        agent_env=agent_secrets,
+        docker_env_passthrough=passthrough,
+        docker_env_refusal=passthrough_refusal_reason,
     )
     try:
         seams.board.validate_config()

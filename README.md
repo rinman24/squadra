@@ -265,7 +265,7 @@ All addendum constants live in `squadra/constants.py` and are env-tunable
 | Max attempts | 3 | `FLEET_MAX_ATTEMPTS` |
 | Model | `claude-opus-4-8` | `FLEET_MODEL` |
 | Reasoning effort | `high` | `FLEET_EFFORT` |
-| Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; credential-looking, `COMPOSE_*` and `DOCKER_*` names refuse the tick; lives in `sandbox.py`) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
+| Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; a credential-looking, `COMPOSE_*`, `DOCKER_*` or allowlisted name refuses claims, and docker then gets no passthrough at all; lives in `sandbox.py`) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
 
 Upgrading from before SQ13a: docker calls no longer inherit the host's
 environment. If your compose file interpolates host variables (gswa-backend's
@@ -407,10 +407,15 @@ runs the reap pass only. Point `origin` (or `FLEET_APP_REPO_URL`) at a supported
 remote.
 
 Both HTTPS credentials reset inherited helpers first, so a keychain cannot answer
-in their place. A tick with claim work pending runs **three checks** first, in
+in their place. A tick with claim work pending runs **four checks** first, in
 order, and short-circuits on the first failure:
 
-0. **Agent credential** — the agent's secrets (what `compose up` hands the
+0. **Docker passthrough** — `FLEET_DOCKER_ENV_PASSTHROUGH` names no refused
+   variable. No process runs. On a refused list every docker call gets no
+   passthrough at all (never the names that passed), and the tick logs
+   `FLEET_DOCKER_ENV_PASSTHROUGH refused (…)` on **every** tick, claim work or
+   not, since a bad host list doesn't fix itself.
+1. **Agent credential** — the agent's secrets (what `compose up` hands the
    agent: Key Vault's key on `fleet-tick`, the supervisor's own
    `ANTHROPIC_API_KEY` on `squadra tick` and `squadra start`) must hold a
    non-empty `ANTHROPIC_API_KEY`. No process runs. The claude preflight below
@@ -421,19 +426,19 @@ order, and short-circuits on the first failure:
    and not a mounted `~/.claude`. On failure the tick logs `no agent credential
    (ANTHROPIC_API_KEY absent or empty in the agent's secrets; it is the only
    agent credential squadra supports)`.
-1. **Remote preflight** — `git ls-remote` against the target remote (the live
+2. **Remote preflight** — `git ls-remote` against the target remote (the live
    checkout's `origin`, else `FLEET_APP_REPO_URL`) with that remote's credential,
    non-interactively (`GIT_TERMINAL_PROMPT=0`) with a 30s timeout. The claim's
    fetch resolves the same remote and credential through the same
    `TargetRemote`, so the probe cannot pass while the claim's fetch authenticates
    another way. A rejected/expired/wrong-scope credential, a remote with no
    credential, an unreachable remote, a timeout, or no `git` all read as a failure.
-2. **claude preflight** — a throwaway
+3. **claude preflight** — a throwaway
    `claude -p 'reply READY' --dangerously-skip-permissions --model "$FLEET_MODEL"`
    probe with a 120s hard timeout, passing only on exit 0 plus `READY` in stdout
    (dead auth, a transient API outage, and an unavailable model read identically).
 
-On any failed check the tick **degrades to the reap pass only** — every
+On any failed check the tick **degrades to the reap pass only** and exits 0 — every
 claim/launch decision is dropped (no increment is claimed, no `To Do → Doing`, no
 `fleet:claimed`), while in-flight finalize and reap still proceed — and retries
 next tick. The remote failure logs one actionable line naming the credential it
@@ -443,8 +448,14 @@ secrets & PAT rotation*); for github.com over HTTPS, `gh auth status` and
 `GH_TOKEN`/`gh auth login`; for SSH, the host's ssh key; for any other remote,
 that it has no credential. The remote probe runs first, so a dead credential
 never pays to spawn `claude`. Idle, saturated, and finalize-only ticks run none
-of the checks. A `--dry-run` tick assumes all three pass, and says so when the
-agent credential is missing.
+of the checks except the passthrough's log line. A `--dry-run` tick assumes all
+four pass, and says so when the passthrough is refused or the agent credential
+is missing.
+
+The tick's exit status: **1** means it did not run its non-claim duties (a
+config it can't load, a fleet-stamp refusal, an invalid board, or a board or
+status-file failure that stopped it); **0** means it
+did, whether or not claims were refused.
 
 **Finalize** retires increments that are truly done: Issue `Done` *and* a completed
 PR for the increment branch. For each, it runs the consuming repo's

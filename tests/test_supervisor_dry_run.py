@@ -241,6 +241,7 @@ def test_main_engages_dry_run_from_the_flag_and_the_env(
         dry_run: bool = False,
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
+        docker_env_refusal: str | None = None,
     ) -> TickSeams:
         seen.append(dry_run)
         raise SystemExit(0)  # never reach the real tick
@@ -275,6 +276,7 @@ def test_main_hands_the_sandbox_only_the_agents_secrets(
         dry_run: bool = False,
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
+        docker_env_refusal: str | None = None,
     ) -> TickSeams:
         seen.append(agent_env)
         raise SystemExit(0)
@@ -330,6 +332,7 @@ def test_main_hands_build_seams_the_hosts_docker_passthrough(
         dry_run: bool = False,
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
+        docker_env_refusal: str | None = None,
     ) -> TickSeams:
         seen.append(docker_env_passthrough)
         raise SystemExit(0)
@@ -345,12 +348,13 @@ def test_main_hands_build_seams_the_hosts_docker_passthrough(
     assert seen == [("AGENT_UID", "AGENT_GID")]
 
 
-def test_main_refuses_a_passthrough_that_names_a_credential(
+def test_main_degrades_a_passthrough_that_names_a_credential(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    built: list[bool] = []
+    # N58 (Juval): a bad list refuses claims, not the tick. build_seams gets no
+    # passthrough at all (never the names that passed) and the refusal's reason.
+    built: list[tuple[Sequence[str], str | None]] = []
 
     def _spy_build_seams(
         config: SquadraConfig,
@@ -358,8 +362,9 @@ def test_main_refuses_a_passthrough_that_names_a_credential(
         dry_run: bool = False,
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
+        docker_env_refusal: str | None = None,
     ) -> TickSeams:
-        built.append(dry_run)
+        built.append((docker_env_passthrough, docker_env_refusal))
         raise SystemExit(0)
 
     monkeypatch.setattr(supervisor, "build_seams", _spy_build_seams)
@@ -368,12 +373,22 @@ def test_main_refuses_a_passthrough_that_names_a_credential(
         '[fleet]\nname = "test-fleet"\n[board]\nclaim_scope = "whole-board"\n'
     )
     argv: list[str] = ["--fleet-root", str(tmp_path), "--fleet-home", str(tmp_path)]
-    assert supervisor.main(argv) == 1
-    assert built == []
-    err: str = capsys.readouterr().err
-    assert "configuration invalid" in err
-    assert "GH_TOKEN" in err
-    assert "Traceback" not in err
+    with pytest.raises(SystemExit):
+        supervisor.main(argv)
+    assert len(built) == 1
+    passthrough, refusal = built[0]
+    assert passthrough == ()
+    assert refusal is not None
+    assert "GH_TOKEN" in refusal
+
+
+def test_build_seams_refuses_a_partial_passthrough_with_a_refusal(
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    with pytest.raises(ValueError, match="never in part"):
+        supervisor.build_seams(
+            make_config(), docker_env_passthrough=("AGENT_UID",), docker_env_refusal="bad"
+        )
 
 
 def test_main_fails_closed_without_a_declared_claim_scope(
@@ -390,6 +405,7 @@ def test_main_fails_closed_without_a_declared_claim_scope(
         dry_run: bool = False,
         agent_env: Mapping[str, str] | None = None,
         docker_env_passthrough: Sequence[str] = (),
+        docker_env_refusal: str | None = None,
     ) -> TickSeams:
         built.append(dry_run)
         raise SystemExit(0)

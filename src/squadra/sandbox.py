@@ -297,8 +297,9 @@ def passthrough_refusal(name: str) -> str | None:
 def docker_passthrough(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
     """Read ``FLEET_DOCKER_ENV_PASSTHROUGH``: the extra names docker calls may inherit.
 
-    Raises :class:`DockerEnvConfigError` naming every refused name, so a fleet
-    with a bad list refuses to tick rather than pass part of it.
+    Raises :class:`DockerEnvConfigError` naming every refused name, never a
+    part of the list. The supervisor then passes no names at all and refuses
+    claims; the non-claim decisions still run (N58).
     """
     env: Mapping[str, str] = os.environ if environ is None else environ
     raw: str = env.get(DOCKER_ENV_PASSTHROUGH_ENV, "")
