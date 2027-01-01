@@ -108,8 +108,21 @@ the code cites them (e.g. `§5`, `§11`, `decision 2`).
     bootstraps Docker + the venv + the units. The VM **managed identity → IMDS → Key
     Vault** `get` reads the PAT + `ANTHROPIC_API_KEY`: the supervisor holds the PAT
     in its own process env (for `BoardAccess`); the compose `agent` env carries
-    **only `ANTHROPIC_API_KEY`** (`squadra.secrets.agent_environ` is the enforced
-    projection; the PAT-exclusion is contract-tested). Secrets are fetched per tick
+    **only `ANTHROPIC_API_KEY`**. `squadra.secrets.agent_environ` is the enforced
+    projection: `fleet-tick` injects it into `ComposeSandbox`, which adds it to
+    `compose up`'s environment and to no other docker call. Every docker call
+    otherwise gets only an allowlist of the host's environment (what the docker
+    client needs), so a consumer's compose file can't interpolate the PAT or any
+    other host credential (SQ13a, N58; it closes N38). Proxy URLs pass without
+    their userinfo, `SSH_AUTH_SOCK` only to an `ssh://` `DOCKER_HOST`, and a host
+    adds non-secret names through `FLEET_DOCKER_ENV_PASSTHROUGH` (an environment
+    variable, not `squadra.toml`, which agents write). A tick without Key Vault
+    (`squadra tick`, the tmux ticker) projects the key from the host's
+    environment the same way. `ANTHROPIC_API_KEY` is the only agent credential
+    squadra supports; another form (an OAuth token) would come in through this
+    projection, never through docker's environment, and a mounted credentials
+    file is out of scope, since squadra can't check what it doesn't deliver
+    (N58, PR #101 review round two). The PAT-exclusion is contract-tested. Secrets are fetched per tick
     into the process env and **never written to disk** (no `EnvironmentFile`). This
     retires `fleet-autostart.sh` / `fleet-cron.example` / the boot-time tmux ticker
     in favor of systemd. `squadra install-units` renders the packaged unit

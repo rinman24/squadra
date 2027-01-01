@@ -198,6 +198,30 @@ class SquadraConfig:
         """The fleet tag vocabulary under this config's prefix."""
         return Tags(self.tag_prefix)
 
+    def trust_domain_refusal(self) -> str | None:
+        """Why this fleet's repository and board are in different trust domains, or ``None``.
+
+        Loading does not refuse it: an upgraded fleet already in that state must
+        still reap, finalize and tear down its in-flight work. The supervisor
+        refuses claims on it (``pure_claim_refusals``); the operator commands
+        (``squadra init --check``, ``squadra board``) refuse outright with
+        :func:`require_one_trust_domain`.
+        """
+        if self.github is None:
+            return None
+        refusal: str | None = trust_domain_refusal(
+            self.github.repository_owner, self.github.project_owner
+        )
+        return None if refusal is None else f"[board.github]: {refusal}"
+
+
+def require_one_trust_domain(config: SquadraConfig) -> SquadraConfig:
+    """Return ``config``, or raise :class:`ConfigError` when its repository and board differ in owner."""
+    refusal: str | None = config.trust_domain_refusal()
+    if refusal is not None:
+        raise ConfigError(refusal)
+    return config
+
 
 def load_config(
     *,
@@ -542,10 +566,42 @@ def _resolve_github(board: Mapping[str, object], provider: str) -> GitHubBoardCo
         raise ConfigError(
             f"[board.github].project_number must be a positive integer, got {number!r}"
         )
+    project_owner: str = _required_str(table, "project_owner")
+    # A different owner is not refused here but where it matters (claims, and the
+    # operator commands): SquadraConfig.trust_domain_refusal.
     return GitHubBoardConfig(
         repository=repository,
-        project_owner=_required_str(table, "project_owner"),
+        project_owner=project_owner,
         project_number=number,
+    )
+
+
+def same_trust_domain(repository_owner: str, project_owner: str) -> bool:
+    """Whether a repository and a board belong to one trust domain: one owner, case-folded.
+
+    GitHub owner names are case-insensitive, so ``Acme`` and ``acme`` are one
+    owner. A fleet serves one trust domain (ADR-0007), so its repository and its
+    board must share an owner (SQ13 (e), claude-skills T2-D13 (1)).
+
+    The remote the fleet pushes to is held to the same owner one step on: the
+    GitHub adapter's ``validate_config()`` refuses any tick whose ``FLEET_HOME``
+    ``origin`` is not ``[board.github].repository`` (N34), and refuses no
+    ``origin`` at all, so ``FLEET_APP_REPO_URL`` never stands in for it. This
+    check needs no git, so it runs at load; that one needs the checkout, so it
+    runs each tick. Neither stops a tick: this one refuses claims
+    (:meth:`SquadraConfig.trust_domain_refusal`), so in-flight work still drains.
+    """
+    return repository_owner.casefold() == project_owner.casefold()
+
+
+def trust_domain_refusal(repository_owner: str, project_owner: str) -> str | None:
+    """Why a repository and a board are in different trust domains, or ``None``."""
+    if same_trust_domain(repository_owner, project_owner):
+        return None
+    return (
+        f"the repository's owner {repository_owner!r} and project_owner {project_owner!r} "
+        "differ; a fleet serves one trust domain, so its repository and its board "
+        "must have the same owner"
     )
 
 

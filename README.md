@@ -94,7 +94,7 @@ built-in defaults  <  squadra.toml  <  FLEET_* env  <  CLI flag
 | `[board].tag_prefix` | `<[fleet].name>:` | Configurable namespace for the fleet's tags; detection is prefix-based (`startswith`). The five suffixes are fixed (see [Tag vocabulary](#tag-vocabulary)). Set it explicitly (or `FLEET_TAG_PREFIX`) to keep a prefix that differs from the name. |
 | `[board].claim_scope` | — | **REQUIRED, no default, no env override.** `"parents"` (claim only increments under `parent_scope_ids`) or `"whole-board"` (claim every queued increment). Loading fails until it is declared; see [Scoping](#scoping). |
 | `[board].parent_scope_ids` | `[]` | The parent work-item ids `"parents"` claims under. Must be non-empty for `"parents"` and empty for `"whole-board"`. |
-| `[board.github].repository` / `.project_owner` / `.project_number` | — | **REQUIRED for `github`**, ignored otherwise: the `owner/name` repository whose issues are the board's items, and the owner and number of the Projects v2 board holding their `Status`. Auth is `gh`'s own. A missing key fails loading, naming it. |
+| `[board.github].repository` / `.project_owner` / `.project_number` | — | **REQUIRED for `github`**, ignored otherwise: the `owner/name` repository whose issues are the board's items, and the owner and number of the Projects v2 board holding their `Status`. Auth is `gh`'s own. A missing key fails loading, naming it. A `project_owner` other than the repository's owner (case-insensitive) is a different trust domain: `squadra init --check` and `squadra board` refuse it, and the tick refuses claims but still reaps, finalizes and tears down what is in flight. |
 | `[board.states].queued` / `.active` / `.done` / `.withdrawn` | — | Lists of the board's *native* state names mapped onto the neutral `Lifecycle` buckets (many-native→one-neutral allowed; a native name in two buckets is refused). **REQUIRED** unless the provider is ADO-Basic, which defaults to `["To Do"]` / `["Doing"]` / `["Done"]`. GitHub/GitLab statuses are user-defined, so they must be declared. On GitHub a native state is computed: `closed:completed` / `closed:not_planned` / `closed:duplicate` / `closed:` once the issue is closed (closure wins over Status), else the project Status option name; `squadra init --provider github` scaffolds the default map and [ADR-0006](docs/adr/adr-0006-github-native-state.md) gives the rules. `withdrawn` is optional (ADO-Basic has no such state). Every state on the board must be mapped: an unmapped state fails `validate_config`, it is never defaulted to a bucket. |
 | `[pipeline].branch_template` | `feat/increment-{id}-{slug}` | Increment branch naming. squadra owns the `-a{attempt}` retry suffix (fixed rule, not templated). |
 | `[pipeline].workspace_dir` | `<FLEET_HOME>.workspaces`, beside `FLEET_HOME`'s resolved path (a symlinked `FLEET_HOME` puts them beside its target) | Where each Attempt's workspace is made (created on first use). Absolute. Must not overlap `FLEET_HOME` or `fleet_root`. No env or flag layer. A toml that still sets the retired `worktree_dir` is refused: delete that line. |
@@ -265,6 +265,21 @@ All addendum constants live in `squadra/constants.py` and are env-tunable
 | Max attempts | 3 | `FLEET_MAX_ATTEMPTS` |
 | Model | `claude-opus-4-8` | `FLEET_MODEL` |
 | Reasoning effort | `high` | `FLEET_EFFORT` |
+| Extra host variables every docker call inherits, comma-separated (non-secret only: a compose file's `AGENT_UID`, a credential helper's `DBUS_SESSION_BUS_ADDRESS`; a credential-looking name, a name holding `URL` or `PROXY` or ending in `URI` (its userinfo can carry a password), or a `COMPOSE_*`, `DOCKER_*` or allowlisted name refuses claims, and docker then gets no passthrough at all; lives in `sandbox.py`. On the fleet host, set it with `install-units --docker-env-passthrough` and give each name its value with `--docker-env NAME=VALUE`: the unit is the tick's only environment, so both are rendered into it, each value as `FLEET_DOCKER_VALUE_<NAME>` so it reaches docker's calls and never the tick's own git, az or gh, and a name with no value refuses the install) | none | `FLEET_DOCKER_ENV_PASSTHROUGH` |
+
+Upgrading from before SQ13a: docker calls no longer inherit the host's
+environment. If your compose file interpolates host variables (gswa-backend's
+`AGENT_UID`, `AGENT_GID`, `CLAUDE_VERSION`), list them in
+`FLEET_DOCKER_ENV_PASSTHROUGH`. On the fleet host, set
+`FLEET_DOCKER_ENV_PASSTHROUGH` in `fleet-host.env` together with a line giving
+each name its value (`AGENT_UID=1000`), then re-run `fleet-host-activate.sh`. It
+passes the list to `install-units --docker-env-passthrough` and each value as
+`--docker-env NAME=VALUE`, and the unit carries both: a systemd unit's
+environment holds nothing else, so a name without a value would never reach
+docker. Each value is carried as `FLEET_DOCKER_VALUE_<NAME>`, which only docker's
+calls read (under `NAME`), so a name like `XDG_CONFIG_HOME` never redirects the
+tick's own git, az or gh. Elsewhere a `${AGENT_UID:-1000}` without its variable falls back to its
+default without an error.
 
 The compute tier (`FLEET_MODEL` / `FLEET_EFFORT`) is pinned in `constants.py` and
 applied as explicit `claude --model … --effort …` flags to **every** model-backed
@@ -400,22 +415,41 @@ runs the reap pass only. Point `origin` (or `FLEET_APP_REPO_URL`) at a supported
 remote.
 
 Both HTTPS credentials reset inherited helpers first, so a keychain cannot answer
-in their place. A tick with claim work pending runs **two preflights** first, in
-order, and short-circuits on the first failure:
+in their place. A tick with claim work pending runs **four checks** first, in
+order, and short-circuits on the first failure. Checks 0 and 1 are the *pure*
+claim preconditions: they read only the process's own configuration and
+environment, run no process, and live in one list
+(`supervisor.pure_claim_refusals`). The tick logs each one that fails on
+**every** tick, claim work or not, as `claim precondition refused: …`, since
+the host doesn't fix itself. Checks 2 and 3 are *probes*: each runs a process.
 
-1. **Remote preflight** — `git ls-remote` against the target remote (the live
+0. **Docker passthrough** — `FLEET_DOCKER_ENV_PASSTHROUGH` names no refused
+   variable. On a refused list every docker call gets no passthrough at all
+   (never the names that passed).
+1. **Agent credential** — the agent's secrets (what `compose up` hands the
+   agent: Key Vault's key on `fleet-tick`, the supervisor's own
+   `ANTHROPIC_API_KEY` on `squadra tick` and `squadra start`) must hold a
+   non-empty `ANTHROPIC_API_KEY`. The claude preflight below
+   can't stand in for it: it runs on the host, where a stored `claude` login
+   passes without the key the agent's container needs. `ANTHROPIC_API_KEY` is
+   the only agent credential squadra supports: not `CLAUDE_CODE_OAUTH_TOKEN`
+   (docker never inherits it, and `FLEET_DOCKER_ENV_PASSTHROUGH` refuses it)
+   and not a mounted `~/.claude`. On failure the reason is `no agent credential
+   (ANTHROPIC_API_KEY absent or empty in the agent's secrets; it is the only
+   agent credential squadra supports)`.
+2. **Remote preflight** — `git ls-remote` against the target remote (the live
    checkout's `origin`, else `FLEET_APP_REPO_URL`) with that remote's credential,
    non-interactively (`GIT_TERMINAL_PROMPT=0`) with a 30s timeout. The claim's
    fetch resolves the same remote and credential through the same
    `TargetRemote`, so the probe cannot pass while the claim's fetch authenticates
    another way. A rejected/expired/wrong-scope credential, a remote with no
    credential, an unreachable remote, a timeout, or no `git` all read as a failure.
-2. **claude preflight** — a throwaway
+3. **claude preflight** — a throwaway
    `claude -p 'reply READY' --dangerously-skip-permissions --model "$FLEET_MODEL"`
    probe with a 120s hard timeout, passing only on exit 0 plus `READY` in stdout
    (dead auth, a transient API outage, and an unavailable model read identically).
 
-On either failed probe the tick **degrades to the reap pass only** — every
+On any failed check the tick **degrades to the reap pass only** and exits 0 — every
 claim/launch decision is dropped (no increment is claimed, no `To Do → Doing`, no
 `fleet:claimed`), while in-flight finalize and reap still proceed — and retries
 next tick. The remote failure logs one actionable line naming the credential it
@@ -424,8 +458,46 @@ runbook (the consuming repo's `docs/contributing/afk-fleet.md` → *Key Vault
 secrets & PAT rotation*); for github.com over HTTPS, `gh auth status` and
 `GH_TOKEN`/`gh auth login`; for SSH, the host's ssh key; for any other remote,
 that it has no credential. The remote probe runs first, so a dead credential
-never pays to spawn `claude`. Idle, saturated, and finalize-only ticks never pay
-for either probe.
+never pays to spawn `claude`. Idle, saturated, and finalize-only ticks run
+neither probe. A `--dry-run` tick assumes all four pass so the plan shows what
+would be claimed, then checks the pure preconditions itself (below).
+
+The tick's exit status: **1** means it did not run its non-claim duties (a
+config it can't load, a fleet-stamp refusal, an invalid board, or a board or
+status-file failure that stopped it); **0** means it did, whether or not claims
+were refused. Under `--dry-run` only, **3** means the tick planned but a pure
+claim precondition would refuse every claim, whatever the board holds; each
+failing one is logged as `[dry-run] claims would be refused: …`. The probes are
+not certified by a dry run. Its one reader is goss's install gate, so exit 0
+there certifies the host, not the board.
+
+On the fleet host, `squadra fleet-tick` syncs `FLEET_HOME` before the tick,
+and that sync's `git fetch origin` is what certifies the remote: the same
+remote and credential (`TargetRemote`) the claim's probe and fetch use, run
+non-interactively with a 120s timeout. Nothing certifies write access; the
+probe is read-only too. The sync's outcomes:
+
+| Outcome | `fleet-tick` |
+|---|---|
+| synced | ticks |
+| `FLEET_HOME` unset, or `FLEET_APP_REPO_URL` unset with no checkout | exits **2**, no tick: a fleet host always syncs |
+| `FLEET_APP_REPO_URL` unset, but a checkout exists | nothing is fetched; ticks with claims refused (`FLEET_APP_REPO_URL not set …`, logged every tick); reap, finalize and teardown still run. A dry run exits **3** |
+| no checkout and the clone failed, or the fetch succeeded but `reset --hard` failed | exits **1**, no tick |
+| the remote unavailable: no credential, or the fetch failed or timed out | ticks with claims refused (`FLEET_HOME's remote is unavailable (…)`, logged every tick); reap, finalize and teardown need no remote and still run. A dry run exits **3** |
+
+If the host-side push is ever wired, this changes: a duty that pushes needs
+the remote too.
+
+A fetch that hits its timeout gets SIGTERM, then SIGKILL 10s later, so git can
+remove its `.lock` files. A fetch blocked by a stale lock names the lock in the
+reason; remove it by hand once no git process is running in `FLEET_HOME`.
+
+Upgrading a fleet host from before N58: a unit rendered with an empty
+`FLEET_APP_REPO_URL` now refuses every claim. Re-run `fleet-host-activate.sh`
+(or `install-units`), which fills the URL in from `fleet-host.env` or the
+checkout's origin, then `systemctl daemon-reload`. `install-units` refuses a
+clone URL with userinfo that could be a credential, and doubles each `%` so
+systemd reads a percent-encoded URL back unchanged.
 
 **Finalize** retires increments that are truly done: Issue `Done` *and* a completed
 PR for the increment branch. For each, it runs the consuming repo's
@@ -651,8 +723,11 @@ Nothing starts the fleet automatically, and nothing loads until
   oneshot `squadra-<name>.service` running `squadra fleet-tick`, which fetches the PAT +
   `ANTHROPIC_API_KEY` from Key Vault via the VM managed identity, syncs the app
   repo, and runs one tick. Render + install the units with `squadra install-units
-  --key-vault <kv> --fleet-name <name> --fleet-home <checkout> [...]`; this does **not** enable the
-  timer. Provisioning, the on-host acceptance (`goss`), and activation
+  --key-vault <kv> --fleet-name <name> --fleet-home <checkout> [--app-repo-url <remote>]`;
+  this does **not** enable the timer. Without `--app-repo-url` the units take the
+  fleet home's `origin`, unless it carries userinfo that could be a credential
+  (any password, or a user on an HTTP(S) remote); with neither, it refuses
+  (exit 2), since `fleet-tick` would refuse every tick. Provisioning, the on-host acceptance (`goss`), and activation
   (`systemctl enable --now squadra-<name>.timer`) live in
   [`docs/fleet-host/`](docs/fleet-host/SMOKE.md).
 - **Local / dev on demand: tmux.** `squadra {start|stop|status|log}` drives a

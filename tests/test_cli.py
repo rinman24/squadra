@@ -7,7 +7,7 @@ mid-migration state demands: importing :mod:`squadra.cli` must NOT import
 ``squadra.supervisor`` (the tick handler imports it lazily).
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 import subprocess
 import sys
@@ -272,7 +272,12 @@ def test_tick_delegates_to_supervisor_lazily(monkeypatch: pytest.MonkeyPatch) ->
     # swapping sys.modules — this also proves no real tick (and no az call) runs.
     recorded: list[list[str]] = []
 
-    def _fake_main(argv: Sequence[str] | None = None) -> int:
+    def _fake_main(
+        argv: Sequence[str] | None = None,
+        *,
+        agent_env: Mapping[str, str] | None = None,
+        remote_refusal: str | None = None,
+    ) -> int:
         recorded.append(list(argv or []))
         return 0
 
@@ -303,14 +308,22 @@ def test_fleet_tick_bootstraps_secrets_then_ticks(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(secrets_module, "load_fleet_secrets", _load)
     monkeypatch.setattr(secrets_module, "apply_supervisor_environ", _apply)
 
-    def _sync(*, mutate: bool = True) -> bool:
+    def _sync(*, mutate: bool = True) -> repo_module.SyncOutcome:
         sync_mutate.append(mutate)
-        return True
+        return repo_module.SyncOutcome(repo_module.SyncResult.SYNCED)
 
     monkeypatch.setattr(repo_module, "ensure_app_repo_from_env", _sync)
 
-    def _fake_main(argv: Sequence[str] | None = None) -> int:
+    agent_envs: list[Mapping[str, str] | None] = []
+
+    def _fake_main(
+        argv: Sequence[str] | None = None,
+        *,
+        agent_env: Mapping[str, str] | None = None,
+        remote_refusal: str | None = None,
+    ) -> int:
         recorded.append(list(argv or []))
+        agent_envs.append(agent_env)
         return 0
 
     monkeypatch.setattr(real_supervisor, "main", _fake_main)
@@ -320,6 +333,8 @@ def test_fleet_tick_bootstraps_secrets_then_ticks(monkeypatch: pytest.MonkeyPatc
     assert applied == [fleet_secrets]
     assert sync_mutate == [False]  # --dry-run => no reset --hard
     assert recorded == [["--dry-run"]]
+    # the sandbox gets agent_environ's projection of the fetch: no PAT (ADR-0002 §11)
+    assert agent_envs == [{"ANTHROPIC_API_KEY": "k"}]
 
 
 def test_fleet_tick_requires_key_vault(
@@ -454,3 +469,221 @@ def _table(parsed: dict[str, object], name: str) -> dict[str, object]:
     value: object = parsed[name]
     assert isinstance(value, dict)
     return cast("dict[str, object]", value)
+
+
+def _install(tmp_path: Path, home: Path, *extra: str) -> int:
+    dest: Path = tmp_path / "systemd"
+    dest.mkdir(exist_ok=True)
+    return cli.main(
+        [
+            "install-units",
+            "--key-vault",
+            "the-vault",
+            "--fleet-name",
+            "app",
+            "--fleet-home",
+            str(home),
+            "--venv-bin",
+            "/opt/squadra/venv/bin",
+            "--dest",
+            str(dest),
+            *extra,
+        ]
+    )
+
+
+def _clone_with_origin(home: Path, origin: str) -> None:
+    subprocess.run(["git", "init", "-q", str(home)], check=True)
+    subprocess.run(["git", "-C", str(home), "remote", "add", "origin", origin], check=True)
+
+
+def test_install_units_refuses_without_a_url_or_an_origin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # N58: fleet-tick refuses a unit with no FLEET_APP_REPO_URL, so install does too.
+    assert _install(tmp_path, tmp_path / "home") == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    assert "--app-repo-url" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://github.com/acme/widgets.git",
+        "git@github.com:acme/widgets.git",
+        "ssh://git@ssh.dev.azure.com/v3/your-org/example-project/app-backend",
+        "https://your-org@dev.azure.com/your-org/example-project/_git/app-backend",
+        "https://your-org@your-org.visualstudio.com/example-project/_git/app-backend",
+    ],
+)
+def test_install_units_adopts_the_fleet_homes_origin(tmp_path: Path, origin: str) -> None:
+    home: Path = tmp_path / "home"
+    _clone_with_origin(home, origin)
+    assert _install(tmp_path, home) == 0
+    service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
+    assert f"Environment=FLEET_APP_REPO_URL={origin}" in service
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://x-access-token:SECRET@github.com/acme/widgets.git",
+        "https://SECRETPAT@dev.azure.com/your-org/example-project/_git/app-backend",
+    ],
+)
+def test_install_units_never_writes_an_origins_credential(
+    tmp_path: Path, origin: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home: Path = tmp_path / "home"
+    _clone_with_origin(home, origin)
+    assert _install(tmp_path, home) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    err: str = capsys.readouterr().err
+    assert "SECRET" not in err
+    # The refusal names the origin it refused, never "no origin".
+    assert "origin has userinfo" in err
+
+
+def test_install_units_accepts_an_ado_org_named_url(tmp_path: Path) -> None:
+    given: str = "https://myorg@dev.azure.com/myorg/proj/_git/app"
+    assert _install(tmp_path, tmp_path / "home", "--app-repo-url", given) == 0
+    service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
+    assert f"Environment=FLEET_APP_REPO_URL={given}" in service
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        # A user that is not the path's organization, or not on Azure DevOps.
+        "https://otherorg@dev.azure.com/myorg/proj/_git/app",
+        "https://myorg@myorg.example.com/myorg/proj/_git/app",
+        "https://myorg@evil.visualstudio.com/proj/_git/app",
+        "https://myorg:SECRET@dev.azure.com/myorg/proj/_git/app",
+    ],
+)
+def test_install_units_refuses_any_other_https_user(tmp_path: Path, given: str) -> None:
+    assert _install(tmp_path, tmp_path / "home", "--app-repo-url", given) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+
+
+def test_install_units_prefers_the_given_url(tmp_path: Path) -> None:
+    home: Path = tmp_path / "home"
+    _clone_with_origin(home, "https://github.com/acme/widgets.git")
+    given: str = "https://github.com/acme/other.git"
+    assert _install(tmp_path, home, "--app-repo-url", given) == 0
+    service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
+    assert f"Environment=FLEET_APP_REPO_URL={given}" in service
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        "https://x-access-token:SECRET@github.com/acme/widgets.git",
+        "https://SECRETPAT@dev.azure.com/your-org/example-project/_git/app-backend",
+    ],
+)
+def test_install_units_never_writes_a_given_urls_credential(
+    tmp_path: Path, given: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _install(tmp_path, tmp_path / "home", "--app-repo-url", given) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    assert "SECRET" not in capsys.readouterr().err
+
+
+def test_install_units_renders_the_passthrough_list(tmp_path: Path) -> None:
+    given: str = "https://github.com/acme/widgets.git"
+    extra: tuple[str, ...] = (
+        "--app-repo-url",
+        given,
+        "--docker-env-passthrough",
+        "AGENT_UID, AGENT_GID",
+        "--docker-env",
+        "AGENT_GID=1001",
+        "--docker-env",
+        "AGENT_UID=1000",
+    )
+    assert _install(tmp_path, tmp_path / "home", *extra) == 0
+    service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
+    assert "Environment=FLEET_DOCKER_ENV_PASSTHROUGH=AGENT_UID,AGENT_GID" in service
+    # The unit is the tick's only environment: each name's value rides in it too,
+    # under a prefix the tick never reads, so only docker's calls get it.
+    assert (
+        "Environment=FLEET_DOCKER_VALUE_AGENT_UID=1000\n"
+        "Environment=FLEET_DOCKER_VALUE_AGENT_GID=1001\n"
+    ) in service
+
+
+@pytest.mark.parametrize(
+    ("passthrough", "docker_env", "named"),
+    [
+        ("AGENT_UID,AGENT_GID", ("AGENT_UID=1000",), "no --docker-env value for AGENT_GID"),
+        ("AGENT_UID", ("AGENT_UID=1000", "AGENT_GID=1001"), "AGENT_GID is not on"),
+        ("AGENT_UID", ("AGENT_UID=1000", "AGENT_UID=1001"), "given twice"),
+        ("AGENT_UID", ("AGENT_UID",), "is not NAME=VALUE"),
+        ("AGENT_UID", ("AGENT_UID=1", "SECRET"), "--docker-env #2 is not NAME=VALUE"),
+        ("AGENT_UID", ("AGENT_UID=1", "=SECRET"), "--docker-env #2 is not NAME=VALUE"),
+        ("CACHE_HOST", ("CACHE_HOST=bob:SECRET@cache",), "holds '@'"),
+        ("GIT_DIR", ("GIT_DIR=/tmp/x",), "owned by squadra, the loader"),
+        ("FLEET_HOME", (), "owned by squadra, the loader"),
+        ("LD_PRELOAD", ("LD_PRELOAD=/tmp/x.so",), "owned by squadra, the loader"),
+        ("USER", ("USER=root",), "or systemd"),
+    ],
+)
+def test_install_units_refuses_a_passthrough_without_a_fit_value(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    passthrough: str,
+    docker_env: tuple[str, ...],
+    named: str,
+) -> None:
+    extra: list[str] = [
+        "--app-repo-url",
+        "https://github.com/acme/widgets.git",
+        "--docker-env-passthrough",
+        passthrough,
+    ]
+    for entry in docker_env:
+        extra += ["--docker-env", entry]
+    assert _install(tmp_path, tmp_path / "home", *extra) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    err: str = capsys.readouterr().err
+    assert named in err
+    assert "SECRET" not in err
+
+
+def test_install_units_refuses_a_value_a_unit_cant_carry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    extra: tuple[str, ...] = (
+        "--app-repo-url",
+        "https://github.com/acme/widgets.git",
+        "--docker-env-passthrough",
+        "CLAUDE_VERSION",
+        "--docker-env",
+        "CLAUDE_VERSION=1 2",
+    )
+    assert _install(tmp_path, tmp_path / "home", *extra) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    assert "CLAUDE_VERSION" in capsys.readouterr().err
+
+
+def test_install_units_refuses_a_refused_passthrough_list(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    given: str = "https://github.com/acme/widgets.git"
+    extra: tuple[str, ...] = (
+        "--app-repo-url",
+        given,
+        "--docker-env-passthrough",
+        "AGENT_UID,GH_TOKEN",
+    )
+    assert _install(tmp_path, tmp_path / "home", *extra) == 2
+    assert not (tmp_path / "systemd" / "squadra-app.service").exists()
+    assert "GH_TOKEN" in capsys.readouterr().err
+
+
+def test_install_units_escapes_a_percent_encoded_url(tmp_path: Path) -> None:
+    given: str = "https://dev.azure.com/your-org/My%20Project/_git/app-backend"
+    assert _install(tmp_path, tmp_path / "home", "--app-repo-url", given) == 0
+    service: str = (tmp_path / "systemd" / "squadra-app.service").read_text(encoding="utf-8")
+    assert "Environment=FLEET_APP_REPO_URL=https://dev.azure.com/your-org/My%%20Project/" in service

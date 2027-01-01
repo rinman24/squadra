@@ -7,14 +7,19 @@ runtime enablement, and an installer that writes both files without touching
 systemd.
 """
 
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from squadra.units import (
     UNIT_TEMPLATES,
     UnitContext,
+    UnitValueError,
     install_units,
     render_unit,
     render_units,
+    rendered_fleet_home,
 )
 
 
@@ -102,3 +107,61 @@ def test_install_units_uses_injected_writer(tmp_path: Path) -> None:
     install_units(_ctx(), repository_of=_repository_of, dest=tmp_path, writer=_writer)
 
     assert set(captured) == {tmp_path / "squadra-app.service", tmp_path / "squadra-app.timer"}
+
+
+def test_a_percent_in_a_value_is_doubled_and_reads_back() -> None:
+    # systemd drops an Environment= line whose %-specifier it can't resolve.
+    url: str = "https://dev.azure.com/your-org/My%20Project/_git/app"
+    home: Path = Path("/opt/squadra/100%")
+    service: str = render_unit(
+        "squadra.service", replace(_ctx(), app_repo_url=url, fleet_home=home)
+    )
+    assert (
+        "Environment=FLEET_APP_REPO_URL=https://dev.azure.com/your-org/My%%20Project/_git/app"
+        in (service)
+    )
+    assert rendered_fleet_home(service) == home
+
+
+@pytest.mark.parametrize("bad", ["/opt/my app", 'a"b', "a\\b", "a\nb", "a'b"])
+def test_a_value_a_unit_cant_carry_refuses(bad: str) -> None:
+    with pytest.raises(UnitValueError) as caught:
+        render_unit("squadra.service", replace(_ctx(), fleet_home=Path(bad)))
+    assert bad not in str(caught.value)
+
+
+def test_the_passthrough_list_is_rendered_into_the_service() -> None:
+    service: str = render_unit(
+        "squadra.service", replace(_ctx(), docker_env_passthrough="AGENT_UID,AGENT_GID")
+    )
+    assert "Environment=FLEET_DOCKER_ENV_PASSTHROUGH=AGENT_UID,AGENT_GID" in service
+    assert "Environment=FLEET_DOCKER_ENV_PASSTHROUGH=\n" in render_unit("squadra.service", _ctx())
+
+
+def test_the_passthrough_values_are_rendered_one_line_each() -> None:
+    ctx: UnitContext = replace(
+        _ctx(),
+        docker_env_passthrough="AGENT_UID,CLAUDE_VERSION",
+        docker_env=(("AGENT_UID", "1000"), ("CLAUDE_VERSION", "2.1%")),
+    )
+    service: str = render_unit("squadra.service", ctx)
+    assert (
+        "Environment=FLEET_DOCKER_VALUE_AGENT_UID=1000\n"
+        "Environment=FLEET_DOCKER_VALUE_CLAUDE_VERSION=2.1%%\n"
+    ) in service
+
+
+@pytest.mark.parametrize("name", ["XDG_CONFIG_HOME", "AZURE_CONFIG_DIR", "SSL_CERT_FILE"])
+def test_a_passthrough_value_never_sets_the_ticks_own_variable(name: str) -> None:
+    # The unit's environment is the whole tick's: under its own name the value
+    # would redirect the tick's git, az and gh, not only docker.
+    ctx: UnitContext = replace(_ctx(), docker_env_passthrough=name, docker_env=((name, "/srv/x"),))
+    service: str = render_unit("squadra.service", ctx)
+    assert f"Environment=FLEET_DOCKER_VALUE_{name}=/srv/x\n" in service
+    assert f"\nEnvironment={name}=" not in service
+
+
+@pytest.mark.parametrize("name", ["BAD-NAME", "FLEET_HOME", "PYTHONPATH", "LD_PRELOAD"])
+def test_a_passthrough_value_under_a_bad_or_tick_owned_name_refuses(name: str) -> None:
+    with pytest.raises(UnitValueError):
+        render_unit("squadra.service", replace(_ctx(), docker_env=((name, "x"),)))

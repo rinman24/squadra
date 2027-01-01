@@ -44,6 +44,7 @@ import os
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING, NoReturn, cast
+from urllib.parse import unquote, urlsplit
 
 from squadra import scaffold, status
 from squadra._resources import resolve_script
@@ -54,6 +55,7 @@ from squadra.config import (
     ConfigError,
     load_config,
     load_fleet_name,
+    require_one_trust_domain,
 )
 from squadra.domain import Lifecycle, PartialItemReport, ProposedRequest
 
@@ -178,6 +180,21 @@ def _build_parser() -> tuple[argparse.ArgumentParser, frozenset[str]]:
         "repository while fleet-home has no origin (one fleet per repository on a host)",
     )
     install.add_argument(
+        "--docker-env-passthrough",
+        default="",
+        help="FLEET_DOCKER_ENV_PASSTHROUGH for the unit: extra non-secret host variables "
+        "docker calls inherit, comma-separated (default: none)",
+    )
+    install.add_argument(
+        "--docker-env",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="the value the unit gives one --docker-env-passthrough name (repeatable; "
+        "required for each name: the unit is the tick's only environment, so a name "
+        "without one never reaches docker). Never a secret: the unit file is on disk",
+    )
+    install.add_argument(
         "--interval-seconds", type=int, default=None, help="timer cadence (default: 180)"
     )
     install.add_argument("--user", default=None, help="service account (default: azureuser)")
@@ -253,7 +270,9 @@ def _check_config(fleet_home: Path, provider: str | None) -> int:
     from squadra.board import BoardValidationError, build_board  # noqa: PLC0415
 
     try:
-        board = build_board(load_config(fleet_home=fleet_home, provider=provider))
+        board = build_board(
+            require_one_trust_domain(load_config(fleet_home=fleet_home, provider=provider))
+        )
         board.validate_config()
     except (BoardValidationError, ConfigError) as exc:
         print(f"squadra: {exc}", file=sys.stderr)
@@ -286,6 +305,18 @@ def _cmd_fleet_tick(extra: Sequence[str]) -> int:
     A ``--dry-run`` (or ``FLEET_DRY_RUN``) tick still fetches secrets and clones a
     missing checkout (so the smoke proves Key Vault reachability) but does not
     ``reset --hard`` an existing one.
+
+    The remote is certified by exactly one network op on ``TargetRemote``'s
+    path: the sync's fetch, and nothing else (N58, Juval). Unset
+    ``FLEET_HOME``, or an unset ``FLEET_APP_REPO_URL`` with no checkout,
+    refuses (exit 2). An unset URL on an existing checkout (a unit rendered
+    before ``install-units`` filled it in) refuses claims only, so the install
+    gate still can't pass without the fetch (a dry run exits 3) while an
+    upgraded host keeps reaping and finalizing. No checkout, or a failed
+    reset, exits 1. An unavailable remote refuses claims only: the tick runs
+    its non-claim duties, which need no remote, and a dry run exits 3. Revisit
+    this if the host-side push is wired: a duty that pushes then needs the
+    remote too.
     """
     from squadra import repo, secrets  # noqa: PLC0415
 
@@ -307,10 +338,21 @@ def _cmd_fleet_tick(extra: Sequence[str]) -> int:
     secrets.apply_supervisor_environ(fleet_secrets)
 
     dry_run: bool = "--dry-run" in extra or _env_truthy("FLEET_DRY_RUN")
-    synced: bool | None = repo.ensure_app_repo_from_env(mutate=not dry_run)
-    if synced is False:
-        print("squadra fleet-tick: failed to sync the app repo (FLEET_HOME)", file=sys.stderr)
+    synced: repo.SyncOutcome = repo.ensure_app_repo_from_env(mutate=not dry_run)
+    if synced.result is repo.SyncResult.UNCONFIGURED:
+        print(f"squadra fleet-tick: {synced.reason}", file=sys.stderr)
+        return 2
+    if synced.result in (repo.SyncResult.NO_CHECKOUT, repo.SyncResult.LOCAL_FAILED):
+        print(
+            f"squadra fleet-tick: failed to sync the app repo (FLEET_HOME): {synced.reason}",
+            file=sys.stderr,
+        )
         return 1
+    remote_refusal: str | None = None
+    if synced.result is repo.SyncResult.REMOTE_UNAVAILABLE:
+        remote_refusal = f"FLEET_HOME's remote is unavailable ({synced.reason})"
+    elif synced.result is repo.SyncResult.URL_UNSET:
+        remote_refusal = synced.reason
     refusal: str | None = _installed_name_refusal()
     if refusal is not None:
         print(f"squadra fleet-tick: {refusal}", file=sys.stderr)
@@ -318,7 +360,13 @@ def _cmd_fleet_tick(extra: Sequence[str]) -> int:
 
     from squadra import supervisor  # noqa: PLC0415
 
-    return supervisor.main(list(extra))
+    # The agent's secrets come from the fetch, not from this process's
+    # environment: the sandbox gets ``agent_environ``'s projection (ADR-0002 §11).
+    return supervisor.main(
+        list(extra),
+        agent_env=secrets.agent_environ(fleet_secrets),
+        remote_refusal=remote_refusal,
+    )
 
 
 def _installed_name_refusal() -> str | None:
@@ -361,7 +409,10 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     name's one source (N34), so the flag only says which fleet is meant.
     Another fleet's units already serving this fleet's repository, or a
     repository that can't be resolved while another fleet is installed, refuse
-    the install (exit 1, nothing written).
+    the install (exit 1, nothing written). A clone URL that could hold a
+    credential, a refused ``--docker-env-passthrough`` list, a passthrough name
+    without its ``--docker-env`` value (or a value that could be a credential),
+    or a value a unit can't carry refuses it too (exit 2, nothing written).
     """
     from squadra import repo  # noqa: PLC0415
     from squadra.units import (  # noqa: PLC0415
@@ -370,6 +421,7 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
         DEFAULT_USER,
         UnitConflictError,
         UnitContext,
+        UnitValueError,
         install_units,
         unit_filename,
     )
@@ -377,7 +429,7 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     fleet_home: Path = args.fleet_home
     fleet_name: str = args.fleet_name
     try:
-        _check_install_name(fleet_home, fleet_name)
+        app_repo_url, passthrough, docker_env = _install_inputs(args)
     except ConfigError as exc:
         print(f"squadra install-units: {exc}", file=sys.stderr)
         return 2
@@ -391,7 +443,9 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
         fleet_home=fleet_home,
         fleet_root=fleet_root,
         key_vault=args.key_vault,
-        app_repo_url=args.app_repo_url,
+        app_repo_url=app_repo_url,
+        docker_env_passthrough=",".join(passthrough),
+        docker_env=docker_env,
         interval_seconds=(
             args.interval_seconds if args.interval_seconds is not None else DEFAULT_INTERVAL_SECONDS
         ),
@@ -400,6 +454,9 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
     dest: Path = args.dest if args.dest is not None else DEFAULT_SYSTEMD_DIR
     try:
         written: list[Path] = install_units(ctx, repository_of=repo.fleet_repository, dest=dest)
+    except UnitValueError as exc:
+        print(f"squadra install-units: {exc}", file=sys.stderr)
+        return 2
     except UnitConflictError as exc:
         print(f"squadra install-units: {exc}", file=sys.stderr)
         return 1
@@ -411,6 +468,153 @@ def _cmd_install_units(args: argparse.Namespace) -> int:
         f"with `sudo systemctl enable --now {unit_filename('squadra.timer', fleet_name)}`."
     )
     return 0
+
+
+def _install_inputs(
+    args: argparse.Namespace,
+) -> tuple[str, tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """Check ``install-units``' flags; return the clone URL, passthrough names and values.
+
+    Raises :class:`ConfigError` for a bad ``--fleet-name`` (:func:`_check_install_name`),
+    an ``--app-repo-url`` that could hold a credential, a refused
+    ``--docker-env-passthrough`` list or ``--docker-env`` value
+    (:func:`_install_docker_env`), or no clone URL at all.
+    """
+    from squadra.sandbox import (  # noqa: PLC0415
+        DOCKER_ENV_PASSTHROUGH_ENV,
+        DockerEnvConfigError,
+        docker_passthrough,
+    )
+
+    fleet_home: Path = args.fleet_home
+    _check_install_name(fleet_home, args.fleet_name)
+    given_url: str = args.app_repo_url.strip()
+    if given_url and _url_may_hold_credential(given_url):
+        raise ConfigError(
+            "--app-repo-url has userinfo that could be a credential (a password, or a user "
+            "on an HTTP(S) remote other than an Azure DevOps organization name); the unit "
+            "file is on disk, so pass a remote with none. "
+            "fleet-tick supplies the credential at tick time"
+        )
+    try:
+        passthrough: tuple[str, ...] = docker_passthrough(
+            {DOCKER_ENV_PASSTHROUGH_ENV: args.docker_env_passthrough}
+        )
+    except DockerEnvConfigError as exc:
+        raise ConfigError(str(exc)) from exc
+    docker_env: tuple[tuple[str, str], ...] = _install_docker_env(passthrough, args.docker_env)
+    return _install_app_repo_url(fleet_home, given_url), passthrough, docker_env
+
+
+def _install_docker_env(
+    passthrough: tuple[str, ...], given: Sequence[str]
+) -> tuple[tuple[str, str], ...]:
+    """Pair each passthrough name with its ``--docker-env NAME=VALUE``, in list order.
+
+    The unit is the tick's only environment, and docker forwards a passthrough
+    name only when the tick has it (under :func:`squadra.sandbox.docker_env_value_name`),
+    so every name needs a value here; without one, a compose file's
+    ``${AGENT_UID:-1000}`` falls back without an error. Raises
+    :class:`ConfigError`, never echoing a value, for a malformed entry (named
+    by its position among the ``--docker-env`` flags, since any of it may be the value),
+    a name not on the passthrough list or given twice, a passthrough name with no
+    value, or a value holding ``@`` (a URL's ``user:password@`` could sit
+    there, and the unit file is on disk).
+    """
+    values: dict[str, str] = {}
+    problems: list[str] = []
+    for position, entry in enumerate(given, start=1):
+        name, eq, value = entry.partition("=")
+        name = name.strip()
+        if not eq or not name:
+            # Named by position only: without an ``=`` or a name, any of the
+            # entry could be the value.
+            problems.append(f"--docker-env #{position} is not NAME=VALUE")
+        elif name not in passthrough:
+            problems.append(f"--docker-env {name} is not on --docker-env-passthrough")
+        elif name in values:
+            problems.append(f"--docker-env {name} is given twice")
+        elif "@" in value:
+            problems.append(
+                f"--docker-env {name}'s value holds '@', which could be a URL's "
+                "user:password; the unit file is on disk, so pass none"
+            )
+        else:
+            values[name] = value
+    missing: list[str] = [name for name in passthrough if name not in values]
+    if missing:
+        problems.append(
+            f"no --docker-env value for {', '.join(missing)}: the unit is the tick's only "
+            "environment, so a passthrough name without one never reaches docker"
+        )
+    if problems:
+        raise ConfigError("; ".join(problems))
+    return tuple((name, values[name]) for name in passthrough)
+
+
+def _install_app_repo_url(fleet_home: Path, given: str) -> str:
+    """Return the clone URL the units carry: ``--app-repo-url``, else the fleet home's origin.
+
+    Raises :class:`ConfigError` when neither is available, so the unit isn't
+    rendered with an empty URL that ``fleet-tick`` would refuse on its first
+    tick (N58), and when the origin is one :func:`_url_may_hold_credential`
+    flags: the unit file is on disk. The caller has already refused such a
+    ``given``.
+    """
+    from squadra import repo  # noqa: PLC0415
+
+    if given.strip():
+        return given.strip()
+    origin: str | None = repo.target_remote_url(fleet_home, environ={})
+    if origin is None:
+        raise ConfigError(
+            f"no --app-repo-url, and {fleet_home} has no origin; fleet-tick keeps the "
+            "fleet home synced to that remote and refuses to tick without one. Pass "
+            "--app-repo-url (a remote with no password in it)"
+        )
+    if _url_may_hold_credential(origin):
+        raise ConfigError(
+            f"no --app-repo-url, and {fleet_home}'s origin has userinfo that could be a "
+            "credential (a password, or a user on an HTTP(S) remote other than an Azure "
+            "DevOps organization name); the unit file is on disk, so squadra won't adopt "
+            "it. Pass --app-repo-url (a remote with no credential in it)"
+        )
+    return origin
+
+
+def _url_may_hold_credential(url: str) -> bool:
+    """Whether ``url``'s userinfo could be a credential that must stay out of a unit file.
+
+    Any password, or any user on an HTTP(S) remote (an Azure DevOps PAT can sit
+    in the user part), except the organization name Azure DevOps puts in its
+    own clone URLs (:func:`_is_ado_org_user`). An ``ssh://git@`` or scp-like
+    ``git@host:`` user names no secret.
+    """
+    if "://" not in url:
+        return False
+    parts = urlsplit(url)
+    if parts.password is not None:
+        return True
+    if parts.scheme.lower() not in ("http", "https") or parts.username is None:
+        return False
+    return not _is_ado_org_user(parts.username, parts.hostname or "", parts.path)
+
+
+def _is_ado_org_user(user: str, host: str, path: str) -> bool:
+    """Whether ``user`` is the organization an Azure DevOps HTTPS remote names.
+
+    Azure DevOps' clone URL is ``https://<org>@dev.azure.com/<org>/…`` (the
+    legacy ``https://<org>@<org>.visualstudio.com/…``): a user equal to the
+    organization in the path or the subdomain is a name, not a credential.
+    """
+    host = host.lower()
+    if host == "dev.azure.com":
+        org: str = path.lstrip("/").partition("/")[0]
+    elif host.endswith(".visualstudio.com"):
+        org = host.removesuffix(".visualstudio.com")
+    else:
+        return False
+    return bool(org) and unquote(user).lower() == unquote(org).lower()
 
 
 def _check_install_name(fleet_home: Path, fleet_name: str) -> None:
@@ -562,7 +766,7 @@ def _cmd_board(extra: Sequence[str]) -> int:
     verb: str = args.verb
     prefix: str = f"squadra board {verb}:"
     try:
-        config = load_config()
+        config = require_one_trust_domain(load_config())
         board = build_board(config)
         board.validate_config()
         increments = IncrementBoard(board, config.claim_scope, config.parent_scope_ids)

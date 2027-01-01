@@ -119,6 +119,11 @@ def _always_ok() -> bool:
     return True
 
 
+def _no_refusals() -> tuple[str, ...]:
+    """Claim-preconditions stub: the host passes every pure check."""
+    return ()
+
+
 def _remote_ok() -> RemoteAuthProbe:
     """Remote-probe stub that always passes — tests never run a real ``git ls-remote``."""
     return RemoteAuthProbe(ok=True)
@@ -139,6 +144,7 @@ def make_seams(
             sandbox=fake_sandbox,
             cleanup=fake_cleanup,
             workspace=fake_workspace,
+            claim_preconditions=_no_refusals,  # the host's pure claim preconditions hold
             remote_auth=_remote_ok,
             auth_ok=_always_ok,
         )

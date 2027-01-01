@@ -13,9 +13,11 @@
 #   - `squadra fleet-tick` clones FLEET_HOME on the first tick.
 #
 # Reads /opt/squadra/fleet-host.env (laid down by cloud-init) for FLEET_KEY_VAULT,
-# FLEET_HOME, FLEET_APP_REPO_URL, FLEET_VENV, FLEET_USER, and the optional
-# SQUADRA_VERSION pin; and /opt/squadra/PINNED_VERSION (the default for
-# SQUADRA_VERSION) for the squadra version pin.
+# FLEET_HOME, FLEET_APP_REPO_URL, FLEET_VENV, FLEET_USER, the optional
+# FLEET_DOCKER_ENV_PASSTHROUGH and a line per name it lists (AGENT_UID=1000; all
+# rendered into the unit, the tick's only environment, so never a secret), and
+# the optional SQUADRA_VERSION pin; and /opt/squadra/PINNED_VERSION (the default
+# for SQUADRA_VERSION) for the squadra version pin.
 
 set -euo pipefail
 
@@ -50,13 +52,29 @@ SQUADRA_VERSION=${SQUADRA_VERSION:-$(tr -d '[:space:]' < "$PIN_FILE" 2>/dev/null
 log "installing squadra==${SQUADRA_VERSION} from PyPI into ${VENV}"
 "$VENV/bin/pip" install --upgrade --force-reinstall "squadra==${SQUADRA_VERSION}"
 
+# Each passthrough name's value, from its own line in the env file. The unit is
+# the tick's only environment, and docker forwards a name only when the tick has
+# it; install-units refuses a name with no value rather than render a no-op.
+DOCKER_ENV_ARGS=()
+IFS=',' read -ra PASSTHROUGH_NAMES <<< "${FLEET_DOCKER_ENV_PASSTHROUGH:-}"
+for name in ${PASSTHROUGH_NAMES[@]+"${PASSTHROUGH_NAMES[@]}"}; do
+  name=${name//[[:space:]]/}
+  # A malformed name is left for install-units to refuse by name.
+  [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+  if [ -n "${!name+set}" ]; then
+    DOCKER_ENV_ARGS+=(--docker-env "${name}=${!name}")
+  fi
+done
+
 # Render + install the systemd units (timer NOT enabled).
 sudo "$VENV/bin/squadra" install-units \
   --key-vault "$FLEET_KEY_VAULT" \
   --fleet-name "$FLEET_NAME" \
   --fleet-home "$FLEET_HOME" \
   --venv-bin "$VENV/bin" \
-  --app-repo-url "${FLEET_APP_REPO_URL:-}"
+  --app-repo-url "${FLEET_APP_REPO_URL:-}" \
+  --docker-env-passthrough "${FLEET_DOCKER_ENV_PASSTHROUGH:-}" \
+  ${DOCKER_ENV_ARGS[@]+"${DOCKER_ENV_ARGS[@]}"}
 sudo systemctl daemon-reload
 
 # Set the az devops org/project defaults the board adapter reads

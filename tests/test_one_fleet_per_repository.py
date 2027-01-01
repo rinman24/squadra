@@ -8,7 +8,7 @@ the name it was installed for, and ``fleet-tick`` refuses a checkout whose
 ``squadra.toml`` names another fleet (N35's residue).
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 import subprocess
 
@@ -271,12 +271,17 @@ def _stub_fleet_tick(monkeypatch: pytest.MonkeyPatch, home: Path, name: str) -> 
     def _apply(_secrets: secrets_module.FleetSecrets) -> None:
         return None
 
-    def _sync(*, mutate: bool = True) -> bool:
-        return True
+    def _sync(*, mutate: bool = True) -> repo_module.SyncOutcome:
+        return repo_module.SyncOutcome(repo_module.SyncResult.SYNCED)
 
     ticked: list[list[str]] = []
 
-    def _fake_main(argv: Sequence[str] | None = None) -> int:
+    def _fake_main(
+        argv: Sequence[str] | None = None,
+        *,
+        agent_env: Mapping[str, str] | None = None,
+        remote_refusal: str | None = None,
+    ) -> int:
         ticked.append(list(argv or []))
         return 0
 

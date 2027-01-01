@@ -18,6 +18,7 @@ from squadra.secrets import (
     SecretFetchError,
     SecretNames,
     agent_environ,
+    agent_environ_from_host,
     apply_supervisor_environ,
     load_fleet_secrets,
     secret_names_from_env,
@@ -161,6 +162,32 @@ def test_agent_environ_never_exposes_the_pat() -> None:
 
     assert ADO_PAT_ENV not in env
     assert "super-secret-pat" not in env.values()
+
+
+def test_agent_environ_from_host_carries_only_the_api_key() -> None:
+    # The local tick's projection (no Key Vault): the host's key, nothing else
+    # the host holds, whatever its name.
+    host: dict[str, str] = {
+        ANTHROPIC_API_KEY_ENV: "sk-ant-xxx",
+        ADO_PAT_ENV: "super-secret-pat",
+        "GH_TOKEN": "gh-token",
+        "GITHUB_TOKEN": "github-token",
+        "PATH": "/usr/bin",
+    }
+    assert agent_environ_from_host(host) == {ANTHROPIC_API_KEY_ENV: "sk-ant-xxx"}
+
+
+@pytest.mark.parametrize("host", [{}, {ANTHROPIC_API_KEY_ENV: ""}])
+def test_agent_environ_from_host_is_empty_without_a_key(host: dict[str, str]) -> None:
+    assert agent_environ_from_host(host) == {}
+
+
+def test_agent_environ_from_host_defaults_to_the_process_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ANTHROPIC_API_KEY_ENV, "sk-ant-zzz")
+    monkeypatch.setenv(ADO_PAT_ENV, "super-secret-pat")
+    assert agent_environ_from_host() == {ANTHROPIC_API_KEY_ENV: "sk-ant-zzz"}
 
 
 def test_apply_supervisor_environ_mutates_target_in_place() -> None:

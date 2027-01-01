@@ -21,7 +21,7 @@ cannot mask a scope leak: if scope failed open, #7 would be claimed too, and if
 withdrawal read as queued or done, #8 or #9 would be.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 import copy
 from pathlib import Path
 import re
@@ -86,6 +86,10 @@ def test_tick_dry_run_claims_exactly_the_in_scope_unblocked_items(
     )
     for var in ("FLEET_PROVIDER", "FLEET_TAG_PREFIX", "FLEET_BASE_BRANCH", "FLEET_DRY_RUN"):
         monkeypatch.delenv(var, raising=False)
+    # A host that can claim: the dry run's exit certifies its pure claim
+    # preconditions (N58, option C), and this test is about the plan.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("FLEET_DOCKER_ENV_PASSTHROUGH", raising=False)
     monkeypatch.setattr(config_module, "FLEET_MAX_RUNNERS", 10)
 
     # Queued candidates.
@@ -128,7 +132,9 @@ def test_tick_dry_run_claims_exactly_the_in_scope_unblocked_items(
         fake_board.set_claim_scope(config.claim_scope, config.parent_scope_ids)
         return fake_board
 
-    def _build_sandbox() -> FakeSandbox:
+    def _build_sandbox(
+        *, agent_env: Mapping[str, str] | None = None, passthrough: Sequence[str] = ()
+    ) -> FakeSandbox:
         return fake_sandbox
 
     monkeypatch.setattr(supervisor, "build_board", _build_board)
@@ -205,8 +211,18 @@ def test_tick_dry_run_claims_nothing_new_after_a_crashed_create(
     )
     for var in ("FLEET_PROVIDER", "FLEET_TAG_PREFIX", "FLEET_BASE_BRANCH", "FLEET_DRY_RUN"):
         monkeypatch.delenv(var, raising=False)
+    # A host that can claim: the dry run's exit certifies its pure claim
+    # preconditions (N58, option C), and this test is about the plan.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("FLEET_DOCKER_ENV_PASSTHROUGH", raising=False)
     monkeypatch.setattr(config_module, "FLEET_MAX_RUNNERS", 10)
-    monkeypatch.setattr(supervisor, "ComposeSandbox", lambda: fake_sandbox)
+
+    def _build_sandbox(
+        *, agent_env: Mapping[str, str] | None = None, passthrough: Sequence[str] = ()
+    ) -> FakeSandbox:
+        return fake_sandbox
+
+    monkeypatch.setattr(supervisor, "ComposeSandbox", _build_sandbox)
 
     board: JsonFileBoard = JsonFileBoard(
         fake_board_path(fleet_home),

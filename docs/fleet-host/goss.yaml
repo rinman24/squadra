@@ -70,13 +70,25 @@ command:
   # The load-bearing end-to-end gate: a dry-run tick runs UNDER systemd (transient
   # unit, no enabled timer), which exercises fleet-tick's KV secret fetch + app-repo
   # sync + the installed-name check + the non-mutating tick. Exit 0 == secrets
-  # pulled, repo synced, the clone's [fleet] name is the units', tick planned.
+  # pulled, repo synced, the clone's [fleet] name is the units', tick planned,
+  # and the host's pure claim preconditions hold (passthrough list, agent
+  # credential); exit 3 == planned, but every claim would be refused. The
+  # remote is certified by the sync's `git fetch origin` (the same remote and
+  # credential the claim uses; read access only, not write); an unavailable
+  # remote is exit 3. The claude auth probe is NOT certified (N58).
+  #
+  # The environment is the installed unit's own, read from its Environment=
+  # lines (%% unescaped), not fleet-host.env: install-units can adopt the
+  # checkout's origin as FLEET_APP_REPO_URL, and renders the passthrough list,
+  # so the env file can differ from what the timer's ticks see. install-units
+  # refuses values with whitespace or quotes, so word splitting is safe here.
   dry-run-tick-under-systemd:
     exec: >
-      systemd-run --wait --collect --quiet
-      --setenv=FLEET_KEY_VAULT="$FLEET_KEY_VAULT"
-      --setenv=FLEET_INSTALLED_NAME={{.Vars.fleet_name}}
-      --property=EnvironmentFile=/opt/squadra/fleet-host.env
+      set -f; set --;
+      for kv in $(sed -n 's/^Environment=//p'
+      /etc/systemd/system/squadra-{{.Vars.fleet_name}}.service | sed 's/%%/%/g');
+      do set -- "$@" "--setenv=$kv"; done;
+      systemd-run --wait --collect --quiet "$@"
       /opt/squadra/venv/bin/squadra fleet-tick --dry-run
     exit-status: 0
     timeout: 120000

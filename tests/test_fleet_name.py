@@ -232,6 +232,9 @@ def test_validate_config_passes_when_origin_is_the_board_repository(origin: str)
     "origin",
     [
         "git@github.com:acme/other.git",
+        # SQ13 (e) through N34: the board's owner matches project_owner, but the
+        # pushed remote is another owner's, so a fleet can't span trust domains.
+        "git@github.com:other-org/widgets.git",
         "https://x-access-token:SECRET@github.com/acme/other.git",
         "/srv/local/clone",
         None,

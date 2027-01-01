@@ -11,7 +11,7 @@ mutating ``TickSeams`` field differs from the production default under dry-run, 
 the read seams stay real.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 import copy
 from pathlib import Path
 
@@ -24,7 +24,7 @@ from squadra.config import SquadraConfig
 from squadra.domain import IncrementRequest, Lifecycle, SandboxExited
 from squadra.dry_run import DryRunCleanup, DryRunWorkspace
 from squadra.remote_auth import RemoteAuthProbe
-from squadra.sandbox import ComposeSandbox, DryRunSandbox
+from squadra.sandbox import DOCKER_ENV_PASSTHROUGH_ENV, ComposeSandbox, DryRunSandbox
 from squadra.status import FleetStatus, load, write
 from squadra.supervisor import (
     ReadOnlyBoard,
@@ -235,7 +235,15 @@ def test_main_engages_dry_run_from_the_flag_and_the_env(
 ) -> None:
     seen: list[bool] = []
 
-    def _spy_build_seams(config: SquadraConfig, *, dry_run: bool = False) -> TickSeams:
+    def _spy_build_seams(
+        config: SquadraConfig,
+        *,
+        dry_run: bool = False,
+        agent_env: Mapping[str, str] | None = None,
+        docker_env_passthrough: Sequence[str] = (),
+        docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
+    ) -> TickSeams:
         seen.append(dry_run)
         raise SystemExit(0)  # never reach the real tick
 
@@ -255,6 +263,138 @@ def test_main_engages_dry_run_from_the_flag_and_the_env(
     assert seen == [True, True, False]
 
 
+def test_main_hands_the_sandbox_only_the_agents_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # ADR-0002 §11 in code (N38): ``squadra tick`` projects the agent's secrets
+    # from the host (the API key alone); ``fleet-tick`` passes its fetch's.
+    seen: list[Mapping[str, str] | None] = []
+
+    def _spy_build_seams(
+        config: SquadraConfig,
+        *,
+        dry_run: bool = False,
+        agent_env: Mapping[str, str] | None = None,
+        docker_env_passthrough: Sequence[str] = (),
+        docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
+    ) -> TickSeams:
+        seen.append(agent_env)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(supervisor, "build_seams", _spy_build_seams)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "host-key")
+    monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "host-pat")
+    monkeypatch.setenv("GH_TOKEN", "host-gh-token")
+    (tmp_path / "squadra.toml").write_text(
+        '[fleet]\nname = "test-fleet"\n[board]\nclaim_scope = "whole-board"\n'
+    )
+    argv: list[str] = ["--fleet-root", str(tmp_path), "--fleet-home", str(tmp_path)]
+    with pytest.raises(SystemExit):
+        supervisor.main(argv)
+    with pytest.raises(SystemExit):
+        supervisor.main(argv, agent_env={"ANTHROPIC_API_KEY": "fetched-key"})
+    assert seen == [{"ANTHROPIC_API_KEY": "host-key"}, {"ANTHROPIC_API_KEY": "fetched-key"}]
+
+
+def test_build_seams_gives_the_compose_sandbox_the_agent_env(
+    monkeypatch: pytest.MonkeyPatch,
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    built: list[Mapping[str, str] | None] = []
+
+    passed: list[Sequence[str]] = []
+
+    def _recording_compose(
+        *, agent_env: Mapping[str, str] | None = None, passthrough: Sequence[str] = ()
+    ) -> ComposeSandbox:
+        built.append(agent_env)
+        passed.append(passthrough)
+        return ComposeSandbox(agent_env=agent_env, passthrough=passthrough)
+
+    monkeypatch.setattr(supervisor, "ComposeSandbox", _recording_compose)
+    config: SquadraConfig = make_config()
+    supervisor.build_seams(
+        config, agent_env={"ANTHROPIC_API_KEY": "k"}, docker_env_passthrough=("AGENT_UID",)
+    )
+    assert built == [{"ANTHROPIC_API_KEY": "k"}]
+    assert passed == [("AGENT_UID",)]
+
+
+def test_main_hands_build_seams_the_hosts_docker_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    seen: list[Sequence[str]] = []
+
+    def _spy_build_seams(
+        config: SquadraConfig,
+        *,
+        dry_run: bool = False,
+        agent_env: Mapping[str, str] | None = None,
+        docker_env_passthrough: Sequence[str] = (),
+        docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
+    ) -> TickSeams:
+        seen.append(docker_env_passthrough)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(supervisor, "build_seams", _spy_build_seams)
+    monkeypatch.setenv(DOCKER_ENV_PASSTHROUGH_ENV, "AGENT_UID, AGENT_GID")
+    (tmp_path / "squadra.toml").write_text(
+        '[fleet]\nname = "test-fleet"\n[board]\nclaim_scope = "whole-board"\n'
+    )
+    argv: list[str] = ["--fleet-root", str(tmp_path), "--fleet-home", str(tmp_path)]
+    with pytest.raises(SystemExit):
+        supervisor.main(argv)
+    assert seen == [("AGENT_UID", "AGENT_GID")]
+
+
+def test_main_degrades_a_passthrough_that_names_a_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # N58 (Juval): a bad list refuses claims, not the tick. build_seams gets no
+    # passthrough at all (never the names that passed) and the refusal's reason.
+    built: list[tuple[Sequence[str], str | None]] = []
+
+    def _spy_build_seams(
+        config: SquadraConfig,
+        *,
+        dry_run: bool = False,
+        agent_env: Mapping[str, str] | None = None,
+        docker_env_passthrough: Sequence[str] = (),
+        docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
+    ) -> TickSeams:
+        built.append((docker_env_passthrough, docker_env_refusal))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(supervisor, "build_seams", _spy_build_seams)
+    monkeypatch.setenv(DOCKER_ENV_PASSTHROUGH_ENV, "AGENT_UID,GH_TOKEN")
+    (tmp_path / "squadra.toml").write_text(
+        '[fleet]\nname = "test-fleet"\n[board]\nclaim_scope = "whole-board"\n'
+    )
+    argv: list[str] = ["--fleet-root", str(tmp_path), "--fleet-home", str(tmp_path)]
+    with pytest.raises(SystemExit):
+        supervisor.main(argv)
+    assert len(built) == 1
+    passthrough, refusal = built[0]
+    assert passthrough == ()
+    assert refusal is not None
+    assert "GH_TOKEN" in refusal
+
+
+def test_build_seams_refuses_a_partial_passthrough_with_a_refusal(
+    make_config: Callable[..., SquadraConfig],
+) -> None:
+    with pytest.raises(ValueError, match="never in part"):
+        supervisor.build_seams(
+            make_config(), docker_env_passthrough=("AGENT_UID",), docker_env_refusal="bad"
+        )
+
+
 def test_main_fails_closed_without_a_declared_claim_scope(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -263,7 +403,15 @@ def test_main_fails_closed_without_a_declared_claim_scope(
     # No squadra.toml at all: the tick stops at the scope check, before any seam.
     built: list[bool] = []
 
-    def _spy_build_seams(config: SquadraConfig, *, dry_run: bool = False) -> TickSeams:
+    def _spy_build_seams(
+        config: SquadraConfig,
+        *,
+        dry_run: bool = False,
+        agent_env: Mapping[str, str] | None = None,
+        docker_env_passthrough: Sequence[str] = (),
+        docker_env_refusal: str | None = None,
+        remote_refusal: str | None = None,
+    ) -> TickSeams:
         built.append(dry_run)
         raise SystemExit(0)
 
